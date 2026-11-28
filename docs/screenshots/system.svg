@@ -1,0 +1,11 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 660 510" role="img" aria-labelledby="title desc">
+<title id="title">Как связаны компоненты FargoVPN</title><desc id="desc">Администратор обращается к веб-панели, при необходимости через внешний Nginx. Подписчик взаимодействует с ботом в Telegram. Оба интерфейса используют сервисы FargoVPN, PostgreSQL и API 3x-ui. Ноды обрабатывают подключения клиентов.</desc>
+<defs><marker id="arrow" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0 0L10 5 0 10z" fill="#34516e"/></marker></defs>
+<rect x="1" y="1" width="658" height="508" rx="20" fill="#f4f8fc" stroke="#bdcddb"/>
+<g fill="none" stroke="#34516e" stroke-width="2.5" marker-end="url(#arrow)"><path d="M170 76v57"/><path d="M488 76v57"/><path d="M170 189v30h157v28"/><path d="M488 189v30H336v28"/><path d="M330 306v26H171v28"/><path d="M330 306v26h157v28"/><path d="M488 412v26"/></g>
+<g font-family="system-ui, sans-serif" text-anchor="middle">
+<g fill="#fff" stroke="#8299ac" stroke-width="1.5"><rect x="55" y="24" width="230" height="52" rx="12"/><rect x="372" y="24" width="232" height="52" rx="12"/><rect x="55" y="135" width="230" height="54" rx="12"/><rect x="372" y="135" width="232" height="54" rx="12"/><rect x="55" y="361" width="232" height="51" rx="12"/><rect x="372" y="361" width="232" height="51" rx="12"/><rect x="372" y="441" width="232" height="49" rx="12"/></g>
+<rect x="166" y="251" width="328" height="55" rx="12" fill="#173653"/>
+<g font-size="20" font-weight="600" fill="#172e43"><text x="170" y="57">Администратор</text><text x="488" y="57">Подписчик</text><text x="170" y="170">Веб-панель</text><text x="488" y="170">Telegram-бот</text><text x="171" y="394">PostgreSQL</text><text x="488" y="394">API 3x-ui</text><text x="488" y="473">Ноды Xray</text></g>
+<text x="190" y="108" fill="#34516e" font-size="14" text-anchor="start">Nginx при необходимости</text><text x="330" y="285" fill="#fff" font-size="20" font-weight="600">Сервисы FargoVPN</text>
+</g></svg>
