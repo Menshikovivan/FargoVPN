@@ -20,15 +20,20 @@ def function(file,name,env):
 def test_release_cleanup_failure_does_not_abort_success():
     tree=ast.parse((APP/'update_manager.py').read_text(encoding='utf-8-sig'))
     assignments=[n for n in tree.body if isinstance(n,ast.Assign) and any(isinstance(t,ast.Name) and t.id=='LOGGER' for t in n.targets)]
-    def failing_delete(_): raise OSError('synthetic cleanup failure')
-    checked=0
+    attempted = []
+
+    def failing_delete(ref):
+        attempted.append(ref)
+        raise OSError("synthetic cleanup failure")
+
     for n in ast.walk(tree):
         if not isinstance(n,ast.Try): continue
         if not any(isinstance(x,ast.Call) and isinstance(x.func,ast.Attribute) and isinstance(x.func.value,ast.Name) and x.func.value.id=='LOGGER' for h in n.handlers for expr in h.body for x in ([expr.value] if isinstance(expr,ast.Expr) else [])): continue
         if not any(isinstance(x,ast.Call) and isinstance(x.func,ast.Name) and x.func.id=='_github_delete_ref' for x in ast.walk(n)): continue
-        env=dict(logging=logging,__name__='synthetic',_github_delete_ref=failing_delete,backup_ref='synthetic',main_sync={'backup_ref':'synthetic'})
-        exec(compile(ast.Module(body=assignments+[n],type_ignores=[]),'cleanup','exec'),env);checked+=1
-    assert checked==2
+        env = dict(logging=logging, __name__="synthetic", _github_delete_ref=failing_delete,
+                   branch="guard", backup_ref="sync-backup", main_sync={"backup_ref": "release-backup"})
+        exec(compile(ast.Module(body=assignments+[n], type_ignores=[]), "cleanup", "exec"), env)
+    assert sorted(attempted) == ["guard", "release-backup", "sync-backup"]
 
 @pytest.mark.parametrize('success',[True,False])
 def test_broadcast_records_each_success_and_terminal_failure(tmp_path,success):
