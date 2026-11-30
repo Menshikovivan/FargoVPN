@@ -19,7 +19,8 @@ const discordDomains = [
 ];
 const discordUploadHost = 'discord-attachments-uploads-prd.storage.googleapis.com';
 const output = fileURLToPath(new URL('./public/', import.meta.url));
-const productionName = 'RU-Speede-VPN';
+const upstreamName = 'RU-Speede-VPN';
+const productionName = 'FargoVPN';
 const testName = 'FargoVPN Navigator Test';
 
 function sha256(bytes) {
@@ -153,7 +154,7 @@ const geoUrl = new URL(profile.Geositeurl);
 const geoIpUrl = new URL(profile.Geoipurl);
 if (geoUrl.origin + geoUrl.pathname !== sourceBase
     || geoIpUrl.origin + geoIpUrl.pathname !== 'https://cdn.jsdelivr.net/gh/SpeedeMiner/Geoip-ru-server@cdn/geoip_RU.dat'
-    || profile.Name !== productionName
+    || profile.Name !== upstreamName
     || profile.RouteOrder !== 'block-proxy-direct'
     || !profile.DirectSites?.includes('geosite:ru')
     || !profile.BlockSites?.includes('geosite:block')) {
@@ -183,7 +184,7 @@ for (const key of ['BlockSites', 'ProxySites', 'DirectSites']) {
 }
 
 const digest = sha256(patched.data);
-const input = sha256(Buffer.from(JSON.stringify([profile, digest, exception, publicBase, testName])));
+const input = sha256(Buffer.from(JSON.stringify([profile, digest, exception, publicBase, productionName, testName])));
 const previous = await existingState();
 const upstreamTime = Number(profile.LastUpdated);
 if (!Number.isSafeInteger(upstreamTime) || upstreamTime < 1) throw new Error('Invalid upstream timestamp');
@@ -193,7 +194,7 @@ const timestamp = String(previous.input === input
 if (!/^\d{10}$/.test(timestamp)) throw new Error('Invalid published timestamp');
 
 const datName = 'geosite-' + digest.slice(0, 32) + '.dat';
-const primary = { ...profile, Geositeurl: publicBase + '/' + datName, LastUpdated: timestamp, lastUpdatedDate: timestamp };
+const primary = { ...profile, Name: productionName, Geositeurl: publicBase + '/' + datName, LastUpdated: timestamp, lastUpdatedDate: timestamp };
 const trial = { ...primary, Name: testName };
 const asJson = value => JSON.stringify(value, null, 2) + '\n';
 await mkdir(output, { recursive: true });
