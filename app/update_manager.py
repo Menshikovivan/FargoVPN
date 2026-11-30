@@ -1664,6 +1664,11 @@ exit "$STATUS"
 """
 
 
+def _routing_owned_path(path: str) -> bool:
+    workflow = ".github/workflows/sync-fargovpn-routing.yml"
+    return path == "routing" or path.startswith("routing/") or path == workflow or path.startswith(workflow + "/")
+
+
 def _github_main_public_files(archive_root: Path, archive_path: Path, version: str, checksum: str) -> dict[str, bytes]:
     """Build the public main tree from the uploaded release archive.
 
@@ -1798,7 +1803,10 @@ def _github_main_sync_public_files(public_files: dict[str, bytes], version: str,
         raise UpdateError(f"GitHub вернул некорректный SHA ветки {branch}")
 
     current_tree = _github_main_tree_state(owner, repo, base_sha)
-    stale_paths = sorted(current_tree.keys() - public_files.keys())
+    # Routing has its own publisher. Reuse its original Git objects and modes.
+    public_files = {path: data for path, data in public_files.items() if not _routing_owned_path(path)}
+    preserved = {path: entry for path, entry in current_tree.items() if _routing_owned_path(path)}
+    stale_paths = sorted(current_tree.keys() - public_files.keys() - preserved.keys())
     known_blobs = {sha for kind, _, sha in current_tree.values() if kind == "blob"}
 
     backup_ref = _github_create_backup_ref(base_sha, version)
@@ -1830,6 +1838,10 @@ def _github_main_sync_public_files(public_files: dict[str, bytes], version: str,
             expected[path] = ("blob", mode, blob_sha)
             if progress and (upload or index == total_files or index % 25 == 0):
                 progress(f"{index}/{total_files}::отправлено {uploaded}, переиспользовано {index - uploaded} · {path}")
+
+        for path, (kind, mode, sha) in sorted(preserved.items()):
+            entries.append({"path": path, "type": kind, "mode": mode, "sha": sha})
+        expected.update(preserved)
 
         # IMPORTANT: build the new tree from scratch. Do not inherit base_tree.
         # The expected file set is the complete public repository surface, so
@@ -1878,7 +1890,7 @@ def _github_main_sync_public_files(public_files: dict[str, bytes], version: str,
             "stale_paths_removed": stale_paths,
             "stale_count": len(stale_paths),
             "commit_url": str(commit_payload.get("html_url") or f"https://github.com/{github_owner()}/{github_repo()}/commit/{commit_sha}"),
-            "files": sorted(public_files),
+            "files": sorted(expected),
         }
     except Exception as error:
         if applied and commit_sha:
@@ -1936,6 +1948,24 @@ def _prepare_release_tag(tag: str, commit_sha: str) -> None:
     _verify_release_tag(tag, commit_sha)
 
 
+def _verify_routing_advance(owner: str, repo: str, release_sha: str, head_sha: str) -> None:
+    """Allow generated routing updates only on a descendant of the release."""
+    if not re.fullmatch(r"[0-9a-f]{40}", head_sha):
+        raise UpdateError("GitHub вернул некорректный SHA ветки после публикации")
+    comparison = github_request("GET", f"/repos/{owner}/{repo}/compare/{release_sha}...{head_sha}", params={"per_page": 1})
+    if comparison.status_code != 200:
+        raise UpdateError(f"Не удалось подтвердить историю main: HTTP {comparison.status_code}")
+    history = comparison.json()
+    if history.get("status") != "ahead" or (history.get("merge_base_commit") or {}).get("sha") != release_sha:
+        raise UpdateError("Коммит релиза не подтверждён как предок текущей ветки main")
+
+    released = _github_main_tree_state(owner, repo, release_sha)
+    current = _github_main_tree_state(owner, repo, head_sha)
+    for path in sorted(released.keys() | current.keys()):
+        if not _routing_owned_path(path) and released.get(path) != current.get(path):
+            raise UpdateError(f"После публикации релиза в main изменён файл вне маршрутизации: {path}")
+
+
 def _verify_published_release(release_id: int, tag: str, commit_sha: str, expected_assets: list[str], expected_archive_size: int, expected_checksum: str) -> dict[str, Any]:
     """Verify the final GitHub Release and all uploaded assets through the API."""
     owner = quote(github_owner(), safe="")
@@ -1964,7 +1994,7 @@ def _verify_published_release(release_id: int, tag: str, commit_sha: str, expect
     head_payload = head.json() if isinstance(head.json(), dict) else {}
     actual_head_sha = str(((head_payload.get("object") or {}).get("sha")) or "")
     if actual_head_sha != commit_sha:
-        raise UpdateError(f"GitHub ветка {target_branch} указывает на другой коммит после публикации: {actual_head_sha or 'отсутствует'} != {commit_sha}")
+        _verify_routing_advance(owner, repo, commit_sha, actual_head_sha)
     return {
         "release_id": int(payload.get("id") or release_id),
         "release_url": str(payload.get("html_url") or ""),

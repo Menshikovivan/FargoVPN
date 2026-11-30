@@ -109,6 +109,12 @@ def test_main_sync_builds_exact_tree_without_base_tree(monkeypatch, failure):
         {'path': 'renamed.sh', 'type': 'blob', 'mode': '100755', 'sha': renamed_sha},
         {'path': 'updated.bin', 'type': 'blob', 'mode': '100644', 'sha': blob_sha},
     ]
+    upstream = [
+        {'path': '.github/workflows/sync-fargovpn-routing.yml', 'type': 'blob', 'mode': '100644', 'sha': old_sha},
+        {'path': 'routing/public/new.dat', 'type': 'blob', 'mode': '100644', 'sha': old_sha},
+        {'path': 'routing/sync.mjs', 'type': 'blob', 'mode': '100755', 'sha': old_sha},
+    ]
+    expected_entries.extend(upstream)
     backup_ref = 'backup/before-v5.1.11-test'
     restored = []
     deleted = []
@@ -132,6 +138,7 @@ def test_main_sync_builds_exact_tree_without_base_tree(monkeypatch, failure):
                 {'path': 'keep.txt', 'type': 'blob', 'mode': '100644', 'sha': old_sha},
                 {'path': 'updated.bin', 'type': 'blob', 'mode': '100644', 'sha': old_sha},
                 {'path': 'obsolete.md', 'type': 'blob', 'mode': '100644', 'sha': renamed_sha},
+                *upstream,
             ]})
         if method == 'POST' and path.endswith('/git/refs'):
             return Resp(201, {'ref': f'refs/heads/{backup_ref}'})
@@ -166,6 +173,8 @@ def test_main_sync_builds_exact_tree_without_base_tree(monkeypatch, failure):
         archive.write_bytes(b'archive')
         monkeypatch.setattr(m, '_github_main_public_files', lambda *_args: {
             'copy.bin': new, 'keep.txt': keep, 'renamed.sh': renamed, 'updated.bin': new,
+            'routing/sync.mjs': b'stale generator', 'routing/public/deleted.json': b'obsolete profile',
+            '.github/workflows/sync-fargovpn-routing.yml': b'old workflow',
         })
         args = (archive, '5.1.11', hashlib.sha256(b'archive').hexdigest())
         if failure:
@@ -380,3 +389,29 @@ def test_client_build_version_matches_runtime():
     script = (ROOT / 'static/panel.js').read_text(encoding='utf-8')
     match = re.search(r"const PANEL_BUILD_VERSION = '([^']+)';", script)
     assert match and match.group(1) == (ROOT / 'VERSION').read_text().strip()
+
+
+@pytest.mark.parametrize("status,path,accepted", [
+    ("ahead", "routing/public/new.dat", True),
+    ("ahead", ".github/workflows/sync-fargovpn-routing.yml", True),
+    ("ahead", "routing/sync.mjs", True),
+    ("ahead", ".github/workflows/ci.yml", False),
+    ("ahead", "routing-other/app.py", False),
+    ("ahead", "app/install.sh", False),
+    ("diverged", "routing/public/new.dat", False),
+])
+def test_release_verification_with_concurrent_routing(monkeypatch, status, path, accepted):
+    manager = load_update_module()
+    release, head = "a" * 40, "b" * 40
+    class Comparison:
+        status_code = 200
+        def json(self):
+            return {"status": status, "merge_base_commit": {"sha": release}}
+    monkeypatch.setattr(manager, "github_request", lambda *args, **kwargs: Comparison())
+    monkeypatch.setattr(manager, "_github_main_tree_state", lambda owner, repo, sha:
+                        {} if sha == release else {path: ("blob", "100644", "c" * 40)})
+    if accepted:
+        manager._verify_routing_advance("test", "repo", release, head)
+    else:
+        with pytest.raises(manager.UpdateError):
+            manager._verify_routing_advance("test", "repo", release, head)
