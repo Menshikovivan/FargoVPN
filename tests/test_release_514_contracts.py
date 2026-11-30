@@ -140,9 +140,9 @@ def test_settings_push_registration_has_no_timestamp_churn_and_reload_guard():
     panel = (APP / "static" / "panel.js").read_text(encoding="utf-8")
     assert "push_reset" not in push
     assert "getRegistration(expected)" in push
-    assert "sessionStorage.getItem(reloadKey" in panel
-    assert "sessionStorage.setItem(reloadKey" in panel
-    assert "if (reloaded)" in panel
+    registration = panel.split("function initServiceWorker()", 1)[1].split("function installGlobalErrorCapture()", 1)[0]
+    assert "controllerchange" in registration
+    assert "location.reload(" not in registration
 
 
 def test_static_assets_are_prefix_aware():
@@ -217,10 +217,38 @@ def test_github_422_is_not_treated_as_success(monkeypatch):
         m._prepare_release_tag("v5.1.14", "a" * 40)
 
 
-def test_service_worker_reload_marker_is_not_time_limited():
-    panel = (APP / "static" / "panel.js").read_text(encoding="utf-8")
-    assert "marker.version === version" in panel
-    assert "now - Number(marker.at || 0) <" not in panel
+def test_worker_activation_keeps_draft_until_user_refreshes():
+    import os
+    sync_playwright = pytest.importorskip("playwright.sync_api").sync_playwright
+
+    html = """<!doctype html><meta charset="utf-8"><meta name="fargovpn-sw-url" content="/worker.js">
+    <textarea id="draft"></textarea><script src="/panel.js"></script>"""
+    with sync_playwright() as playwright:
+        browser = playwright.chromium.launch(executable_path=os.environ.get("FARGOVPN_CHROMIUM"))
+        page = browser.new_page()
+        page.route("https://panel.test/", lambda route: route.fulfill(content_type="text/html", body=html))
+        page.route("**/panel.js", lambda route: route.fulfill(path=APP / "static" / "panel.js"))
+        page.route("**/api/**", lambda route: route.fulfill(json={"ok": True, "total": 0}))
+        page.add_init_script("""
+          const workers = new EventTarget();
+          workers.register = async () => ({waiting: null});
+          workers.controller = null;
+          Object.defineProperty(navigator, 'serviceWorker', {value: workers});
+        """)
+        page.goto("https://panel.test/")
+        page.locator("#draft").fill("Сохранить текст")
+        origin = page.evaluate("performance.timeOrigin")
+        page.evaluate("""() => {
+          const workers = navigator.serviceWorker;
+          workers.controller = {};
+          workers.dispatchEvent(new Event('controllerchange'));
+          workers.controller = {};
+          workers.dispatchEvent(new Event('controllerchange'));
+        }""")
+        page.get_by_text("Доступна новая версия. Обновите страницу, когда закончите работу.").wait_for()
+        assert page.evaluate("performance.timeOrigin") == origin
+        assert page.locator("#draft").input_value() == "Сохранить текст"
+        browser.close()
 
 
 def test_logs_download_url_is_prefix_aware():

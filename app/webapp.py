@@ -1471,7 +1471,41 @@ def _cabinet_markup(username: str, user: dict[str, Any], sub_url: str) -> str:
     cabinet_logout_url = html.escape(public_path("/api/cabinet/logout"), quote=True)
     cabinet_connection_url = html.escape(public_path("/cabinet/connection"), quote=True)
     cabinet_home_url = html.escape(public_path("/cabinet"), quote=True)
-    return f"""<!doctype html><html lang="ru" data-version="{html.escape(update_manager.current_version(), quote=True)}"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover"><meta name="theme-color" content="#10161a"><meta name="apple-mobile-web-app-capable" content="yes"><meta name="apple-mobile-web-app-status-bar-style" content="black-translucent"><link rel="manifest" href="{html.escape(public_path("/cabinet/manifest.webmanifest"), quote=True)}?v={html.escape(update_manager.current_version())}"><link rel="apple-touch-icon" sizes="180x180" href="{html.escape(public_path("/static/icons/apple-touch-icon-v524.png"), quote=True)}"><link rel="stylesheet" href="{html.escape(public_path('/static/panel.css'), quote=True)}?v={html.escape(update_manager.current_version())}"><link rel="stylesheet" href="{html.escape(public_path('/static/console-grid.css'), quote=True)}?v={html.escape(update_manager.current_version())}"><link rel="stylesheet" href="{html.escape(public_path('/static/console-mobile.css'), quote=True)}?v={html.escape(update_manager.current_version())}"><script src="https://telegram.org/js/telegram-web-app.js"></script><title>Личный кабинет · {html.escape(str(config.SERVICE_NAME))}</title></head><body class="cabinet-page"><div class="cabinet-shell"><header class="cabinet-head"><div><div class="cabinet-brand">{_brand_mark()}{html.escape(str(config.SERVICE_NAME))}</div><div class="cabinet-subtitle">Личный кабинет</div></div><button type="button" id="cabinet-logout" class="button secondary small">Выйти</button></header><main class="cabinet-main"><section class="cabinet-welcome"><div><div class="cabinet-eyebrow">Здравствуйте</div><h1>{username_clean}</h1><p>Управляйте подпиской, копируйте ссылку подключения и код приглашения.</p></div><span class="badge {status_cls}">{status}</span></section><section class="cabinet-actions"><a class="button" href="https://t.me/{bot_username}?start=renew">🔄 Продлить подписку</a><a class="button secondary" href="{cabinet_connection_url}">📱 Как подключиться</a></section><section class="cabinet-grid"><div class="card cabinet-card cabinet-primary"><div class="cabinet-card-title"><span>📋 Моя подписка</span><span class="cabinet-online {'is-online' if online else ''}">{'● Онлайн' if online else '○ Не в сети'}</span></div><div class="cabinet-number">{remaining}</div><div class="muted">Осталось</div><div class="cabinet-facts"><div><span>До</span><b>{html.escape(expiry_text)}</b></div><div><span>Использовано</span><b>{bytes_to_gb(used)} GB</b></div><div><span>Лимит</span><b>{quota}</b></div></div></div><div class="card cabinet-card"><h2>🔗 Ссылка подписки</h2><p class="muted">Используйте её в совместимых VPN-клиентах.</p><div class="cabinet-copy"><input id="cabinet-sub-url" value="{sub_escaped}" readonly><button type="button" id="cabinet-copy" class="button">Копировать</button></div><div id="cabinet-copy-result" class="muted cabinet-result"></div></div><div class="card cabinet-card"><h2>📊 Трафик</h2><div class="cabinet-traffic"><div><span>Отдано</span><b>{bytes_to_gb(up)} GB</b></div><div><span>Скачано</span><b>{bytes_to_gb(down)} GB</b></div><div><span>Всего</span><b>{bytes_to_gb(used)} GB</b></div></div></div><div class="card cabinet-card"><h2>🎟 Код приглашения</h2><p class="muted">Приглашённый пользователь должен зарегистрироваться по коду и хотя бы один раз успешно оплатить подписку. После первой подтверждённой оплаты вы получите +10 бесплатных дней.</p><div class="cabinet-copy"><input id="cabinet-invite-code" value="{invite_code}" readonly><button type="button" id="cabinet-copy-invite" class="button">Копировать</button></div></div><div class="card cabinet-card"><h2>📱 Подключение</h2><p>Откройте ссылку подписки в VPN-клиенте или инструкции для устройства.</p><a class="button secondary" href="{cabinet_connection_url}">Инструкция по подключению</a><a class="button secondary" href="https://t.me/{bot_username}">Открыть Telegram-бота</a></div></section><section class="card cabinet-support"><h2>Нужна помощь?</h2><p class="muted">Для обращения к администратору используйте Telegram-бота.</p><a class="button" href="https://t.me/{bot_username}">💬 Открыть поддержку в Telegram</a></section></main></div><script>(function(){{const tg=window.Telegram&&window.Telegram.WebApp;try{{if(tg){{tg.ready();tg.expand();if(tg.disableVerticalSwipes)tg.disableVerticalSwipes();}}}}catch(_e){{}}const copy=document.getElementById('cabinet-copy');const input=document.getElementById('cabinet-sub-url');const result=document.getElementById('cabinet-copy-result');copy&&copy.addEventListener('click',async()=>{{try{{await navigator.clipboard.writeText(input.value);result.textContent='✅ Ссылка скопирована';}}catch(e){{input.select();document.execCommand('copy');result.textContent='✅ Ссылка скопирована';}}}});const inviteCopy=document.getElementById('cabinet-copy-invite');const inviteInput=document.getElementById('cabinet-invite-code');inviteCopy&&inviteCopy.addEventListener('click',async()=>{{try{{await navigator.clipboard.writeText(inviteInput.value);inviteCopy.textContent='✅ Скопировано';}}catch(e){{inviteInput.select();document.execCommand('copy');inviteCopy.textContent='✅ Скопировано';}}setTimeout(()=>inviteCopy.textContent='Копировать',1500);}});document.getElementById('cabinet-logout')?.addEventListener('click',async()=>{{try{{await fetch('{cabinet_logout_url}',{{method:'POST',credentials:'same-origin'}});}}finally{{location.href='{cabinet_home_url}';}}}});}})();</script></body></html>"""
+    return f"""<!doctype html><html lang="ru" data-version="{html.escape(update_manager.current_version(), quote=True)}"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover"><meta name="theme-color" content="#10161a"><meta name="apple-mobile-web-app-capable" content="yes"><meta name="apple-mobile-web-app-status-bar-style" content="black-translucent"><link rel="manifest" href="{html.escape(public_path("/cabinet/manifest.webmanifest"), quote=True)}?v={html.escape(update_manager.current_version())}"><link rel="apple-touch-icon" sizes="180x180" href="{html.escape(public_path("/static/icons/apple-touch-icon-v524.png"), quote=True)}"><link rel="stylesheet" href="{html.escape(public_path('/static/panel.css'), quote=True)}?v={html.escape(update_manager.current_version())}"><link rel="stylesheet" href="{html.escape(public_path('/static/console-grid.css'), quote=True)}?v={html.escape(update_manager.current_version())}"><link rel="stylesheet" href="{html.escape(public_path('/static/console-mobile.css'), quote=True)}?v={html.escape(update_manager.current_version())}"><script src="https://telegram.org/js/telegram-web-app.js"></script><title>Личный кабинет · {html.escape(str(config.SERVICE_NAME))}</title></head><body class="cabinet-page"><div class="cabinet-shell"><header class="cabinet-head"><div><div class="cabinet-brand">{_brand_mark()}{html.escape(str(config.SERVICE_NAME))}</div><div class="cabinet-subtitle">Личный кабинет</div></div><button type="button" id="cabinet-logout" class="button secondary small">Выйти</button></header><div id="cabinet-logout-result" role="alert"></div><main class="cabinet-main"><section class="cabinet-welcome"><div><div class="cabinet-eyebrow">Здравствуйте</div><h1>{username_clean}</h1><p>Управляйте подпиской, копируйте ссылку подключения и код приглашения.</p></div><span class="badge {status_cls}">{status}</span></section><section class="cabinet-actions"><a class="button" href="https://t.me/{bot_username}?start=renew">🔄 Продлить подписку</a><a class="button secondary" href="{cabinet_connection_url}">📱 Как подключиться</a></section><section class="cabinet-grid"><div class="card cabinet-card cabinet-primary"><div class="cabinet-card-title"><span>📋 Моя подписка</span><span class="cabinet-online {'is-online' if online else ''}">{'● Онлайн' if online else '○ Не в сети'}</span></div><div class="cabinet-number">{remaining}</div><div class="muted">Осталось</div><div class="cabinet-facts"><div><span>До</span><b>{html.escape(expiry_text)}</b></div><div><span>Использовано</span><b>{bytes_to_gb(used)} GB</b></div><div><span>Лимит</span><b>{quota}</b></div></div></div><div class="card cabinet-card"><h2>🔗 Ссылка подписки</h2><p class="muted">Используйте её в совместимых VPN-клиентах.</p><div class="cabinet-copy"><input id="cabinet-sub-url" aria-label="Ссылка подписки" value="{sub_escaped}" readonly><button type="button" id="cabinet-copy" class="button">Копировать</button></div><div id="cabinet-copy-result" class="muted cabinet-result" role="status"></div></div><div class="card cabinet-card"><h2>📊 Трафик</h2><div class="cabinet-traffic"><div><span>Отдано</span><b>{bytes_to_gb(up)} GB</b></div><div><span>Скачано</span><b>{bytes_to_gb(down)} GB</b></div><div><span>Всего</span><b>{bytes_to_gb(used)} GB</b></div></div></div><div class="card cabinet-card"><h2>🎟 Код приглашения</h2><p class="muted">Приглашённый пользователь должен зарегистрироваться по коду и хотя бы один раз успешно оплатить подписку. После первой подтверждённой оплаты вы получите +10 бесплатных дней.</p><div class="cabinet-copy"><input id="cabinet-invite-code" aria-label="Код приглашения" value="{invite_code}" readonly><button type="button" id="cabinet-copy-invite" class="button">Копировать</button></div><div id="cabinet-invite-result" class="muted cabinet-result" role="status"></div></div><div class="card cabinet-card"><h2>📱 Подключение</h2><p>Откройте ссылку подписки в VPN-клиенте или инструкции для устройства.</p><a class="button secondary" href="{cabinet_connection_url}">Инструкция по подключению</a><a class="button secondary" href="https://t.me/{bot_username}">Открыть Telegram-бота</a></div></section><section class="card cabinet-support"><h2>Нужна помощь?</h2><p class="muted">Для обращения к администратору используйте Telegram-бота.</p><a class="button" href="https://t.me/{bot_username}">💬 Открыть поддержку в Telegram</a></section></main></div><script>(function(){{const tg=window.Telegram&&window.Telegram.WebApp;try{{if(tg){{tg.ready();tg.expand();if(tg.disableVerticalSwipes)tg.disableVerticalSwipes();}}}}catch(_e){{}}function bindCopy(buttonId, inputId, resultId, successText) {{
+  const input = document.getElementById(inputId);
+  const result = document.getElementById(resultId);
+  document.getElementById(buttonId).addEventListener('click', async () => {{
+    if (!input.value) {{ result.textContent = 'Пока нечего копировать.'; return; }}
+    try {{
+      await navigator.clipboard.writeText(input.value);
+    }} catch {{
+      input.focus();
+      input.select();
+      let copied = false;
+      try {{ copied = document.execCommand('copy'); }} catch {{}}
+      if (!copied) {{
+        result.textContent = 'Текст выделен. Выберите «Копировать» или нажмите Ctrl+C.';
+        return;
+      }}
+    }}
+    result.textContent = successText;
+  }});
+}}
+bindCopy('cabinet-copy', 'cabinet-sub-url', 'cabinet-copy-result', 'Ссылка скопирована.');
+bindCopy('cabinet-copy-invite', 'cabinet-invite-code', 'cabinet-invite-result', 'Код скопирован.');
+const logout = document.getElementById('cabinet-logout');
+logout.addEventListener('click', async () => {{
+  logout.disabled = true;
+  try {{
+    const response = await fetch('{cabinet_logout_url}', {{method:'POST', credentials:'same-origin'}});
+    if (!response.ok || !(await response.json()).ok) throw new Error();
+    location.href = '{cabinet_home_url}';
+  }} catch {{
+    logout.disabled = false;
+    document.getElementById('cabinet-logout-result').textContent = 'Не удалось подтвердить выход. Проверьте соединение и нажмите «Выйти» ещё раз.';
+  }}
+}});
+}})();</script></body></html>"""
 
 
 def event_for_web(event: dict[str, Any], tg_id: int) -> dict[str, Any]:
@@ -2391,6 +2425,46 @@ def profile_page(request: Request):
     return page(request, "Профиль и вход", body, "profile")
 
 
+def _dashboard_message_feed(connection) -> dict[str, Any]:
+    """The latest six incoming/outgoing events and today's count, in panel local time."""
+    if not connection.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='user_events'").fetchone():
+        return {"today": 0, "items": []}
+    today = connection.execute(
+        "SELECT COUNT(*) FROM user_events WHERE direction IN ('in','out') AND created_at>=?",
+        (utc_sql_day_start_for_local(now_local()),),
+    ).fetchone()[0]
+    with_users = connection.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='users'").fetchone()
+    identity_columns = "users.username,users.display_name,users.notes" if with_users else "'' AS username,'' AS display_name,'' AS notes"
+    join_users = "LEFT JOIN users ON users.tg_id=events.tg_id" if with_users else ""
+    rows = connection.execute(
+        f"""SELECT events.id,events.tg_id,events.text,events.created_at,{identity_columns}
+            FROM user_events AS events {join_users}
+            WHERE events.direction IN ('in','out') ORDER BY events.id DESC LIMIT 6"""
+    ).fetchall()
+    items = []
+    for row in rows:
+        tg_id = int(row["tg_id"])
+        name = _panel_user_label(tg_id, row["username"], row["display_name"], row["notes"])
+        parts = name.replace("@", " ").split()
+        preview = " ".join(str(row["text"] or "").split()) or "Без текста"
+        items.append({
+            "id": int(row["id"]), "tg_id": tg_id,
+            "name": name.lstrip("@"), "initials": "".join(part[:1] for part in parts[:2]).upper() or "?",
+            "preview": preview if len(preview) <= 74 else preview[:73] + "…",
+            "time": fmt_event_timestamp(row["created_at"], "%H:%M"),
+        })
+    return {"today": int(today or 0), "items": items}
+
+
+def _dashboard_message_markup(item: dict[str, Any]) -> str:
+    return (
+        f'<a class="dash-message" data-event-id="{item["id"]}" href="/messages?tg_id={item["tg_id"]}">'
+        f'<span class="avatar avatar-{item["tg_id"] % 5 + 1}">{html.escape(item["initials"])}</span>'
+        f'<span class="dash-message-copy"><strong>{html.escape(item["name"])}</strong><small>{html.escape(item["preview"])}</small></span>'
+        f'<span class="dash-message-time">{html.escape(item["time"])}</span></a>'
+    )
+
+
 @app.get("/", response_class=HTMLResponse)
 def dashboard(request: Request):
     require_auth(request)
@@ -2437,33 +2511,7 @@ def dashboard(request: Request):
             (month_start,),
         ).fetchone()[0] or 0)
         payment_count = int(connection.execute("SELECT COUNT(*) FROM payments WHERE status='approved' AND created_at>=?", (month_start,)).fetchone()[0] or 0)
-        user_events_exists = bool(connection.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='user_events'").fetchone())
-        users_table_exists = bool(connection.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='users'").fetchone())
-        today_start = utc_sql_day_start_for_local(now_local())
-        messages_today = int(connection.execute(
-            "SELECT COUNT(*) FROM user_events WHERE direction IN ('in','out') AND created_at>=?", (today_start,)
-        ).fetchone()[0] or 0) if user_events_exists else 0
-        if user_events_exists and users_table_exists:
-            recent_events = connection.execute(
-                """SELECT events.tg_id,events.username AS event_username,
-                          COALESCE(users.username,'') AS username,
-                          COALESCE(users.display_name,'') AS display_name,
-                          COALESCE(users.notes,'') AS notes,
-                          events.direction,events.text,events.created_at
-                     FROM user_events AS events
-                     LEFT JOIN users ON users.tg_id=events.tg_id
-                    WHERE events.direction IN ('in','out')
-                    ORDER BY events.id DESC LIMIT 6"""
-            ).fetchall()
-        elif user_events_exists:
-            recent_events = connection.execute(
-                """SELECT tg_id,username AS event_username,'' AS username,
-                          '' AS display_name,'' AS notes,direction,text,created_at
-                     FROM user_events WHERE direction IN ('in','out')
-                    ORDER BY id DESC LIMIT 6"""
-            ).fetchall()
-        else:
-            recent_events = []
+        message_feed = _dashboard_message_feed(connection)
 
     recent_audit = []
     try:
@@ -2484,33 +2532,10 @@ def dashboard(request: Request):
     unread_total = int(unread_snapshot.get("total") or 0)
     version = str(update_manager.current_version())
 
-    def initials(name: str) -> str:
-        parts = [part for part in name.replace("@", " ").split() if part]
-        return (parts[0][:1] + (parts[1][:1] if len(parts) > 1 else "")).upper() if parts else "?"
-
-    def compact_text(value: str, limit: int = 74) -> str:
-        value = " ".join(str(value or "").split()) or "Без текста"
-        return html.escape(value if len(value) <= limit else value[:limit - 1] + "…")
-
-    def status_dot(state: str, label: str) -> str:
-        state = state if state in {"ok", "warn", "bad", "neutral"} else "neutral"
-        return f'<span class="system-state {state}"><i></i>{html.escape(label)}</span>'
-
-    message_items: list[str] = []
-    # Message history is not a source of current Telegram usernames.
-    for row in recent_events:
-        event_tg_id = int(row["tg_id"] or 0)
-        current_handle = cabinet_service.public_username(event_tg_id, row["username"])
-        name = _panel_user_label(
-            event_tg_id, current_handle, row["display_name"], row["notes"]
-        )
-        message_items.append(
-            f'<a class="dash-message" href="/messages?tg_id={int(row["tg_id"])}">'
-            f'<span class="avatar avatar-{(int(row["tg_id"]) % 5) + 1}">{html.escape(initials(name))}</span>'
-            f'<span class="dash-message-copy"><strong>{html.escape(name.lstrip("@"))}</strong><small>{compact_text(row["text"])}</small></span>'
-            f'<span class="dash-message-time">{html.escape(fmt_event_timestamp(row["created_at"], "%H:%M"))}</span></a>'
-        )
-    messages_html = "".join(message_items) or '<div class="empty-mini">Новых сообщений пока нет.</div>'
+    messages_today = message_feed["today"]
+    messages_html = "".join(_dashboard_message_markup(item) for item in message_feed["items"])
+    if not messages_html:
+        messages_html = '<div class="empty-mini">Новых сообщений пока нет.</div>'
 
     activity_items: list[str] = []
     for row in recent_audit:
@@ -2538,16 +2563,16 @@ def dashboard(request: Request):
         '</div>'
     )
 
-    nav_unread = f'<span class="header-counter">{unread_total}</span>' if unread_total else ''
-    body = f"""<header class="dash-header"><div><h1>Обзор</h1><div class="subtitle">Фактические показатели сервера и пользователей · обновляется автоматически</div></div><div class="header-tools"><label class="global-search"><span>⌕</span><input type="search" placeholder="Поиск пользователей, сообщений…" aria-label="Поиск по панели" data-panel-search inputmode="search" autocomplete="off" autocapitalize="none" autocorrect="off" spellcheck="false" aria-autocomplete="none" enterkeyhint="search" data-1p-ignore="true" data-lpignore="true" data-bwignore="true" data-form-type="other"></label><a class="header-icon" href="/settings" aria-label="Настройки">◐</a><a class="header-icon has-counter" href="/messages" aria-label="Сообщения">♧{nav_unread}</a><a class="header-icon" href="/logout" aria-label="Выйти">↪</a></div></header>{source_notice}
+    nav_unread = f'<span class="header-counter" data-unread-total{"" if unread_total else " hidden"}>{unread_total or ""}</span>'
+    body = f"""<header class="dash-header"><h1>Обзор</h1><div class="header-tools"><label class="global-search"><span>⌕</span><input type="search" placeholder="Поиск пользователей…" aria-label="Поиск пользователей" data-panel-search inputmode="search" autocomplete="off" autocapitalize="none" autocorrect="off" spellcheck="false" aria-autocomplete="none" enterkeyhint="search" data-1p-ignore="true" data-lpignore="true" data-bwignore="true" data-form-type="other"></label><a class="header-icon" href="/settings" aria-label="Настройки">Настройки</a><a class="header-icon has-counter" href="/messages" aria-label="Сообщения">Сообщения{nav_unread}</a><a class="header-icon" href="/logout" aria-label="Выйти">Выйти</a></div></header>{source_notice}
 <div class="dash-kpis">
 <div class="dash-kpi purple"><span class="kpi-icon">♙</span><div><span class="kpi-label">Всего пользователей</span><strong>{total:,}</strong><small>Активных: {active}</small></div></div>
 <div class="dash-kpi blue"><span class="kpi-icon">♕</span><div><span class="kpi-label">Активные подписки</span><strong>{active:,}</strong><small>Истекают за 7 дней: {expiring}</small><small>Доля активных: {int(active / total * 100) if total else 0}%</small></div></div>
-<div class="dash-kpi green"><span class="kpi-icon">↗</span><div><span class="kpi-label">Доход (месяц)</span><strong>{revenue:,.0f} ₽</strong><small>Подтверждено платежей: {payment_count}</small></div></div>
-<div class="dash-kpi gold"><span class="kpi-icon">▱</span><div><span class="kpi-label">Сообщения (сегодня)</span><strong>{messages_today}</strong><small>Непрочитанных: {unread_total}</small></div></div>
+<div class="dash-kpi green"><span class="kpi-icon">↗</span><div><span class="kpi-label">Доход (месяц)</span><strong>{revenue:,.0f} ₽</strong><small>Платежей: {payment_count}</small></div></div>
+<div class="dash-kpi gold"><span class="kpi-icon">▱</span><div><span class="kpi-label">Сообщения (сегодня)</span><strong data-dashboard-messages-today>{messages_today}</strong><small>Непрочитанных: <span data-dashboard-unread>{unread_total}</span></small></div></div>
 </div>
 <div class="panel-matrix">
-<div class="card dash-card server-resources-main"><div class="dash-section-head"><div><h2>Ресурсы сервера</h2><span>Текущая нагрузка в реальном времени</span></div><a href="/monitoring">Подробный мониторинг</a></div><div class="resources-grid"><div class="resource-box"><div class="resource-box-head"><span>CPU</span><b id="dash-cpu-main">{cpu:.0f}%</b></div><div class="resource-bar large"><span id="dash-cpu-main-bar" style="width:{cpu}%"></span></div></div><div class="resource-box"><div class="resource-box-head"><span>RAM</span><b id="dash-ram-main">{ram:.0f}%</b></div><div class="resource-bar large"><span id="dash-ram-main-bar" style="width:{ram}%"></span></div></div><div class="resource-box"><div class="resource-box-head"><span>Диск</span><b id="dash-disk-main">{disk:.0f}%</b></div><div class="resource-bar large"><span id="dash-disk-main-bar" style="width:{disk}%"></span></div></div><div class="resource-box network"><div class="resource-box-head"><span>Скорость сети</span><b><span id="dash-net-down-main">↓ —</span> · <span id="dash-net-up-main">↑ —</span></b></div><div class="network-caption"><span>Входящая</span><span>Исходящая</span></div></div></div><div class="server-resource-footer"><span>Обновляется автоматически</span><time id="dash-metrics-updated-main">Сейчас</time></div></div>
+<div class="card dash-card server-resources-main"><div class="dash-section-head"><div><h2>Ресурсы сервера</h2></div><a href="/monitoring">Мониторинг</a></div><div class="resources-grid"><div class="resource-box"><div class="resource-box-head"><span>CPU</span><b id="dash-cpu-main">{cpu:.0f}%</b></div><div class="resource-bar large"><span id="dash-cpu-main-bar" style="width:{cpu}%"></span></div></div><div class="resource-box"><div class="resource-box-head"><span>RAM</span><b id="dash-ram-main">{ram:.0f}%</b></div><div class="resource-bar large"><span id="dash-ram-main-bar" style="width:{ram}%"></span></div></div><div class="resource-box"><div class="resource-box-head"><span>Диск</span><b id="dash-disk-main">{disk:.0f}%</b></div><div class="resource-bar large"><span id="dash-disk-main-bar" style="width:{disk}%"></span></div></div><div class="resource-box network"><div class="resource-box-head"><span>Скорость сети</span></div><dl class="network-speeds"><div><dt>Приём</dt><dd id="dash-net-down-main">—</dd></div><div><dt>Передача</dt><dd id="dash-net-up-main">—</dd></div></dl></div></div><div class="server-resource-footer"><span>Обновляется автоматически</span><time id="dash-metrics-updated-main">Сейчас</time></div></div>
 <div class="card dash-card system-card"><div class="dash-section-head"><div><h2>Состояние системы</h2><span>Живой статус служб и резервного копирования</span></div><time id="system-status-updated">Сейчас</time></div><div class="system-list">
 <div><span>Бот</span><span class="system-state {"ok" if bot_status else "bad"}" id="system-bot-state"><i></i>{"Работает" if bot_status else "Остановлен"}</span></div>
 <div><span>Веб-панель</span><span class="system-state {"ok" if web_status else "bad"}" id="system-web-state"><i></i>{"Работает" if web_status else "Остановлена"}</span></div>
@@ -2558,20 +2583,74 @@ def dashboard(request: Request):
 <div><span>Резервные копии</span><span class="system-state {html.escape(str(backup_status["state"]))}" id="system-backup-state"><i></i>{html.escape(str(backup_status["label"]))}</span></div>
 <div><span>Версия</span><span class="system-state neutral" id="system-version-state"><i></i>v{html.escape(version)}</span></div>
 </div></div>
-<div class="card dash-card quick-card"><div class="dash-section-head"><div><h2>Быстрые действия</h2><span>Основные операции администратора</span></div></div>{quick_actions}</div>
-<div class="card dash-card journal-card"><div class="dash-section-head"><h2>Сообщения и активность</h2></div><div class="record-part messages-card compact-messages-card"><div class="dash-section-head"><div><h3>Последние сообщения</h3><span>Свежая переписка пользователей</span></div><a href="/messages">Все сообщения</a></div><div class="dash-messages">{messages_html}</div></div><div class="record-part activity-card"><div class="dash-section-head"><div><h3>Недавняя активность</h3><span>Последние действия в панели</span></div><a href="/audit">Вся активность</a></div><div class="activity-list">{activity_html}</div></div></div>
+<div class="card dash-card quick-card"><div class="dash-section-head"><div><h2>Быстрые действия</h2></div></div>{quick_actions}</div>
+<div class="card dash-card journal-card"><div class="dash-section-head"><h2>Сообщения и активность</h2></div><div class="record-part messages-card compact-messages-card"><div class="dash-section-head"><div><h3>Последние сообщения</h3><span>Свежая переписка пользователей</span></div><a href="/messages">Все сообщения</a></div><div class="dash-messages" data-dashboard-messages>{messages_html}</div></div><div class="record-part activity-card"><div class="dash-section-head"><div><h3>Недавняя активность</h3><span>Последние действия в панели</span></div><a href="/audit">Вся активность</a></div><div class="activity-list">{activity_html}</div></div></div>
 </div>
 </div>"""
     script = """<script>
 (function(){
-function setMetric(id,value){const node=document.getElementById(id);if(node)node.textContent=Math.round(Number(value)||0)+'%'}
-function setBar(id,value){const node=document.getElementById(id);if(node)node.style.width=Math.min(100,Math.max(0,Number(value)||0))+'%'}
-function setText(id,value){const node=document.getElementById(id);if(node)node.textContent=String(value??'—')}
-async function dashboardTick(){try{const response=await fetch('/api/metrics',{cache:'no-store',credentials:'same-origin',headers:{Accept:'application/json'}});if(!response.ok)throw new Error('metrics');const d=await response.json();setMetric('dash-cpu-main',d.cpu);setMetric('dash-ram-main',d.ram);setMetric('dash-disk-main',d.disk);setBar('dash-cpu-main-bar',d.cpu);setBar('dash-ram-main-bar',d.ram);setBar('dash-disk-main-bar',d.disk);setText('dash-net-down-main','↓ '+(d.net_down||'0 Б/с'));setText('dash-net-up-main','↑ '+(d.net_up||'0 Б/с'));const now=new Date().toLocaleTimeString();const stamp=document.getElementById('dash-metrics-updated');if(stamp)stamp.textContent='Обновлено '+now;const stampMain=document.getElementById('dash-metrics-updated-main');if(stampMain)stampMain.textContent='Обновлено '+now;}catch(e){const stamp=document.getElementById('dash-metrics-updated');if(stamp)stamp.textContent='Нет свежих данных';const stampMain=document.getElementById('dash-metrics-updated-main');if(stampMain)stampMain.textContent='Нет свежих данных'}}
-async function loop(){await dashboardTick();window.setTimeout(loop,3000)}
-loop();
-async function refreshSystemStatus(){try{const response=await fetch('/api/system-status',{cache:'no-store',credentials:'same-origin',headers:{Accept:'application/json'}});if(!response.ok)throw new Error('system-status');const d=await response.json();const state=(ok,on,off)=>ok?['ok',on]:['bad',off];const apply=(id,pair)=>{const node=document.getElementById(id);if(!node)return;node.className='system-state '+pair[0];node.innerHTML='<i></i>'+pair[1]};apply('system-bot-state',state(!!d.bot,'Работает','Остановлен'));apply('system-web-state',state(!!d.web,'Работает','Остановлена'));apply('system-xui-state',state(!!d.xui,'Работает','Нет связи'));const xray=document.getElementById('system-xray-state');if(xray){const running=['running','running (pid 0)'].includes(String(d.xray||''));xray.className='system-state '+(running?'ok':'neutral');xray.innerHTML='<i></i>'+(running?'Работает':String(d.xray||'Нет данных'))}const tcp=document.getElementById('system-tcp-state');if(tcp)tcp.innerHTML='<i></i>'+String(d.tcp_count??'0');apply('system-db-state',state(!!d.database,'Работает','Ошибка'));const backup=document.getElementById('system-backup-state');if(backup){backup.className='system-state '+(d.backup?.state||'neutral');backup.innerHTML='<i></i>'+String(d.backup?.label||'Нет данных')}const version=document.getElementById('system-version-state');if(version){version.className='system-state neutral';version.innerHTML='<i></i>v'+String(d.version||'—')}const stamp=document.getElementById('system-status-updated');if(stamp)stamp.textContent='Обновлено '+new Date().toLocaleTimeString()}catch(e){const stamp=document.getElementById('system-status-updated');if(stamp)stamp.textContent='Нет свежих данных'}}
-refreshSystemStatus();window.setInterval(refreshSystemStatus,10000);
+function setText(id, value) {
+  const node = document.getElementById(id);
+  if (node) node.textContent = value;
+}
+function setPercent(name, value) {
+  const percent = typeof value === 'number' && Number.isFinite(value) ? value : null;
+  setText('dash-' + name + '-main', percent === null ? '—' : Math.round(percent) + '%');
+  const bar = document.getElementById('dash-' + name + '-main-bar');
+  if (bar) bar.style.width = (percent === null ? 0 : Math.min(100, Math.max(0, percent))) + '%';
+}
+async function dashboardTick() {
+  let stamp = 'Нет свежих данных';
+  try {
+    const response = await fetch('/api/metrics', {cache:'no-store', credentials:'same-origin', headers:{Accept:'application/json'}});
+    if (response.ok) {
+      const data = await response.json();
+      for (const metric of ['cpu', 'ram', 'disk']) setPercent(metric, data[metric]);
+      setText('dash-net-down-main', data.net_down ?? '—');
+      setText('dash-net-up-main', data.net_up ?? '—');
+      if ([data.cpu, data.ram, data.disk].some(Number.isFinite)) stamp = 'Обновлено ' + new Date().toLocaleTimeString();
+    }
+  } catch {
+    // The last successful reading stays visible if the network is interrupted.
+  }
+  setText('dash-metrics-updated-main', stamp);
+  window.setTimeout(dashboardTick, 3000);
+}
+function setSystemState(id, state, label) {
+  const node = document.getElementById(id);
+  if (!node) return;
+  node.className = 'system-state ' + state;
+  node.replaceChildren(document.createElement('i'), document.createTextNode(String(label)));
+}
+function setService(id, value, stopped) {
+  if (typeof value !== 'boolean') setSystemState(id, 'neutral', 'Нет данных');
+  else setSystemState(id, value ? 'ok' : 'bad', value ? 'Работает' : stopped);
+}
+async function refreshSystemStatus() {
+  let stamp = 'Нет свежих данных';
+  try {
+    const response = await fetch('/api/system-status', {cache:'no-store', credentials:'same-origin', headers:{Accept:'application/json'}});
+    if (response.ok) {
+      const data = await response.json();
+      setService('system-bot-state', data.bot, 'Остановлен');
+      setService('system-web-state', data.web, 'Остановлена');
+      setService('system-xui-state', data.xui, 'Нет связи');
+      setService('system-db-state', data.database, 'Ошибка');
+      const running = ['running', 'running (pid 0)'].includes(data.xray);
+      setSystemState('system-xray-state', running ? 'ok' : 'neutral', running ? 'Работает' : data.xray || 'Нет данных');
+      setSystemState('system-tcp-state', 'neutral', data.tcp_count ?? '—');
+      setSystemState('system-backup-state', data.backup?.state || 'neutral', data.backup?.label || 'Нет данных');
+      setSystemState('system-version-state', 'neutral', data.version ? 'v' + data.version : '—');
+      if (typeof data.web === 'boolean') stamp = 'Обновлено ' + new Date().toLocaleTimeString();
+    }
+  } catch {
+    // Keep existing service states with a stale-data timestamp.
+  }
+  setText('system-status-updated', stamp);
+  window.setTimeout(refreshSystemStatus, 10000);
+}
+dashboardTick();
+refreshSystemStatus();
 const search=document.querySelector('[data-panel-search]');if(search){search.addEventListener('keydown',e=>{if(e.key==='Enter'&&search.value.trim())window.location.href='/users?q='+encodeURIComponent(search.value.trim())})}
 })();
 </script>"""
@@ -3645,7 +3724,7 @@ def user_detail_page(request: Request, tg_id: int):
 <section class="card profile-hwids" aria-labelledby="profile-hwids-title"><div class="section-title"><h2 id="profile-hwids-title">Устройства</h2><span id="profile-hwids-count" class="badge"></span></div><p class="muted">Зарегистрированные устройства по данным 3x-ui. Приложения не всегда передают модель устройства.</p><div id="profile-hwids-list" aria-live="polite">Загрузка…</div><p class="muted">Удаляется запись 3x-ui; устройство может появиться снова. Это не гарантирует отключение VPN.</p></section></div>
 <div class="chat-layout"><div class="profile-left-column"><div class="card"><div class="section-title"><h2>Чат с пользователем</h2><span class="badge {'warn' if disabled else 'good'}">{'Нет TG ID' if disabled else 'Telegram подключён'}</span></div>
 {('<div class="notice">Сначала восстановите или укажите положительный Telegram ID. Ник сам по себе не позволяет боту написать пользователю.</div>' if disabled else '')}
-<div id="chat-window" class="chat-window">{event_html or '<div class="empty-state">История пока пуста. Новые сообщения и действия появятся здесь.</div>'}</div>
+<p id="profile-chat-sync" class="muted" role="status" hidden></p><div id="chat-window" class="chat-window">{event_html or '<div class="empty-state">История пока пуста. Новые сообщения и действия появятся здесь.</div>'}</div>
 <form id="chat-form" class="chat-compose" method="post" action="/users/{tg_id}/message" enctype="multipart/form-data"><div class="chat-compose-main"><textarea name="message" maxlength="4096" {'disabled' if disabled else ''} placeholder="Сообщение или подпись к фото/видео"></textarea><label class="chat-attachment"><span>＋ Фото или видео</span><input name="media" type="file" accept="image/*,video/*" {'disabled' if disabled else ''}><small>До {media_limit} МБ; для медиа подпись — до 1024 символов.</small></label></div><button {'disabled' if disabled else ''}>Отправить</button></form></div>{referral_html}</div>
 <div class="card"><h2>Идентификация</h2><div class="setting"><label>Проверка Telegram по нику</label><div class="actions"><button type="button" class="secondary" id="telegram-lookup-button">🔎 Найти Telegram ID по @username</button>{('<button type="button" class="secondary" id="telegram-link-button">🔗 Запросить привязку через Telegram</button>' if tg_id <= 0 else '')}</div><div id="telegram-lookup-result" class="muted" style="margin-top:10px;white-space:pre-wrap"></div><div id="telegram-link-result" class="notice" style="display:none;margin-top:10px;word-break:break-all"></div></div><form method="post" action="/users/id/{tg_id}/identity"><div class="setting"><label>Telegram ID</label><input name="new_tg_id" type="number" min="1" value="{tg_id if tg_id > 0 else ''}" required></div><div class="setting"><label>Telegram @username</label><input name="username" value="{html.escape(str(row.get('username') or ''))}" maxlength="100"></div><label class="check-row"><input type="checkbox" name="overwrite_positive" value="1"> Подтверждаю замену существующего положительного ID</label><button>Сохранить и синхронизировать 3x-ui</button></form>
 <hr style="border:0;border-top:1px solid var(--line);margin:14px 0">{xui_extra_html}<hr style="border:0;border-top:1px solid var(--line);margin:14px 0"><div class="card" style="margin-bottom:14px"><div class="section-title"><h2>Комментарий пользователя</h2><span class="badge">Синхронизируется с 3x-ui</span></div><p class="muted">Введите имя или произвольный комментарий. Telegram ID, @username и привязка остаются отдельными и не изменяются.</p><form method="post" action="/users/id/{tg_id}/comment"><div class="setting"><label>Комментарий</label><input name="comment" value="{html.escape(xui_comment, quote=True)}" maxlength="255" placeholder="Например: Иван, клиент с Авито" autocomplete="off"></div><button>Сохранить комментарий</button></form></div><div class="setting"><label>Email 3x-ui</label><div class="code">{html.escape(str(row.get('email') or '—'))}</div></div><div class="setting"><label>UUID</label><div class="code">{html.escape(str(row.get('uuid') or '—'))}</div></div><div class="setting"><label>Источник привязки</label><div>{html.escape(identity_source)}</div></div><div class="setting"><label>Ключ регистрации</label><div class="code">{html.escape(str(row.get('referred_by_code') or '—'))}</div></div><div class="setting"><label>Зарегистрирован по приглашению</label><div>{_panel_user_link(row.get("referred_by_tg_id"), _panel_user_label(int(row.get("referred_by_tg_id") or 0), row.get("referred_by_username"), comment=row.get("referred_by_notes"))) if row.get("referred_by_tg_id") else "Нет данных"}</div></div><div class="setting"><label>Собственный ключ приглашения</label><div class="code">{html.escape(str(row.get('referral_code') or '—'))}</div></div><div class="setting"><label>Дата регистрации</label><div>{html.escape(str(row.get('registered_at') or '—'))}</div></div><div class="setting"><label>Последнее обновление</label><div>{html.escape(str(row.get('identity_updated_at') or '—'))}</div></div><div class="card" style="margin-top:14px"><div class="section-title"><h2>Назначить существующий клиент 3x-ui</h2><span class="badge warn">Администратор</span></div><p class="muted">Выберите локального пользователя FargoVPN и существующий клиент 3x-ui. Новый client не создаётся: UUID, subId, срок и текущая подписка выбранного client сохраняются. Если у обоих пользователей уже есть самостоятельные профили, назначение останавливается для проверки администратора; автоматического объединения нет.</p><div class="two"><div class="setting"><label>Пользователь FargoVPN</label><select id="bind-target-user">{bind_user_options or f'<option value="{tg_id}">{html.escape(str(row.get("username") or "Без имени"))} · TG {tg_id}</option>'}</select></div><div class="setting"><label>Поиск клиента 3x-ui</label><input id="bind-xui-search" type="search" placeholder="Email, UUID, имя или TG ID" inputmode="search" autocomplete="off" autocapitalize="none" autocorrect="off" spellcheck="false" aria-autocomplete="none" enterkeyhint="search" data-1p-ignore="true" data-lpignore="true" data-bwignore="true" data-form-type="other"></div></div><div class="actions"><button type="button" class="secondary" id="bind-xui-search-button">Найти клиентов</button></div><div id="bind-xui-result" class="xui-bind-results muted" style="margin-top:10px">Нажмите «Найти клиентов», чтобы получить актуальный список из 3x-ui.</div><form id="bind-xui-form" method="post" action="{html.escape(xui_bind_url, quote=True)}" style="display:none;margin-top:12px"><input type="hidden" name="email" id="bind-xui-email"><input type="hidden" name="new_tg_id" id="bind-xui-target"><input type="hidden" name="username" id="bind-xui-username" value="{html.escape(str(row.get('username') or ''), quote=True)}"><input type="hidden" name="confirm" value="1"><div class="notice" id="bind-xui-confirm-text"></div><button type="submit">Подтвердить назначение подписки</button></form></div></div></div>'''
@@ -3663,8 +3742,6 @@ load();
 }})();
 (function(){{
 const b=document.getElementById('telegram-lookup-button'),r=document.getElementById('telegram-lookup-result');
-const initialChatScroll=()=>{{const chat=document.getElementById('chat-window');if(chat)chat.scrollTop=chat.scrollHeight;}};
-requestAnimationFrame(initialChatScroll);setTimeout(initialChatScroll,100);
 if(b)b.addEventListener('click',async()=>{{const i=document.querySelector('input[name=\"username\"]'),u=String((i&&i.value)||'').trim().replace(/^@/,'');if(!u){{r.textContent='Укажите @username';return;}}b.disabled=true;r.textContent='Поиск…';try{{const x=await fetch('/api/telegram/lookup?username='+encodeURIComponent(u));const d=await x.json();if(!x.ok)throw new Error(d.detail||'Ошибка');r.textContent=d.matches&&d.matches.length?d.matches.map(z=>'@'+(z.username||u)+' — Telegram ID '+z.tg_id+(z.telegram_connected?' · подключён':' · без привязки')).join('\\n'):'Совпадений нет. Для произвольного @username Telegram Bot API не даёт универсального способа получить ID.';}}catch(e){{r.textContent=e.message||'Ошибка';}}finally{{b.disabled=false;}}}});
 
 const linkButton=document.getElementById('telegram-link-button'),linkResult=document.getElementById('telegram-link-result');
@@ -3674,6 +3751,8 @@ if(linkButton)linkButton.addEventListener('click',async()=>{{linkButton.disabled
 (function(){{
 let afterId={initial_last_id};const chat=document.getElementById('chat-window');const form=document.getElementById('chat-form');
 function appendEvent(item){{
+  if(!Number.isSafeInteger(Number(item.id))||Number(item.tg_id??{tg_id})!=={tg_id})return;
+  const atBottom=chat.scrollHeight-chat.scrollTop-chat.clientHeight<64;
   const empty=chat.querySelector('.empty-state');if(empty)empty.remove();
   if(item.id && chat.querySelector('[data-event-id="'+Number(item.id)+'"]')){{afterId=Math.max(afterId,Number(item.id||0));return;}}
   const box=document.createElement('div');box.className='chat-message '+(item.direction||'system')+(item.success===false?' failed':'');box.dataset.eventId=item.id;
@@ -3683,11 +3762,29 @@ function appendEvent(item){{
     if(media.kind==='video'){{const video=document.createElement('video');video.className='chat-media-video';video.src=media.url;video.controls=true;video.preload='metadata';video.playsInline=true;box.append(video);}}
   }}
   const text=document.createElement('div');text.className='chat-message-text';text.textContent=item.text||item.event_type||'Событие';
-  const meta=document.createElement('small');meta.textContent=(item.created_at||'')+' · '+(item.actor||item.username||'system');box.append(text,meta);chat.append(box);afterId=Math.max(afterId,Number(item.id||0));chat.scrollTop=chat.scrollHeight;
+  const meta=document.createElement('small');meta.textContent=(item.created_at||'')+' · '+(item.actor||item.username||'system');box.append(text,meta);
+  const next=Array.from(chat.children).find(node=>Number(node.dataset.eventId)>Number(item.id));
+  chat.insertBefore(box,next||null);afterId=Math.max(afterId,Number(item.id||0));if(atBottom)chat.scrollTop=chat.scrollHeight;
 }}
-async function markVisibleRead(){{if(document.hidden)return;try{{const response=await fetch('/api/users/{tg_id}/read?through_event_id='+afterId,{{method:'POST',headers:{{Accept:'application/json'}},cache:'no-store',keepalive:true}});}}catch(_e){{}}}}
-async function poll(){{try{{const r=await fetch('/api/users/{tg_id}/events?after_id='+afterId,{{cache:'no-store'}});if(r.ok){{const d=await r.json();const items=d.events||[];items.forEach(appendEvent);if(items.length)await markVisibleRead();}}}}catch(_e){{}}finally{{setTimeout(poll,3000);}}}}
-if(form)form.addEventListener('submit',async(e)=>{{e.preventDefault();const button=form.querySelector('button');const text=form.querySelector('textarea');const file=form.querySelector('input[type=file]');if(!(text.value||'').trim()&&!(file.files&&file.files.length)){{alert('Введите сообщение или выберите фото/видео');return;}}button.disabled=true;try{{const r=await fetch(form.action,{{method:'POST',body:new FormData(form),headers:{{Accept:'application/json'}}}});const type=String(r.headers.get('content-type')||'').toLowerCase();let d={{}};if(type.includes('application/json')){{d=await r.json();}}else{{const raw=await r.text();const readable=raw.replace(/<[^>]*>/g,' ').replace(/\\s+/g,' ').trim().slice(0,240);throw new Error((readable?readable+' · ':'')+'HTTP '+r.status);}}if(!r.ok)throw new Error(d.detail||d.error||('HTTP '+r.status));if(d.event)appendEvent(d.event);form.reset();}}catch(err){{alert(err&&err.message?err.message:'Ошибка отправки');}}finally{{button.disabled=false;}}}});
+let acknowledged=0,readBusy=false;
+async function markVisibleRead(){{
+  if(document.hidden||readBusy||!afterId||afterId<=acknowledged||chat.scrollHeight-chat.scrollTop-chat.clientHeight>=64)return;
+  const cursor=afterId;readBusy=true;
+  try{{const r=await fetch('/api/users/{tg_id}/read?through_event_id='+cursor,{{method:'POST',headers:{{Accept:'application/json'}},cache:'no-store',signal:AbortSignal.timeout(6000)}});if(r.ok&&(await r.json()).ok)acknowledged=cursor;}}catch(_e){{}}finally{{readBusy=false;}}
+}}
+chat.addEventListener('scroll',markVisibleRead,{{passive:true}});
+async function poll(){{
+  const notice=document.getElementById('profile-chat-sync');let delay=3000;
+  try{{
+    if(document.hidden)return;
+    const r=await fetch('/api/users/{tg_id}/events?after_id='+afterId,{{cache:'no-store',signal:AbortSignal.timeout(6500)}});
+    if(!r.ok)throw new Error('HTTP '+r.status);const data=await r.json();
+    if(!Array.isArray(data.events))throw new Error('Ответ чата повреждён');
+    data.events.forEach(appendEvent);if(data.events.length>=250)delay=100;
+    notice.hidden=true;notice.textContent='';void markVisibleRead();
+  }}catch(_error){{notice.hidden=false;notice.textContent='Чат временно не обновляется. Повторяем подключение…';}}finally{{setTimeout(poll,delay);}}
+}}
+if(form)form.addEventListener('submit',async(e)=>{{e.preventDefault();const button=form.querySelector('button');const text=form.querySelector('textarea');const file=form.querySelector('input[type=file]');if(!(text.value||'').trim()&&!(file.files&&file.files.length)){{alert('Введите сообщение или выберите фото/видео');return;}}button.disabled=true;const originalText=text.value,originalFile=file.files[0];try{{const r=await fetch(form.action,{{method:'POST',body:new FormData(form),headers:{{Accept:'application/json'}},signal:AbortSignal.timeout(30000)}});const type=String(r.headers.get('content-type')||'').toLowerCase();let d={{}};if(type.includes('application/json')){{d=await r.json();}}else{{const raw=await r.text();const readable=raw.replace(/<[^>]*>/g,' ').replace(/\\s+/g,' ').trim().slice(0,240);throw new Error((readable?readable+' · ':'')+'HTTP '+r.status);}}if(!r.ok||d.ok!==true)throw new Error(d.detail||d.error||'Сервер не подтвердил отправку. Проверьте историю перед повтором.');if(d.event)appendEvent(d.event);if(text.value===originalText&&file.files[0]===originalFile)form.reset();}}catch(err){{alert(err&&err.message?err.message:'Ошибка отправки');}}finally{{button.disabled=false;}}}});
 document.addEventListener('visibilitychange',()=>{{if(!document.hidden)markVisibleRead();}});
 chat.scrollTop=chat.scrollHeight;markVisibleRead();setTimeout(poll,1200);
 const bindSearchButton=document.getElementById('bind-xui-search-button');
@@ -3899,11 +3996,14 @@ def user_messages_read_api(request: Request, tg_id: int, through_event_id: int |
 
 
 @app.get("/api/panel/messages/unread")
-def panel_messages_unread_api(request: Request):
+def panel_messages_unread_api(request: Request, overview: bool = False):
     """Return the canonical unread snapshot used by sidebar and messages UI."""
     require_auth(request)
     try:
         snapshot = user_events.unread_messages_summary(db_path=config.DB_PATH)
+        if overview:
+            with database() as connection:
+                snapshot = {**snapshot, "overview": _dashboard_message_feed(connection)}
     except Exception as error:
         LOGGER.warning("Не удалось получить unread snapshot: %s", error)
         raise HTTPException(503, "Состояние сообщений временно недоступно") from error
@@ -3959,7 +4059,7 @@ def panel_messages_feed_api(
         unread = user_events.unread_messages_summary(db_path=config.DB_PATH)
     except Exception as error:
         LOGGER.warning("Не удалось обновить unread для live feed сообщений: %s", error)
-        unread = {"total": 0, "users": 0, "items": [], "last_event_id": 0}
+        raise HTTPException(503, "Счётчики сообщений временно недоступны") from error
     next_after_id = int(events[-1].get("id") or after_id) if events else after_id
     selected_events = [
         event_for_web(event, selected_tg_id)
@@ -4406,19 +4506,13 @@ def messages_page(
         else max((int(event.get("id") or 0) for event in events), default=0)
     )
 
-    if selected > 0:
+    if selected > 0 and page_no == 1 and direction == "all" and message_kind == "all" and not q:
         try:
-            latest_incoming = user_events.all_events(
-                limit=1,
-                tg_id=selected,
-                direction="in",
-                message_kind="all",
-                db_path=config.DB_PATH,
-            )
+            latest_incoming = max((int(event["id"]) for event in events if event.get("direction") == "in"), default=0)
             if latest_incoming:
                 user_events.mark_messages_read(
                     selected,
-                    through_event_id=int(latest_incoming[0].get("id") or 0),
+                    through_event_id=latest_incoming,
                     db_path=config.DB_PATH,
                 )
         except Exception as error:
@@ -4453,13 +4547,14 @@ def messages_page(
             verified_id=int(item.get("incoming_events") or 0) > 0,
         )
         user_rows.append(
-            '<div class="message-user-row %s%s" data-tg-id="%s">'
+            '<div class="message-user-row %s%s" data-tg-id="%s" data-last-event-id="%s">'
             '<a class="message-user-open" href="%s"><span class="message-user-main"><strong>%s</strong><span>#%s</span></span></a>'
             '%s%s<small>%s входящих · %s исходящих</small></div>'
             % (
                 active,
                 " has-unread" if unread_count else "",
                 tid,
+                int(item.get("last_event_id") or 0),
                 messages_url(1, tg_id=tid),
                 html.escape(user_label),
                 tid,
@@ -4534,8 +4629,8 @@ def messages_page(
         compose = f'''<form id="messages-compose-form" data-no-navigation="1" data-ajax-form="1" class="chat-compose messages-compose" method="post" action="/users/{selected}/message" enctype="multipart/form-data"><div class="chat-compose-main"><textarea id="messages-compose-text" name="message" maxlength="4096" rows="3" placeholder="Напишите сообщение…"></textarea><label class="chat-attachment"><span>＋ Фото или видео</span><input name="media" type="file" accept="image/*,video/*"><small>До {media_limit} МБ; подпись к медиа — до 1024 символов.</small></label><div id="messages-compose-status" class="notice" role="status" aria-live="polite" hidden></div><button id="messages-compose-retry" class="button secondary small" type="button" hidden>Повторить отправку</button></div><button id="messages-compose-send" type="submit">Отправить</button></form>'''
     body = f'''<header class="page-header"><div><h1>Сообщения</h1><div class="subtitle">Входящие, исходящие и служебные события · {range_start}–{range_end} из {total_events}</div></div><div class="actions">{" ".join(direction_filters)} {" ".join(type_filters)} {card_link}</div></header>
 <div class="card messages-toolbar"><form method="get" action="/messages" autocomplete="off"><input type="hidden" name="tg_id" value="{selected}"><input type="hidden" name="direction" value="{html.escape(direction)}"><input type="hidden" name="message_kind" value="{html.escape(message_kind)}"><label>Поиск <input type="search" name="q" value="{html.escape(q)}" placeholder="Текст, @username или Telegram ID" inputmode="search" autocomplete="off" autocapitalize="none" autocorrect="off" spellcheck="false" aria-autocomplete="none" enterkeyhint="search" data-1p-ignore="true" data-lpignore="true" data-bwignore="true" data-form-type="other"></label><label>На странице <select name="per_page"><option value="25" {"selected" if per_page == 25 else ""}>25</option><option value="50" {"selected" if per_page == 50 else ""}>50</option><option value="100" {"selected" if per_page == 100 else ""}>100</option></select></label><button class="button small" type="submit">Искать</button></form></div>
-<div class="messages-layout messages-layout-modern" data-message-live-feed="1"><section class="card messages-users"><div class="compact-panel-head"><div><strong>Диалоги</strong><span class="muted">Нажмите пользователя для открытия чата</span></div><span class="badge" data-message-dialog-count>{len(participants)}</span></div><label class="messages-search"><span>⌕</span><input id="messages-dialog-filter" type="search" inputmode="search" placeholder="Фильтр списка пользователей" aria-label="Поиск по диалогам" data-message-search autocomplete="off" autocapitalize="none" autocorrect="off" spellcheck="false" aria-autocomplete="none" enterkeyhint="search" data-1p-ignore="true" data-lpignore="true" data-bwignore="true" data-form-type="other" data-purpose="dialog-search"></label><div class="messages-users-list" data-message-list>{"".join(user_rows) or '<p class="muted">Сообщений ещё нет.</p>'}</div></section>
-<section class="card messages-history"><div class="chat-head"><div><strong>{html.escape(selected_name)}</strong><span class="muted">{len(events)} событий на странице</span></div><div class="actions">{selected_telegram_link}{card_link}</div></div><div class="chat-window" data-message-chat data-selected-tg-id="{selected}" data-overlap-window="{per_page}">{"".join(event_rows) or '<div class="muted message-empty-state">Для выбранной выборки сообщений нет.</div>'}</div>{compose}<div class="messages-pagination"><span class="muted">Страница {page_no} из {total_pages}</span>{" ".join(pagination)}</div></section></div>'''
+<div class="messages-layout messages-layout-modern" data-message-live-feed="1"><section class="card messages-users"><div class="compact-panel-head"><div><strong>Диалоги</strong><span class="muted">Нажмите пользователя для открытия чата</span></div><span class="badge" data-message-dialog-count>{len(participants)}</span></div><p data-dialog-sync role="status" class="muted" hidden></p><label class="messages-search"><span>⌕</span><input id="messages-dialog-filter" type="search" inputmode="search" placeholder="Фильтр списка пользователей" aria-label="Поиск по диалогам" data-message-search autocomplete="off" autocapitalize="none" autocorrect="off" spellcheck="false" aria-autocomplete="none" enterkeyhint="search" data-1p-ignore="true" data-lpignore="true" data-bwignore="true" data-form-type="other" data-purpose="dialog-search"></label><div class="messages-users-list" data-message-list>{"".join(user_rows) or '<p class="muted">Сообщений ещё нет.</p>'}</div></section>
+<section class="card messages-history"><div class="chat-head"><div><strong>{html.escape(selected_name)}</strong><span class="muted">{len(events)} событий на странице</span></div><div class="actions">{selected_telegram_link}{card_link}</div></div><p data-chat-sync role="status" class="muted" hidden></p><div class="chat-window" data-message-chat data-page="{page_no}" data-search="{html.escape(q, quote=True)}" data-selected-tg-id="{selected}" data-overlap-window="{per_page}">{"".join(event_rows) or '<div class="muted message-empty-state">Для выбранной выборки сообщений нет.</div>'}</div>{compose}<div class="messages-pagination"><a data-new-chat-events hidden href="{html.escape(messages_url(1), quote=True)}">Новые события · открыть первую страницу</a><span class="muted">Страница {page_no} из {total_pages}</span>{" ".join(pagination)}</div></section></div>'''
     messages_path_js = json.dumps(public_path("/messages"))
     messages_feed_path_js = json.dumps(public_path("/api/panel/messages/feed"))
     messages_chat_feed_path_js = json.dumps(public_path("/api/panel/messages/chat-feed"))
@@ -4552,6 +4647,18 @@ const composeRetry=document.getElementById('messages-compose-retry');
 const messagesPath=__MESSAGES_PATH__;
 const userCardPath=__USER_CARD_PATH__;
 let lastFailedPayload=null;
+function syncNotice(selector, text=''){{
+  const node=document.querySelector(selector);
+  if(node&&node.textContent!==text){{node.textContent=text;node.hidden=!text;}}
+}}
+const currentPage=Number(chat?.dataset.page)||1;
+const queryText=chat?.dataset.search||'';
+const regexPunctuation='.^$*+?()[]{{}}|'+String.fromCharCode(92);
+const queryTokens=Array.from(queryText.toLowerCase(), char => char==='%' ? '.*' : char==='_' ? '.' : regexPunctuation.includes(char) ? String.fromCharCode(92)+char : char);
+const queryPattern=queryText?new RegExp(queryTokens.join(''),'su'):null;
+const firstRendered=chat?.querySelector('[data-event-id]');
+const historyFloor=chat?.querySelectorAll('[data-event-id]').length>=Number(chat?.dataset.overlapWindow||50)?Number(firstRendered?.dataset.eventId||0):0;
+let readThrough=0,readBusy=false;
 const selected=Number({selected})||0;
 const activeDirection='{direction}';
 const activeKind='{message_kind}';
@@ -4563,23 +4670,41 @@ const CHAT_OVERLAP=Math.max(1,Math.min(100,Number(chat?.dataset.overlapWindow)||
 function applySearch(){{if(!list)return;const q=(search?.value||'').trim().toLocaleLowerCase();list.querySelectorAll('.message-user-row').forEach(row=>{{row.hidden=!!q&&!row.textContent.toLocaleLowerCase().includes(q);}});}}
 function unreadMap(items){{return new Map((Array.isArray(items)?items:[]).map(item=>[Number(item.tg_id)||0,Math.max(0,Number(item.count)||0)]));}}
 function updateUnread(snapshot){{const total=Math.max(0,Number(snapshot?.total)||0);document.querySelectorAll('[data-unread-total]').forEach(node=>{{node.textContent=total?String(total):'';node.hidden=!total;}});const map=unreadMap(snapshot?.items);window.__fargovpnUnreadMap=map;if(!list)return;list.querySelectorAll('.message-user-row').forEach(row=>{{const tid=Number(row.dataset.tgId)||0;const n=map.get(tid)||0;let badge=row.querySelector('.message-unread-badge');if(n){{if(!badge){{badge=document.createElement('span');badge.className='message-unread-badge';row.insertBefore(badge,row.querySelector('small'));}}badge.textContent=String(n);row.classList.add('has-unread');}}else{{badge?.remove();row.classList.remove('has-unread');}}}});}}
-function upsertDialog(item){{if(!list||!item||!Number.isSafeInteger(Number(item.tg_id))||!(Number(item.tg_id)>0))return;const tid=Number(item.tg_id);let row=list.querySelector('.message-user-row[data-tg-id="'+tid+'"]');const active=tid===selected;const unread=(window.__fargovpnUnreadMap?.get(tid))||0;const username=String(item.username||'').trim().replace(/^@/,'');const realUsername=/^[A-Za-z0-9_]{{1,100}}$/.test(username)&&!/^[0-9]+$/.test(username)&&username.toLowerCase()!=='none'&&username.toLowerCase()!=='null'&&username.toLowerCase()!=='undefined'&&username.toLowerCase()!=='id'&&!/^id_?[0-9]+$/i.test(username);const comment=String(item.notes||item.comment||'').replace(/[\\x00-\\x1f\\x7f]/g,' ').trim();const label=String(item.display_label||'').trim()||(realUsername?'@'+username:(comment||('ID '+tid)));if(!row){{row=document.createElement('div');row.className='message-user-row'+(active?' active':'');row.dataset.tgId=String(tid);row.innerHTML='<a class="message-user-open" href="'+messagesPath+'?tg_id='+encodeURIComponent(tid)+'"><span class="message-user-main"><strong></strong><span>#'+tid+'</span></span></a><a class="message-user-telegram" title="Открыть этого пользователя в Telegram">Telegram ↗</a><small></small>';const empty=list.querySelector('.empty-state');if(empty)empty.remove();const emptyText=list.querySelector(':scope > .muted');if(emptyText)emptyText.remove();list.prepend(row);}}const telegramLink=row.querySelector('.message-user-telegram');if(telegramLink){{if(realUsername){{telegramLink.href='https://t.me/'+encodeURIComponent(username);telegramLink.target='_blank';telegramLink.rel='noopener noreferrer';telegramLink.removeAttribute('aria-disabled');}}else if(Number(item.incoming_events)>0){{telegramLink.href='tg://user?id='+encodeURIComponent(tid);telegramLink.removeAttribute('target');telegramLink.removeAttribute('rel');telegramLink.removeAttribute('aria-disabled');telegramLink.title='Открыть профиль Telegram';}}else{{telegramLink.removeAttribute('href');telegramLink.removeAttribute('target');telegramLink.removeAttribute('rel');telegramLink.setAttribute('aria-disabled','true');telegramLink.title='Нет подтверждённой Telegram личности';}}}}const strong=row.querySelector('strong');if(strong)strong.textContent=label;const small=row.querySelector('small');if(small)small.textContent=String(item.incoming_events||0)+' входящих · '+String(item.outgoing_events||0)+' исходящих';row.title=String(item.last_event_at||'');if(unread){{let badge=row.querySelector('.message-unread-badge');if(!badge){{badge=document.createElement('span');badge.className='message-unread-badge';row.insertBefore(badge,row.querySelector('small'));}}badge.textContent=String(unread);row.classList.add('has-unread');}}const countNode=document.querySelector('[data-message-dialog-count]');if(countNode)countNode.textContent=String(list.querySelectorAll('.message-user-row').length);applySearch();}}
+function upsertDialog(item){{if(!list||!item||!Number.isSafeInteger(Number(item.tg_id))||!(Number(item.tg_id)>0))return;const tid=Number(item.tg_id);let row=list.querySelector('.message-user-row[data-tg-id="'+tid+'"]');const active=tid===selected;const unread=(window.__fargovpnUnreadMap?.get(tid))||0;const username=String(item.username||'').trim().replace(/^@/,'');const realUsername=/^[A-Za-z0-9_]{{1,100}}$/.test(username)&&!/^[0-9]+$/.test(username)&&username.toLowerCase()!=='none'&&username.toLowerCase()!=='null'&&username.toLowerCase()!=='undefined'&&username.toLowerCase()!=='id'&&!/^id_?[0-9]+$/i.test(username);const comment=String(item.notes||item.comment||'').replace(/[\\x00-\\x1f\\x7f]/g,' ').trim();const label=String(item.display_label||'').trim()||(realUsername?'@'+username:(comment||('ID '+tid)));if(!row){{row=document.createElement('div');row.className='message-user-row'+(active?' active':'');row.dataset.tgId=String(tid);row.innerHTML='<a class="message-user-open" href="'+messagesPath+'?tg_id='+encodeURIComponent(tid)+'"><span class="message-user-main"><strong></strong><span>#'+tid+'</span></span></a><a class="message-user-telegram" title="Открыть этого пользователя в Telegram">Telegram ↗</a><small></small>';const empty=list.querySelector('.empty-state');if(empty)empty.remove();const emptyText=list.querySelector(':scope > .muted');if(emptyText)emptyText.remove();list.prepend(row);}}const eventId=Number(item.last_event_id)||0;
+if(eventId>0&&eventId!==Number(row.dataset.lastEventId)){{row.dataset.lastEventId=String(eventId);const next=Array.from(list.querySelectorAll('.message-user-row')).find(other=>other!==row&&Number(other.dataset.lastEventId||0)<eventId);if(row.nextElementSibling!==(next||null))list.insertBefore(row,next||null);}}
+const openLink=row.querySelector('.message-user-open');if(openLink){{const url=new URL(messagesPath,document.baseURI);url.search=new URLSearchParams(location.search).toString();url.searchParams.set('tg_id',String(tid));url.searchParams.set('page_no','1');openLink.href=url.href;}}const telegramLink=row.querySelector('.message-user-telegram');if(telegramLink){{if(realUsername){{telegramLink.href='https://t.me/'+encodeURIComponent(username);telegramLink.target='_blank';telegramLink.rel='noopener noreferrer';telegramLink.removeAttribute('aria-disabled');}}else if(Number(item.incoming_events)>0){{telegramLink.href='tg://user?id='+encodeURIComponent(tid);telegramLink.removeAttribute('target');telegramLink.removeAttribute('rel');telegramLink.removeAttribute('aria-disabled');telegramLink.title='Открыть профиль Telegram';}}else{{telegramLink.removeAttribute('href');telegramLink.removeAttribute('target');telegramLink.removeAttribute('rel');telegramLink.setAttribute('aria-disabled','true');telegramLink.title='Нет подтверждённой Telegram личности';}}}}const strong=row.querySelector('strong');if(strong)strong.textContent=label;const small=row.querySelector('small');if(small)small.textContent=String(item.incoming_events||0)+' входящих · '+String(item.outgoing_events||0)+' исходящих';row.title=String(item.last_event_at||'');if(unread){{let badge=row.querySelector('.message-unread-badge');if(!badge){{badge=document.createElement('span');badge.className='message-unread-badge';row.insertBefore(badge,row.querySelector('small'));}}badge.textContent=String(unread);row.classList.add('has-unread');}}const countNode=document.querySelector('[data-message-dialog-count]');if(countNode)countNode.textContent=String(list.querySelectorAll('.message-user-row').length);applySearch();}}
 function eventNode(item){{if(!item||!item.id)return null;const id=Number(item.id);if(chat&&chat.querySelector('[data-event-id="'+id+'"]'))return null;const box=document.createElement('div');box.className='chat-message '+(item.direction||'system')+' '+(item.message_kind||'message')+(item.success===false?' failed':'');box.dataset.eventId=String(id);const muted=document.createElement('div');muted.className='muted';const direction={{in:'← Входящее',out:'→ Исходящее',system:'• Система'}}[item.direction]||item.direction||'• Система';const kind=item.message_kind==='service'?'служебное':'сообщение';const status={{delivered:'доставлено',failed:'ошибка доставки',received:'получено',unknown:'статус неизвестен'}}[item.delivery_status]||item.delivery_status||'статус неизвестен';muted.append(document.createTextNode(direction+' · '+kind+' · '));const whoId=Number(item.tg_id??selected);const whoLabel=String(item.display_label||item.display_username||('ID '+whoId));if(Number.isSafeInteger(whoId)&&whoId!==0){{const who=document.createElement('a');who.className='telegram-inline-link';who.href=userCardPath+encodeURIComponent(whoId);who.textContent=whoLabel;who.title='Открыть карточку пользователя';muted.appendChild(who);}}else muted.appendChild(document.createTextNode(whoLabel));muted.appendChild(document.createTextNode(' · '+String(item.created_at||'')+' · #'+id+' · '+status));const media=item.metadata&&item.metadata.media;if(media&&media.url&&media.kind==='photo'){{const link=document.createElement('a');link.className='chat-media-link';link.href=media.url;link.target='_blank';link.rel='noopener';const image=document.createElement('img');image.className='chat-media-image';image.src=media.url;image.alt=media.file_name||'Фотография';image.loading='lazy';link.appendChild(image);box.appendChild(link);}}else if(media&&media.url&&media.kind==='video'){{const video=document.createElement('video');video.className='chat-media-video';video.controls=true;video.preload='metadata';video.playsInline=true;video.src=media.url;box.appendChild(video);}}const text=document.createElement('div');text.className='chat-message-text';text.textContent=String(item.text||item.event_type||'Событие');box.append(muted,text);return box;}}
-function appendSelected(items){{if(!chat)return;const atBottom=(chat.scrollHeight-chat.scrollTop-chat.clientHeight)<64;const chatTop=chat.getBoundingClientRect().top+chat.clientTop;const anchor=!atBottom?Array.from(chat.children).find(node=>node.getBoundingClientRect().bottom>chatTop):null;const anchorTop=anchor?anchor.getBoundingClientRect().top:0;for(const item of (items||[])){{if(Number(item.tg_id)!==selected)continue;if(activeDirection!=='all'&&String(item.direction||'system')!==activeDirection)continue;if(activeKind!=='all'&&String(item.message_kind||'message')!==activeKind)continue;const node=eventNode(item);if(!node)continue;chat.querySelector('.message-empty-state')?.remove();const before=Array.from(chat.children).find(current=>Number(current.dataset.eventId||0)>Number(item.id));chat.insertBefore(node,before||null);if(atBottom)chat.scrollTop=chat.scrollHeight;else if(anchor&&anchor.isConnected)chat.scrollTop+=anchor.getBoundingClientRect().top-anchorTop;}}}}
+function appendSelected(items){{if(!chat)return;const atBottom=(chat.scrollHeight-chat.scrollTop-chat.clientHeight)<64;const chatTop=chat.getBoundingClientRect().top+chat.clientTop;const anchor=!atBottom?Array.from(chat.children).find(node=>node.getBoundingClientRect().bottom>chatTop):null;const anchorTop=anchor?anchor.getBoundingClientRect().top:0;for(const item of (items||[])){{if(Number(item.tg_id)!==selected||Number(item.id)<historyFloor)continue;if(currentPage!==1){{if(Number(item.id)>selectedAfterId)document.querySelector('[data-new-chat-events]')?.removeAttribute('hidden');continue;}}if(queryPattern&&![item.text,item.display_username,String(selected)].some(field=>queryPattern.test(String(field||'').toLowerCase())))continue;if(activeDirection!=='all'&&String(item.direction||'system')!==activeDirection)continue;if(activeKind!=='all'&&String(item.message_kind||'message')!==activeKind)continue;const node=eventNode(item);if(!node)continue;chat.querySelector('.message-empty-state')?.remove();const before=Array.from(chat.children).find(current=>Number(current.dataset.eventId||0)>Number(item.id));chat.insertBefore(node,before||null);if(atBottom)chat.scrollTop=chat.scrollHeight;else if(anchor&&anchor.isConnected)chat.scrollTop+=anchor.getBoundingClientRect().top-anchorTop;}}}}
+function trimLatestPage(){{
+  if(!chat||currentPage!==1||chat.scrollHeight-chat.scrollTop-chat.clientHeight>=64)return;
+  const rows=chat.querySelectorAll('[data-event-id]');
+  const limit=Number(chat.dataset.overlapWindow)||50;
+  for(let i=0;i<rows.length-limit;i++)rows[i].remove();
+}}
+async function markChatRead(){{
+  trimLatestPage();
+  if(document.hidden||readBusy||!chat||!selected||currentPage!==1||queryText||activeDirection!=='all'||activeKind!=='all'||chat.scrollHeight-chat.scrollTop-chat.clientHeight>=64)return;
+  const last=chat.querySelector('.chat-message.in:last-of-type')||Array.from(chat.querySelectorAll('.chat-message.in')).pop();
+  const id=Number(last?.dataset.eventId)||0;if(id<=readThrough)return;
+  const url=new URL(__MESSAGES_USER_EVENTS_PATH__,document.baseURI);url.pathname=url.pathname.replace(/events$/,'read');url.searchParams.set('through_event_id',String(id));readBusy=true;
+  try{{const result=await fetch(url,{{method:'POST',credentials:'same-origin',headers:{{Accept:'application/json'}},signal:AbortSignal.timeout(6000)}});if(result.ok&&(await result.json()).ok)readThrough=id;}}catch(_error){{}}finally{{readBusy=false;}}
+}}
+chat?.addEventListener('scroll',markChatRead,{{passive:true}});
 function setStatus(message,kind='bad'){{if(!composeStatus)return;composeStatus.hidden=!message;composeStatus.textContent=message||'';composeStatus.className='notice '+(kind==='good'?'good':'bad');if(composeRetry)composeRetry.hidden=!lastFailedPayload;}}
 async function requestJson(url,timeoutMs=POLL_TIMEOUT_MS){{const controller=new AbortController();const timeoutId=window.setTimeout(()=>controller.abort(),timeoutMs);try{{const response=await fetch(url,{{credentials:'same-origin',cache:'no-store',headers:{{Accept:'application/json','X-Requested-With':'XMLHttpRequest'}},signal:controller.signal}});if(!response.ok)throw new Error('HTTP '+response.status);return await response.json();}}finally{{window.clearTimeout(timeoutId);}}}}
-async function doSend(payload){{if(!compose)return;composeSend.disabled=true;if(composeRetry)composeRetry.hidden=true;setStatus('Отправка…','good');try{{let result;if(window.apiFetch){{result=await window.apiFetch(compose.action,{{method:'POST',body:payload,credentials:'same-origin',headers:{{Accept:'application/json'}},timeout:30000}});}}else{{const response=await fetch(compose.action,{{method:'POST',body:payload,credentials:'same-origin',headers:{{Accept:'application/json','X-Requested-With':'XMLHttpRequest'}}}});let data={{}};try{{data=await response.json();}}catch(_){{}}result={{response,data}};}}const response=result?.response;const data=result?.data||{{}};if(!response||!response.ok||data.ok===false)throw new Error(data.detail||data.error||('HTTP '+(response?.status||0)));if(data.event){{appendSelected([data.event]);}}lastFailedPayload=null;setStatus('Сообщение отправлено','good');compose.reset();composeText?.focus();clearTimeout(chatTimer);chatTimer=setTimeout(pollSelectedChat,50);return true;}}catch(error){{lastFailedPayload=payload;setStatus(error?.message||'Не удалось отправить сообщение');composeText?.focus();return false;}}finally{{composeSend.disabled=false;}}}}
+async function doSend(payload){{if(!compose)return;composeSend.disabled=true;if(composeRetry)composeRetry.hidden=true;setStatus('Отправка…','good');try{{let result;if(window.apiFetch){{result=await window.apiFetch(compose.action,{{method:'POST',body:payload,credentials:'same-origin',headers:{{Accept:'application/json'}},timeout:30000}});}}else{{const response=await fetch(compose.action,{{method:'POST',body:payload,credentials:'same-origin',headers:{{Accept:'application/json','X-Requested-With':'XMLHttpRequest'}}}});let data={{}};try{{data=await response.json();}}catch(_){{}}result={{response,data}};}}const response=result?.response;const data=result?.data||{{}};if(!response||!response.ok)throw new Error(data.detail||data.error||('HTTP '+(response?.status||0)));if(data.ok!==true)throw new Error(data.detail||data.error||'Сервер не подтвердил отправку. Проверьте историю перед повтором.');if(data.event){{appendSelected([data.event]);}}lastFailedPayload=null;setStatus('Сообщение отправлено','good');if(composeText?.value===String(payload.get('message')||'')&&compose.querySelector('input[type=file]')?.files?.[0]===(payload.get('media')?.name?payload.get('media'):undefined))compose.reset();composeText?.focus();clearTimeout(chatTimer);chatTimer=setTimeout(pollSelectedChat,50);return true;}}catch(error){{lastFailedPayload=payload;setStatus(error?.message||'Не удалось отправить сообщение');composeText?.focus();return false;}}finally{{composeSend.disabled=false;}}}}
 function scheduleDialogPoll(delay=DIALOG_POLL_MS){{if(!stopped){{clearTimeout(dialogTimer);dialogTimer=setTimeout(pollDialogFeed,delay);}}}}
 function scheduleChatPoll(delay=CHAT_POLL_MS){{if(!stopped&&selected>0&&chat){{clearTimeout(chatTimer);chatTimer=setTimeout(pollSelectedChat,delay);}}}}
-async function pollDialogFeed(){{if(stopped)return;if(document.hidden){{scheduleDialogPoll(15000);return;}}if(dialogBusy){{scheduleDialogPoll(500);return;}}dialogBusy=true;try{{const url=new URL(__MESSAGES_FEED_PATH__,document.baseURI);url.searchParams.set('after_id',String(globalAfterId));url.searchParams.set('_poll_ts',String(Date.now()));const data=await requestJson(url.toString(),POLL_TIMEOUT_MS);globalAfterId=Math.max(globalAfterId,Number(data.next_after_id)||globalAfterId);updateUnread(data.unread||{{}});for(const item of (Array.isArray(data.dialogs)?data.dialogs:[]))upsertDialog(item);}}catch(error){{console.debug('[FargoVPN] messages dialog feed',error);}}finally{{dialogBusy=false;scheduleDialogPoll();}}}}
-async function pollSelectedChat(){{if(stopped||!selected||!chat)return;if(document.hidden){{scheduleChatPoll(10000);return;}}if(chatBusy){{scheduleChatPoll(500);return;}}chatBusy=true;let nextDelay=CHAT_POLL_MS;try{{let data;const chatUrl=new URL(__MESSAGES_CHAT_FEED_PATH__,document.baseURI);chatUrl.searchParams.set('tg_id',String(selected));chatUrl.searchParams.set('after_id',String(selectedAfterId));chatUrl.searchParams.set('overlap',String(CHAT_OVERLAP));chatUrl.searchParams.set('_poll_ts',String(Date.now()));try{{data=await requestJson(chatUrl.toString(),4000);if(!Array.isArray(data.events))throw new Error('Неверный формат chat-feed');}}catch(primaryError){{console.debug('[FargoVPN] messages chat-feed; пробую совместимый events API',primaryError);const fallbackUrl=new URL(__MESSAGES_USER_EVENTS_PATH__,document.baseURI);fallbackUrl.searchParams.set('after_id',String(selectedAfterId));fallbackUrl.searchParams.set('overlap',String(CHAT_OVERLAP));fallbackUrl.searchParams.set('_poll_ts',String(Date.now()));const fallback=await requestJson(fallbackUrl.toString(),4000);if(!Array.isArray(fallback.events))throw new Error('Неверный формат user events API');const batchMax=fallback.events.reduce((value,item)=>Math.max(value,Number(item.id)||0),selectedAfterId);data={{events:fallback.events,next_after_id:batchMax,has_more:fallback.events.length>=250}};}}const chatEvents=data.events;appendSelected(chatEvents);const batchMax=chatEvents.reduce((value,item)=>Math.max(value,Number(item.id)||0),selectedAfterId);selectedAfterId=Math.max(selectedAfterId,Number(data.next_after_id)||batchMax);if(data.has_more)nextDelay=50;}}catch(error){{console.debug('[FargoVPN] messages selected chat feed',error);nextDelay=2500;}}finally{{chatBusy=false;scheduleChatPoll(nextDelay);}}}}
+async function pollDialogFeed(){{if(stopped)return;if(document.hidden){{scheduleDialogPoll(15000);return;}}if(dialogBusy){{scheduleDialogPoll(500);return;}}dialogBusy=true;let nextDelay=DIALOG_POLL_MS;try{{const url=new URL(__MESSAGES_FEED_PATH__,document.baseURI);url.searchParams.set('after_id',String(globalAfterId));url.searchParams.set('_poll_ts',String(Date.now()));const data=await requestJson(url.toString(),POLL_TIMEOUT_MS);if(!Array.isArray(data.dialogs)||!Array.isArray(data.unread?.items))throw new Error('Неверный формат списка диалогов');updateUnread(data.unread);for(const item of data.dialogs)upsertDialog(item);globalAfterId=Math.max(globalAfterId,Number(data.next_after_id)||globalAfterId);syncNotice('[data-dialog-sync]');if(data.has_more)nextDelay=50;}}catch(error){{syncNotice('[data-dialog-sync]','Список диалогов временно не обновляется. Повторяем подключение…');console.debug('[FargoVPN] messages dialog feed',error);}}finally{{dialogBusy=false;scheduleDialogPoll(nextDelay);}}}}
+async function pollSelectedChat(){{if(stopped||!selected||!chat)return;if(document.hidden){{scheduleChatPoll(10000);return;}}if(chatBusy){{scheduleChatPoll(500);return;}}chatBusy=true;let nextDelay=CHAT_POLL_MS;try{{let data;const chatUrl=new URL(__MESSAGES_CHAT_FEED_PATH__,document.baseURI);chatUrl.searchParams.set('tg_id',String(selected));chatUrl.searchParams.set('after_id',String(selectedAfterId));chatUrl.searchParams.set('overlap',String(CHAT_OVERLAP));chatUrl.searchParams.set('_poll_ts',String(Date.now()));try{{data=await requestJson(chatUrl.toString(),4000);if(!Array.isArray(data.events))throw new Error('Неверный формат chat-feed');}}catch(primaryError){{console.debug('[FargoVPN] messages chat-feed; пробую совместимый events API',primaryError);const fallbackUrl=new URL(__MESSAGES_USER_EVENTS_PATH__,document.baseURI);fallbackUrl.searchParams.set('after_id',String(selectedAfterId));fallbackUrl.searchParams.set('overlap',String(CHAT_OVERLAP));fallbackUrl.searchParams.set('_poll_ts',String(Date.now()));const fallback=await requestJson(fallbackUrl.toString(),4000);if(!Array.isArray(fallback.events))throw new Error('Неверный формат user events API');const batchMax=fallback.events.reduce((value,item)=>Math.max(value,Number(item.id)||0),selectedAfterId);data={{events:fallback.events,next_after_id:batchMax,has_more:fallback.events.length>=250}};}}const chatEvents=data.events;appendSelected(chatEvents);syncNotice('[data-chat-sync]');void markChatRead();const batchMax=chatEvents.reduce((value,item)=>Math.max(value,Number(item.id)||0),selectedAfterId);selectedAfterId=Math.max(selectedAfterId,Number(data.next_after_id)||batchMax);if(data.has_more)nextDelay=50;}}catch(error){{syncNotice('[data-chat-sync]','Чат временно не обновляется. Повторяем подключение…');console.debug('[FargoVPN] messages selected chat feed',error);nextDelay=2500;}}finally{{chatBusy=false;scheduleChatPoll(nextDelay);}}}}
 if(search)search.addEventListener('input',()=>{{clearTimeout(filterTimer);filterTimer=setTimeout(applySearch,80);}});
 if(composeText)composeText.addEventListener('keydown',(event)=>{{if(event.key==='Enter'&&!event.shiftKey&&!event.isComposing){{event.preventDefault();compose?.requestSubmit();}}}});
 if(compose)compose.addEventListener('submit',async(event)=>{{event.preventDefault();if(composeSend?.disabled)return;const media=compose.querySelector('input[type=file]');if(!String(composeText?.value||'').trim()&&!(media?.files?.length)){{setStatus('Введите сообщение или выберите фото/видео');composeText?.focus();return;}}lastFailedPayload=new FormData(compose);await doSend(lastFailedPayload);}});
 if(composeRetry)composeRetry.addEventListener('click',async()=>{{if(lastFailedPayload)await doSend(lastFailedPayload);}});
 document.addEventListener('visibilitychange',()=>{{if(!document.hidden){{clearTimeout(dialogTimer);clearTimeout(chatTimer);pollDialogFeed();pollSelectedChat();}}}});
-window.addEventListener('pagehide',()=>{{stopped=true;clearTimeout(dialogTimer);clearTimeout(chatTimer);}},{{once:true}});
-window.__fargovpnUnreadMap=new Map();applySearch();setTimeout(pollDialogFeed,1200);setTimeout(pollSelectedChat,650);
+window.addEventListener('pagehide',()=>{{stopped=true;clearTimeout(dialogTimer);clearTimeout(chatTimer);}});
+window.addEventListener('pageshow',event=>{{if(event.persisted){{stopped=false;pollDialogFeed();pollSelectedChat();}}}});
+window.__fargovpnUnreadMap=new Map();if(chat)chat.scrollTop=chat.scrollHeight;applySearch();setTimeout(pollDialogFeed,1200);setTimeout(pollSelectedChat,650);
 }})();</script>'''.replace('__MESSAGES_PATH__', messages_path_js).replace('__USER_CARD_PATH__', json.dumps(public_path('/users/id/'))).replace('__MESSAGES_FEED_PATH__', messages_feed_path_js).replace('__MESSAGES_CHAT_FEED_PATH__', messages_chat_feed_path_js).replace('__MESSAGES_USER_EVENTS_PATH__', messages_user_events_path_js)
     return page(request, "Сообщения", body, "messages", scripts)
 
@@ -4587,7 +4712,7 @@ window.__fargovpnUnreadMap=new Map();applySearch();setTimeout(pollDialogFeed,120
 @app.get("/users/new", response_class=HTMLResponse)
 def new_user_page(request: Request):
     require_auth(request)
-    body = '''<header><div><h1>Новый пользователь</h1><div class="subtitle">Создание доступа одновременно в 3x-ui и базе бота</div></div></header><div class="card" style="max-width:650px"><form method="post"><div class="setting"><label>Telegram ID <span class="muted">(необязательно)</span></label><input name="tg_id" type="number" min="1" placeholder="Можно оставить пустым"><div class="muted" style="margin-top:5px">Если Telegram ID пока неизвестен, пользователь создаётся без Telegram-привязки. Позже ID можно привязать в карточке.</div></div><div class="setting"><label>Имя пользователя</label><input name="username" required maxlength="80" placeholder="Например: Иван"></div><div class="setting"><label>Количество дней</label><input name="days" type="number" value="30" min="1" max="3650" required></div><button>Создать доступ</button></form></div>'''
+    body = '''<header><div><h1>Новый пользователь</h1><div class="subtitle">Создание доступа одновременно в 3x-ui и базе бота</div></div></header><div class="card" style="max-width:650px"><form method="post"><div class="setting"><label for="new-tg-id">Telegram ID <span class="muted">(необязательно)</span></label><input id="new-tg-id" aria-describedby="new-tg-help" inputmode="numeric" name="tg_id" type="number" min="1" placeholder="Можно оставить пустым"><div id="new-tg-help" class="muted" style="margin-top:5px">Если Telegram ID пока неизвестен, пользователь создаётся без Telegram-привязки. Позже ID можно привязать в карточке.</div></div><div class="setting"><label for="new-username">Имя пользователя</label><input id="new-username" name="username" required maxlength="80" placeholder="Например: Иван"></div><div class="setting"><label for="new-days">Количество дней</label><input id="new-days" inputmode="numeric" name="days" type="number" value="30" min="1" max="3650" required></div><button>Создать доступ</button></form></div>'''
     return page(request, "Новый пользователь", body, "users")
 
 

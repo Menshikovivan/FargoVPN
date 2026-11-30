@@ -202,7 +202,7 @@
 
   function scrollPanelContainersToBottom(root = document) {
     const containers = root.querySelectorAll(
-      '.chat-window, pre.auto-scroll-bottom, .log-output, [data-auto-scroll-bottom]'
+      'pre.auto-scroll-bottom, .log-output, [data-auto-scroll-bottom]'
     );
     containers.forEach((container) => {
       if (container && typeof container.scrollHeight === 'number') {
@@ -216,7 +216,7 @@
     run();
     requestAnimationFrame(run);
     setTimeout(run, 80);
-    document.querySelectorAll('.chat-window, pre.auto-scroll-bottom, .log-output, [data-auto-scroll-bottom]').forEach((container) => {
+    document.querySelectorAll('pre.auto-scroll-bottom, .log-output, [data-auto-scroll-bottom]').forEach((container) => {
       if (container.dataset.bottomScrollObserver === '1' || typeof MutationObserver === 'undefined') return;
       container.dataset.bottomScrollObserver = '1';
       const observer = new MutationObserver(() => {
@@ -236,9 +236,14 @@
     if (!aside) return;
 
     const isMobile = () => window.matchMedia ? window.matchMedia('(max-width: 900px)').matches : window.innerWidth <= 900;
+    const main = document.querySelector('body.panel-page > main');
     const setOpen = (open) => {
       const mobile = isMobile();
       const next = Boolean(mobile && open);
+      const wasOpen = body.classList.contains('mobile-nav-open');
+      if (!next && mobile && wasOpen && aside.contains(document.activeElement)) toggle?.focus();
+      aside.inert = mobile && !next;
+      if (main) main.inert = next;
       body.classList.toggle('mobile-nav-open', next);
       root.classList.toggle('mobile-menu-open', next);
       aside.setAttribute('aria-hidden', mobile && !next ? 'true' : 'false');
@@ -249,6 +254,10 @@
         toggle.setAttribute('aria-expanded', next ? 'true' : 'false');
         toggle.setAttribute('aria-label', next ? 'Закрыть меню' : 'Открыть меню');
         toggle.classList.toggle('is-open', next);
+      }
+      if (next && !wasOpen) {
+        const target = closeButton?.getClientRects().length ? closeButton : aside.querySelector('nav a[href]');
+        target?.focus();
       }
       if (!mobile) {
         aside.style.removeProperty('transform');
@@ -291,7 +300,7 @@
         aside.style.width = narrow ? '' : '230px';
         setOpen(body.classList.contains('mobile-nav-open'));
       } else {
-        body.classList.remove('mobile-nav-open');
+        setOpen(false);
         root.classList.remove('mobile-menu-open');
         aside.style.removeProperty('transform');
         aside.style.removeProperty('visibility');
@@ -482,29 +491,73 @@
   }
 
   function initUnreadMessages() {
-    // The Messages page owns a faster incremental feed; avoid a second
-    // unread poll that could race and overwrite its fresher snapshot.
+    // The Messages page maintains its own incremental feed.
     if (document.querySelector('[data-message-live-feed]')) return;
-    const badges = () => Array.from(document.querySelectorAll('[data-unread-total]'));
+    const overviewList = document.querySelector('[data-dashboard-messages]');
+    const url = panelPath('/api/panel/messages/unread') + (overviewList ? '?overview=true' : '');
+    let previousItems = '';
+    function renderOverview(overview, unread) {
+      if (!overview || !Number.isInteger(overview.today) || !Array.isArray(overview.items)) return;
+      document.querySelector('[data-dashboard-messages-today]').textContent = String(overview.today);
+      document.querySelector('[data-dashboard-unread]').textContent = String(unread);
+      const signature = JSON.stringify(overview.items);
+      if (signature === previousItems) return;
+      const focused = overviewList.contains(document.activeElement) ? document.activeElement.dataset.eventId : null;
+      const fragment = document.createDocumentFragment();
+      const addText = (parent, tag, className, value) => {
+        const node = document.createElement(tag);
+        node.className = className;
+        node.textContent = value;
+        parent.append(node);
+        return node;
+      };
+      for (const item of overview.items) {
+        const link = document.createElement('a');
+        link.className = 'dash-message';
+        link.dataset.eventId = String(item.id);
+        link.href = panelPath('/messages') + '?tg_id=' + encodeURIComponent(item.tg_id);
+        addText(link, 'span', 'avatar avatar-' + (((item.tg_id % 5 + 5) % 5) + 1), item.initials);
+        const copy = document.createElement('span');
+        copy.className = 'dash-message-copy';
+        addText(copy, 'strong', '', item.name);
+        addText(copy, 'small', '', item.preview);
+        link.append(copy);
+        addText(link, 'span', 'dash-message-time', item.time);
+        fragment.append(link);
+      }
+      if (!fragment.childNodes.length) addText(fragment, 'div', 'empty-mini', 'Новых сообщений пока нет.');
+      overviewList.replaceChildren(fragment);
+      previousItems = signature;
+      if (focused) Array.from(overviewList.children).find(link => link.dataset.eventId === focused)?.focus({preventScroll:true});
+    }
     let timer = 0;
     let inFlight = false;
+    let suspended = false;
     const refresh = async () => {
-      if (inFlight || document.hidden) { timer = setTimeout(refresh, 15000); return; }
+      clearTimeout(timer);
+      if (inFlight || suspended || document.hidden) return;
       inFlight = true;
       try {
-        const response = await fetch(panelPath('/api/panel/messages/unread'), {
-          credentials: 'same-origin', cache: 'no-store', headers: {Accept:'application/json'}
-        });
-        if (!response.ok) return;
+        const response = await fetch(url, {credentials:'same-origin', cache:'no-store', headers:{Accept:'application/json'}});
+        if (!response.ok || suspended) return;
         const data = await response.json();
-        const total = Math.max(0, Number(data.total) || 0);
-        badges().forEach((node) => { node.textContent = total ? String(total) : ''; node.hidden = !total; });
-      } catch (_) {}
-      finally { inFlight = false; timer = setTimeout(refresh, 15000); }
+        if (!Number.isInteger(data.total) || data.total < 0) return;
+        document.querySelectorAll('[data-unread-total]').forEach(node => {
+          node.textContent = data.total ? String(data.total) : '';
+          node.hidden = !data.total;
+        });
+        if (overviewList) renderOverview(data.overview, data.total);
+      } catch {
+        // Keep the previous snapshot on screen and retry on the next poll.
+      } finally {
+        inFlight = false;
+        if (!document.hidden && !suspended) timer = setTimeout(refresh, 15000);
+      }
     };
     refresh();
-    document.addEventListener('visibilitychange', () => { if (!document.hidden) { clearTimeout(timer); refresh(); } });
-    window.addEventListener('pagehide', () => clearTimeout(timer), {once:true});
+    document.addEventListener('visibilitychange', refresh);
+    window.addEventListener('pagehide', () => { suspended = true; clearTimeout(timer); });
+    window.addEventListener('pageshow', event => { if (event.persisted) { suspended = false; refresh(); } });
   }
 
   function initPaymentAttention() {
@@ -530,7 +583,7 @@
     window.addEventListener('pagehide', () => clearTimeout(timer), {once:true});
   }
 
-  const PANEL_BUILD_VERSION = '5.3.8';
+  const PANEL_BUILD_VERSION = '5.3.9';
 
   function enforceClientVersion() {
     const meta = document.querySelector('meta[name="fargovpn-app-version"]');
@@ -546,7 +599,7 @@
     const button = document.createElement('button'); button.type='button'; button.className='button small'; button.textContent='Обновить панель';
     button.addEventListener('click', async () => {
       try {
-        if ('caches' in window) { const keys=await caches.keys(); await Promise.all(keys.map(key=>caches.delete(key))); }
+        if ('caches' in window) { const keys=await caches.keys(); await Promise.all(keys.filter(key => key.startsWith('fargovpn-static-v')).map(key => caches.delete(key))); }
         if ('serviceWorker' in navigator) { const regs=await navigator.serviceWorker.getRegistrations(); await Promise.all(regs.map(reg=>reg.update())); }
       } catch (_) {}
       location.reload();
@@ -559,21 +612,21 @@
   function initServiceWorker() {
     const meta = document.querySelector('meta[name="fargovpn-sw-url"]');
     if (!meta || !('serviceWorker' in navigator) || !window.isSecureContext) return;
-    const version = String(document.querySelector('meta[name="fargovpn-app-version"]')?.content || 'current');
-    const reloadKey = 'fargovpn-sw-auto-reload-v2';
-    let marker = null;
-    try { marker = JSON.parse(sessionStorage.getItem(reloadKey) || 'null'); } catch (_) { marker = null; }
-    let reloaded = Boolean(marker && marker.version === version);
-    const persistReloadMarker = () => { try { sessionStorage.setItem(reloadKey, JSON.stringify({version, at: Date.now()})); } catch (_) {} };
-    navigator.serviceWorker.addEventListener('controllerchange',()=>{
-      if (reloaded) { window.panelToast('Service Worker обновлён; автоматическая перезагрузка уже выполнялась в этой сессии.', 'bad'); return; }
-      reloaded = true;
-      persistReloadMarker();
-      location.reload();
-    }, {once:false});
-    navigator.serviceWorker.register(meta.content, {updateViaCache:'none'})
-      .then(async r => { await r.update(); if(r.waiting) r.waiting.postMessage({type:'SKIP_WAITING'}); })
-      .catch(e => window.panelToast('Service Worker: ' + e.message, 'bad'));
+    const workers = navigator.serviceWorker;
+    let controlled = Boolean(workers.controller);
+    workers.addEventListener('controllerchange', () => {
+      if (controlled && workers.controller) {
+        window.panelToast('Доступна новая версия. Обновите страницу, когда закончите работу.');
+      }
+      controlled = Boolean(workers.controller);
+    });
+    workers.register(meta.content, {updateViaCache:'none'})
+      .then(registration => {
+        if (registration?.waiting) registration.waiting.postMessage({type:'SKIP_WAITING'});
+      })
+      .catch(error => {
+        console.warn('[FargoVPN] Регистрация Service Worker', error);
+      });
   }
 
   function installGlobalErrorCapture() {
@@ -635,19 +688,27 @@
     });
   }
 
-  document.querySelectorAll('.button,button,.quick-action,.header-icon').forEach((el)=>{
-    el.addEventListener('click',()=>{
-      el.classList.remove('fv42-pulse');
-      void el.offsetWidth;
-      el.classList.add('fv42-pulse');
-    },{passive:true});
+  const reduceMotion = window.matchMedia('(prefers-reduced-motion: reduce)');
+  body.addEventListener('click', (event) => {
+    if (reduceMotion.matches) return;
+    event.target.closest?.('.button,button,.quick-action,.header-icon')?.classList.add('fv42-pulse');
+  }, {passive: true});
+  body.addEventListener('animationend', (event) => {
+    if (event.animationName === 'fv42-pulse') event.target.classList.remove('fv42-pulse');
   });
 
-  const search=document.querySelector('[data-panel-search]');
-  if(search){
-    search.addEventListener('keydown',(event)=>{
-      if(event.key==='Escape') search.blur();
-      if((event.ctrlKey||event.metaKey)&&event.key.toLowerCase()==='k'){event.preventDefault();search.focus();}
+  const search = document.querySelector('[data-panel-search]');
+  if (search) {
+    search.addEventListener('keydown', (event) => {
+      if (event.key === 'Escape') search.blur();
+    });
+    document.addEventListener('keydown', (event) => {
+      if (event.defaultPrevented || event.isComposing || event.altKey || event.shiftKey) return;
+      if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'k' &&
+          !search.closest('[inert]') && search.getClientRects().length) {
+        event.preventDefault();
+        search.focus();
+      }
     });
   }
 })();

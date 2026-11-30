@@ -958,13 +958,13 @@ def get_user_menu(user_id: int, user: dict | None = None):
     active = has_active_subscription(user)
     builder = InlineKeyboardBuilder()
     if not active:
-        builder.button(text="💳 Купить подписку", callback_data="menu:buy")
-    builder.button(text="📋 Моя подписка", callback_data="menu:stats")
+        builder.button(text="💳 Купить подписку", style="primary", callback_data="menu:buy")
+    builder.button(text="📋 Моя подписка", style="primary" if active else None, callback_data="menu:stats")
     if active:
-        builder.button(text="🔄 Продлить VPN", callback_data="menu:buy")
+        builder.button(text="🔄 Продлить подписку", callback_data="menu:buy")
     if user and has_subscription(user):
         builder.button(text="📱 Устройства", callback_data="menu:devices")
-    builder.button(text="📘 Как подключить", callback_data="menu:faq")
+    builder.button(text="📘 Как подключиться", callback_data="menu:faq")
     builder.button(text="🛜 Белые списки", callback_data="menu:whitelist")
     builder.button(text="🆘 Поддержка", callback_data="menu:support")
     community_url = str(getattr(config, "BOT_COMMUNITY_URL", "https://t.me/fargovpn") or "").strip()
@@ -1292,15 +1292,7 @@ async def send_user_stats(
 
 def payment_text() -> str:
     amount = int(round(float(getattr(config, "PAYMENT_PRICE", 0) or 0)))
-    return (
-        f"<b>💳 Оплата подписки {html.escape(str(config.SERVICE_NAME))}</b>\n\n"
-        f"• Цена: <code>{amount}</code> ₽ / {SUBSCRIPTION_DAYS} дней\n"
-        f"• Номер: <code>{html.escape(str(config.PAYMENT_PHONE))}</code>\n"
-        f"• Банк: <b>{html.escape(str(config.PAYMENT_BANK))}</b>\n"
-        f"• Получатель: <b>{html.escape(str(config.PAYMENT_RECEIVER))}</b>\n\n"
-        "После перевода сразу пришлите скриншот чека как фото или файл изображения. "
-        "Бот проверит чек и сообщит результат."
-    )
+    return payment_text_for_user(amount)
 
 
 def purchase_cancel_markup(cancel_token: str):
@@ -1390,7 +1382,7 @@ def payment_text_for_user(amount: int, days: int | None = None) -> str:
         f"• Номер: <code>{html.escape(str(config.PAYMENT_PHONE))}</code>\n"
         f"• Банк: <b>{html.escape(str(config.PAYMENT_BANK))}</b>\n"
         f"• Получатель: <b>{html.escape(str(config.PAYMENT_RECEIVER))}</b>\n\n"
-        "После перевода сразу пришлите скриншот чека как фото или файл изображения. Бот проверит чек и сообщит результат."
+        "После перевода отправьте фото или скриншот чека в этот чат. Результат проверки придёт сюда."
     )
 
 
@@ -2165,7 +2157,7 @@ async def process_receipt_photo(msg: Message, state: FSMContext, purchase_data: 
         filename = str(msg.document.file_name or "").lower()
         mime_type = str(msg.document.mime_type or "").lower()
         if not (mime_type.startswith("image/") or filename.endswith((".jpg", ".jpeg", ".png", ".webp", ".bmp", ".tif", ".tiff"))):
-            await msg.answer("❌ Пришлите чек как фотографию или файл изображения.")
+            await msg.answer("Этот файл не подходит для проверки. Пришлите фото чека или его скриншот в формате PNG или JPG.")
             return
         file_id = msg.document.file_id
     else:
@@ -2220,7 +2212,7 @@ async def process_receipt_photo(msg: Message, state: FSMContext, purchase_data: 
         _schedule_panel_push(
             config.DB_PATH,
             admin_username,
-            "Кто-то закинул мне бабок 💸",
+            "Получен чек об оплате",
             f"Новая оплата от {payer_label} · {payment_amount} ₽ · чек #{payment_id}",
             payment_url,
             "payment-received",
@@ -2270,7 +2262,7 @@ async def process_receipt_photo(msg: Message, state: FSMContext, purchase_data: 
             f"<code>{expiry_date}</code>. Выдано {purchased_days} дней по выбранному тарифу."
         )
     else:
-        user_reply = "⏳ Ваш чек принят и отправлен на проверку администратору."
+        user_reply = f"⏳ Чек №{payment_id} сохранён и ждёт проверки. Повторно отправлять его не нужно."
 
     receipt_user_label = html.escape(telegram_display_label(msg.from_user.id, msg.from_user.username))
     user_info = (
@@ -2296,8 +2288,8 @@ async def process_receipt_photo(msg: Message, state: FSMContext, purchase_data: 
             user_info += "\n\n⚠ Совпадения найдены, но активация не выполнена: " + html.escape(approval.message)
         keyboard = InlineKeyboardBuilder()
         if not needs_manual_review:
-            keyboard.button(text="☑ Подтвердить", callback_data=f"approve_{msg.from_user.id}_{payment_id}")
-        keyboard.button(text="❌ Отказать", callback_data=f"decline_{msg.from_user.id}_{payment_id}")
+            keyboard.button(text="Подтвердить оплату", style="success", callback_data=f"approve_{msg.from_user.id}_{payment_id}")
+        keyboard.button(text="Отклонить чек", style="danger", callback_data=f"decline_{msg.from_user.id}_{payment_id}")
         keyboard.adjust(1)
         builder = keyboard.as_markup()
 
@@ -2875,7 +2867,7 @@ async def handle_pay_approve_callback(call: CallbackQuery):
             pass
         return
     try:
-        await safe_callback_answer(call, "Обработка подтверждения...", show_alert=False)
+        await safe_callback_answer(call, "Подтверждаем оплату…", show_alert=False)
     except Exception:
         pass
     try:
@@ -2932,7 +2924,7 @@ async def handle_pay_decline_callback(call: CallbackQuery):
             pass
         return
     try:
-        await safe_callback_answer(call, "Заявка отклонена", show_alert=False)
+        await safe_callback_answer(call, "Обрабатываем решение…", show_alert=False)
     except Exception:
         pass
     try:
@@ -3145,8 +3137,34 @@ async def crm_delete_proc(call: CallbackQuery):
     if call.from_user.id not in config.ADMIN_IDS:
         await safe_callback_answer(call, "Недостаточно прав", show_alert=True)
         return
-    await safe_callback_answer(call, "Удаление...")
-    tg_id = int(call.data.split("_")[-1])
+    match = re.fullmatch(r"crmdel_(?:(confirm|cancel)_)?(-?[0-9]{1,19})", call.data or "")
+    if not match:
+        await safe_callback_answer(call, "Некорректная кнопка", show_alert=True)
+        return
+    action, raw_id = match.groups()
+    tg_id = int(raw_id)
+    if action == "cancel":
+        await safe_callback_answer(call)
+        await call.message.edit_text("Удаление отменено.", reply_markup=get_admin_menu())
+        return
+    if action is None:
+        await safe_callback_answer(call)
+        user = await asyncio.to_thread(db_get_user, tg_id)
+        if not user:
+            await call.message.answer("Пользователь не найден.", reply_markup=get_admin_menu())
+            return
+        builder = InlineKeyboardBuilder()
+        builder.button(text="Отмена", callback_data=f"crmdel_cancel_{tg_id}")
+        builder.button(text="Да, удалить", callback_data=f"crmdel_confirm_{tg_id}", style="danger")
+        builder.adjust(2)
+        label = html.escape(get_display_name(user, tg_id))
+        await call.message.answer(
+            f"Удалить пользователя <b>{label}</b> (ID <code>{tg_id}</code>) из FargoVPN и 3x-ui? "
+            "Пользователь потеряет доступ к VPN. История событий сохранится.",
+            reply_markup=builder.as_markup(), parse_mode="HTML",
+        )
+        return
+    await safe_callback_answer(call, "Удаление…")
     try:
         deleted = await asyncio.to_thread(_delete_crm_user_sync, tg_id, f"admin:{call.from_user.id}")
     except Exception as error:

@@ -183,6 +183,15 @@ overview = client.get("/")
 assert overview.status_code == 200, (overview.status_code, overview.text[:1000])
 assert "Обзор" in overview.text and "Всего пользователей" in overview.text
 assert "Истёка" not in overview.text
+assert 'data-dashboard-messages' in overview.text
+unread_only = client.get("/api/panel/messages/unread")
+assert unread_only.status_code == 200 and "overview" not in unread_only.json()
+live_overview = client.get("/api/panel/messages/unread?overview=true")
+assert live_overview.status_code == 200
+recent = live_overview.json()["overview"]
+assert recent["items"][0]["tg_id"] == 123 and recent["items"][0]["preview"] == "overview smoke message"
+assert recent["items"][0]["name"] == "tester"
+
 # Opening /messages without a query string must choose the newest dialog and
 # render the composer instead of leaving the operator with an empty send area.
 web.user_events.conversation_users = lambda **kw: [{
