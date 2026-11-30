@@ -161,6 +161,7 @@ def test_main_sync_builds_exact_tree_without_base_tree(monkeypatch, failure):
         raise AssertionError((method, path, kwargs))
 
     monkeypatch.setattr(m, 'github_request', fake_request)
+    monkeypatch.setattr(m, '_wait_for_routing_check', lambda *_args: None)
     monkeypatch.setattr(m, '_github_delete_ref', deleted.append)
     monkeypatch.setattr(m, '_github_restore_main', lambda base, failed: restored.append((base, failed)))
     monkeypatch.setattr(m, 'github_main_sync_enabled', lambda: True)
@@ -415,3 +416,66 @@ def test_release_verification_with_concurrent_routing(monkeypatch, status, path,
     else:
         with pytest.raises(manager.UpdateError):
             manager._verify_routing_advance("test", "repo", release, head)
+
+
+@pytest.mark.parametrize("outcome", [
+    "success", "failed", "skipped-job", "wrong-sha", "wrong-branch", "wrong-event",
+    "wrong-job", "missing-run", "api-denied", "ref-not-confirmed",
+])
+def test_routing_check_requires_success_for_this_candidate(monkeypatch, outcome):
+    manager = load_update_module()
+    base_sha, candidate_sha, proof_sha = "a" * 40, "c" * 40, "e" * 40
+    branches, removed = [], []
+    ticks = iter([0, 0, 901])
+    monkeypatch.setattr(manager, "time", types.SimpleNamespace(monotonic=lambda: next(ticks), sleep=lambda _: None))
+    monkeypatch.setattr(manager, "_github_delete_ref", removed.append)
+
+    def api(method, path, **kwargs):
+        if method == "GET" and path.endswith("/git/commits/" + base_sha):
+            return manager.httpx.Response(200, json={"tree": {"sha": "b" * 40}})
+        if method == "POST" and path.endswith("/git/commits"):
+            assert kwargs["json"]["tree"] == "b" * 40
+            assert kwargs["json"]["parents"] == [base_sha, candidate_sha]
+            return manager.httpx.Response(201, json={"sha": proof_sha})
+        if method == "POST" and path.endswith("/git/refs"):
+            ref = kwargs["json"]["ref"]
+            assert ref.startswith("refs/heads/release-check/")
+            assert kwargs["json"]["sha"] == base_sha
+            branches.append(ref.removeprefix("refs/heads/"))
+            return manager.httpx.Response(201, json={"ref": ref})
+        if method == "PATCH":
+            assert path.endswith("/git/refs/heads/" + branches[0])
+            assert kwargs["json"] == {"sha": proof_sha, "force": False}
+            confirmed_sha = base_sha if outcome == "ref-not-confirmed" else proof_sha
+            return manager.httpx.Response(200, json={"object": {"sha": confirmed_sha}})
+        if path.endswith("/workflows/panel-routing-guard.yml/runs"):
+            assert kwargs["params"]["head_sha"] == proof_sha
+            assert kwargs["params"]["branch"] == branches[0]
+            if outcome == "api-denied":
+                return manager.httpx.Response(403)
+            run = {"id": 42, "run_attempt": 2, "status": "completed", "event": "push",
+                   "conclusion": "success", "head_sha": proof_sha, "head_branch": branches[0]}
+            if outcome == "failed":
+                run["conclusion"] = "failure"
+            if outcome == "wrong-sha":
+                run["head_sha"] = base_sha
+            if outcome == "wrong-branch":
+                run["head_branch"] = "main"
+            if outcome == "wrong-event":
+                run["event"] = "pull_request"
+            return manager.httpx.Response(200, json={"workflow_runs": [] if outcome == "missing-run" else [run]})
+        assert path.endswith("/actions/runs/42/attempts/2/jobs")
+        job = {"name": manager._ROUTING_GUARD_JOB, "conclusion": "success"}
+        if outcome == "wrong-job":
+            job["name"] = "Something else"
+        if outcome == "skipped-job":
+            job["conclusion"] = "skipped"
+        return manager.httpx.Response(200, json={"jobs": [job]})
+
+    monkeypatch.setattr(manager, "github_request", api)
+    if outcome == "success":
+        manager._wait_for_routing_check("owner", "repo", base_sha, candidate_sha, None)
+    else:
+        with pytest.raises(manager.UpdateError):
+            manager._wait_for_routing_check("owner", "repo", base_sha, candidate_sha, None)
+    assert len(removed) == 1 and removed == branches

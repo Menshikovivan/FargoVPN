@@ -1784,6 +1784,76 @@ def _github_main_sync_directory(source_root: Path, version: str, progress: Calla
     return _github_main_sync_public_files(public_files, version, progress)
 
 
+_ROUTING_GUARD_WORKFLOW = ".github/workflows/panel-routing-guard.yml"
+_ROUTING_GUARD_JOB = "Verify panel routing preservation"
+_ROUTING_GUARD_FILES = {_ROUTING_GUARD_WORKFLOW, "tests/panel_release_guard.py"}
+
+
+def _wait_for_routing_check(owner: str, repo: str, base_sha: str, commit_sha: str, progress: Callable[[str], None] | None) -> None:
+    """Check the exact candidate before changing main or creating a release tag."""
+    base = f"/repos/{owner}/{repo}"
+    # Run only workflows from the trusted base tree. Parent two identifies
+    # the exact release tree to compare and test inside the read-only job.
+    original = github_request("GET", f"{base}/git/commits/{base_sha}")
+    if original.status_code != 200:
+        raise UpdateError(f"Не удалось прочитать исходный коммит main: HTTP {original.status_code}")
+    base_tree = (original.json().get("tree") or {}).get("sha", "")
+    if not re.fullmatch(r"[0-9a-f]{40}", base_tree):
+        raise UpdateError("GitHub не подтвердил дерево исходного коммита main")
+    proof = github_request(
+        "POST", f"{base}/git/commits",
+        json={"tree": base_tree, "parents": [base_sha, commit_sha], "message": f"Check release candidate {commit_sha}"},
+    )
+    if proof.status_code != 201:
+        raise UpdateError(f"Не удалось подготовить коммит для GitHub Actions: HTTP {proof.status_code}")
+    proof_sha = proof.json().get("sha", "")
+    if not re.fullmatch(r"[0-9a-f]{40}", proof_sha):
+        raise UpdateError("GitHub не подтвердил SHA коммита проверки")
+    branch = f"release-check/{commit_sha[:12]}-{secrets.token_hex(6)}"
+    ref = f"refs/heads/{branch}"
+    created = github_request("POST", base + "/git/refs", json={"ref": ref, "sha": base_sha})
+    if created.status_code != 201:
+        raise UpdateError(f"Не удалось создать временную ветку для GitHub Actions: HTTP {created.status_code}")
+    try:
+        # A normal fast-forward push runs the workflow, even when creating a
+        # ref alone would only emit a branch creation event.
+        pushed = github_request("PATCH", f"{base}/git/{ref}", json={"sha": proof_sha, "force": False})
+        if pushed.status_code != 200 or (pushed.json().get("object") or {}).get("sha") != proof_sha:
+            raise UpdateError(f"GitHub не подтвердил SHA временной ветки: HTTP {pushed.status_code}")
+        workflow = _ROUTING_GUARD_WORKFLOW.rsplit("/", 1)[-1]
+        deadline = time.monotonic() + 900
+        while time.monotonic() < deadline:
+            if progress:
+                progress("1/1::Ожидание проверки маршрутизации в GitHub Actions")
+            response = github_request(
+                "GET", f"{base}/actions/workflows/{workflow}/runs",
+                params={"branch": branch, "head_sha": proof_sha, "event": "push", "per_page": 10},
+            )
+            if response.status_code != 200:
+                raise UpdateError(f"Проверка маршрутизации недоступна: HTTP {response.status_code}. Проверьте workflow и право Actions: read.")
+            for run in response.json()["workflow_runs"]:
+                if (run.get("head_branch"), run.get("head_sha"), run.get("event")) != (branch, proof_sha, "push"):
+                    continue
+                if run.get("status") != "completed":
+                    break
+                if run.get("conclusion") != "success":
+                    raise UpdateError(f"Проверка маршрутизации не пройдена: {run.get('conclusion')}. {run.get('html_url', '')}")
+                jobs = github_request("GET", f"{base}/actions/runs/{int(run['id'])}/attempts/{int(run['run_attempt'])}/jobs")
+                if jobs.status_code == 200 and any(
+                    job.get("name") == _ROUTING_GUARD_JOB and job.get("conclusion") == "success"
+                    for job in jobs.json()["jobs"]
+                ):
+                    return
+                raise UpdateError("GitHub Actions не подтвердил успешное выполнение задачи проверки маршрутизации")
+            time.sleep(8)
+        raise UpdateError("За 15 минут GitHub Actions не подтвердил проверку маршрутизации; публикация остановлена")
+    finally:
+        try:
+            _github_delete_ref(branch)
+        except Exception:
+            LOGGER.warning("Не удалось удалить временную ветку проверки %s", branch, exc_info=True)
+
+
 def _github_main_sync_public_files(public_files: dict[str, bytes], version: str, progress: Callable[[str], None] | None = None) -> dict[str, Any]:
     """Publish an exact public file map to main with a safety ref and rollback."""
     branch = str(getattr(config, "GITHUB_TARGET_BRANCH", "main") or "main").strip() or "main"
@@ -1804,8 +1874,15 @@ def _github_main_sync_public_files(public_files: dict[str, bytes], version: str,
 
     current_tree = _github_main_tree_state(owner, repo, base_sha)
     # Routing has its own publisher. Reuse its original Git objects and modes.
-    public_files = {path: data for path, data in public_files.items() if not _routing_owned_path(path)}
-    preserved = {path: entry for path, entry in current_tree.items() if _routing_owned_path(path)}
+    # The independent CI workflow and its test are maintained in GitHub as well.
+    preserved = {
+        path: entry for path, entry in current_tree.items()
+        if _routing_owned_path(path) or path in _ROUTING_GUARD_FILES
+    }
+    public_files = {
+        path: data for path, data in public_files.items()
+        if not _routing_owned_path(path) and path not in _ROUTING_GUARD_FILES
+    }
     stale_paths = sorted(current_tree.keys() - public_files.keys() - preserved.keys())
     known_blobs = {sha for kind, _, sha in current_tree.values() if kind == "blob"}
 
@@ -1865,6 +1942,7 @@ def _github_main_sync_public_files(public_files: dict[str, bytes], version: str,
         if not re.fullmatch(r"[0-9a-f]{40}", commit_sha):
             raise UpdateError("GitHub вернул некорректный SHA commit main")
 
+        _wait_for_routing_check(owner, repo, base_sha, commit_sha, progress)
         latest_ref = github_request("GET", ref_path)
         if latest_ref.status_code >= 400:
             raise UpdateError(f"Не удалось повторно проверить ветку {branch}: HTTP {latest_ref.status_code}: {github_json_error(latest_ref)}")
@@ -1936,16 +2014,17 @@ def _verify_release_tag(tag: str, commit_sha: str) -> None:
         raise UpdateError(f"Тег {tag} не совпадает с коммитом выпуска: {actual or 'отсутствует'} != {commit_sha}")
 
 
-def _prepare_release_tag(tag: str, commit_sha: str) -> None:
+def _prepare_release_tag(tag: str, commit_sha: str) -> bool:
     actual = _release_tag_sha(tag)
     if actual and actual != commit_sha:
         raise UpdateError(f"Тег {tag} уже указывает на другой коммит. Выберите новую версию; существующий тег не перезаписывается. main уже обновлён до {commit_sha}.")
     if actual is None:
         base = f"/repos/{quote(github_owner(), safe='')}/{quote(github_repo(), safe='')}"
         response = github_request("POST", base + "/git/refs", json={"ref": "refs/tags/" + tag, "sha": commit_sha})
-        if response.status_code >= 400:
+        if response.status_code != 201:
             raise UpdateError(f"main обновлён, но тег не создан: HTTP {response.status_code}: {github_json_error(response)}")
-    _verify_release_tag(tag, commit_sha)
+        return True
+    return False
 
 
 def _verify_routing_advance(owner: str, repo: str, release_sha: str, head_sha: str) -> None:
@@ -2431,10 +2510,12 @@ def _publish_update_locked(source: Path, original_name: str = "update.tar.gz", p
         raise UpdateError("GitHub не подтвердил коммит main; релиз не создавался")
 
     release_id = 0
+    created_tag = False
     release: dict[str, Any] = {}
     try:
         report(50, "creating-release", f"Создаётся GitHub Release {tag}")
-        _prepare_release_tag(tag, str(main_sync["commit_sha"]))
+        created_tag = _prepare_release_tag(tag, str(main_sync["commit_sha"]))
+        _verify_release_tag(tag, str(main_sync["commit_sha"]))
         existing = github_request("GET", endpoint)
         draft = bool(getattr(config, "GITHUB_RELEASE_DRAFT", False))
         prerelease = bool(getattr(config, "GITHUB_RELEASE_PRERELEASE", False))
@@ -2548,7 +2629,7 @@ def _publish_update_locked(source: Path, original_name: str = "update.tar.gz", p
             except Exception as cleanup_error:
                 cleanup_errors.append(f"release delete: {cleanup_error}")
         try:
-            if _release_tag_sha(tag):
+            if created_tag and _release_tag_sha(tag) == main_sync["commit_sha"]:
                 delete_tag = github_request("DELETE", f"/repos/{quote(github_owner(), safe='')}/{quote(github_repo(), safe='')}/git/refs/tags/{quote(tag, safe='')}")
                 if delete_tag.status_code not in {204, 404}:
                     cleanup_errors.append(f"tag delete HTTP {delete_tag.status_code}: {github_json_error(delete_tag)}")
