@@ -1,5 +1,5 @@
 {
-  "Name": "RU-Speede-VPN",
+  "Name": "FargoVPN",
   "GlobalProxy": "true",
   "RouteOrder": "block-proxy-direct",
   "RemoteDNSType": "DoH",
@@ -10,8 +10,8 @@
   "DomesticDNSIP": "77.88.8.8",
   "Geoipurl": "https://cdn.jsdelivr.net/gh/SpeedeMiner/Geoip-ru-server@cdn/geoip_RU.dat?v=1796054347",
   "Geositeurl": "https://raw.githubusercontent.com/Menshikovivan/FargoVPN/main/routing/public/geosite-3706b670f8df24a4d2cd72535a429689.dat",
-  "LastUpdated": "1796066890",
-  "lastUpdatedDate": "1796066890",
+  "LastUpdated": "1796067144",
+  "lastUpdatedDate": "1796067144",
   "DnsHosts": {
     "lkfl2.nalog.ru": "213.24.64.175",
     "lknpd.nalog.ru": "213.24.64.181"
@@ -33,12 +33,20 @@
     "geoip:ru"
   ],
   "ProxySites": [
+    "domain:discord.com",
+    "domain:discord.gg",
+    "domain:discordapp.com",
+    "domain:discordapp.net",
+    "domain:discord.media",
+    "domain:discordcdn.com",
+    "domain:discordstatus.com",
+    "domain:dis.gd",
+    "full:discord-attachments-uploads-prd.storage.googleapis.com",
     "geosite:google-play",
     "geosite:github",
     "geosite:twitch-ads",
     "geosite:youtube",
     "geosite:telegram",
-    "discord-attachments-uploads-prd.storage.googleapis.com",
     "4pda.to"
   ],
   "ProxyIp": [
