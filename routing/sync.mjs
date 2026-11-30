@@ -7,6 +7,17 @@ const upstream = 'https://raw.githubusercontent.com/SpeedeMiner/RU-Speede-VPN/ma
 const sourceBase = 'https://cdn.jsdelivr.net/gh/SpeedeMiner/Geosite-ru-light@release/geosite_RU.dat';
 const publicBase = 'https://raw.githubusercontent.com/Menshikovivan/FargoVPN/main/routing/public';
 const exception = 'proxy.mob.maps.yandex.net';
+const discordDomains = [
+  'discord.com',
+  'discord.gg',
+  'discordapp.com',
+  'discordapp.net',
+  'discord.media',
+  'discordcdn.com',
+  'discordstatus.com',
+  'dis.gd',
+];
+const discordUploadHost = 'discord-attachments-uploads-prd.storage.googleapis.com';
 const output = fileURLToPath(new URL('./public/', import.meta.url));
 const productionName = 'RU-Speede-VPN';
 const testName = 'FargoVPN Navigator Test';
@@ -68,6 +79,22 @@ function encodeLength(length) {
   return Buffer.from(octets);
 }
 
+function matchesDomain(host, { type, value }) {
+  if (type === 3) return host === value;
+  if (type === 2) return host === value || host.endsWith('.' + value);
+  if (type === 1) return new RegExp(value, 'i').test(host);
+  return type === 0 && host.includes(value);
+}
+
+function explicitDomainRule(rule) {
+  const [kind, ...parts] = rule.split(':');
+  const value = parts.join(':');
+  if (kind === 'full') return { type: 3, value: value.toLowerCase() };
+  if (kind === 'regexp') return { type: 1, value };
+  if (kind === 'keyword') return { type: 0, value: value.toLowerCase() };
+  return { type: 2, value: (kind === 'domain' ? value : rule).toLowerCase() };
+}
+
 function patchGeosite(data) {
   let blockCategories = 0;
   let removed = 0;
@@ -98,16 +125,11 @@ function patchGeosite(data) {
     return Buffer.concat([Buffer.from([10]), encodeLength(patched.length), patched]);
   });
   if (blockCategories !== 1 || removed > 1) throw new Error('Unexpected BLOCK category structure');
-  function matches(rule) {
-    if (rule.type === 3) return exception === rule.value;
-    if (rule.type === 2) return exception === rule.value || exception.endsWith('.' + rule.value);
-    if (rule.type === 1) return new RegExp(rule.value, 'i').test(exception);
-    return rule.type === 0 && exception.includes(rule.value);
-  }
-  if (!categories.get('RU')?.some(matches) || categories.get('BLOCK')?.some(matches)) {
+  const matchesMapKit = rule => matchesDomain(exception, rule);
+  if (!categories.get('RU')?.some(matchesMapKit) || categories.get('BLOCK')?.some(matchesMapKit)) {
     throw new Error('Expected the MapKit host to be direct and absent from BLOCK');
   }
-  return { data: Buffer.concat(outputFields), categories, ruleMatches: matches, removed };
+  return { data: Buffer.concat(outputFields), categories, removed };
 }
 
 async function existingState() {
@@ -139,19 +161,23 @@ if (geoUrl.origin + geoUrl.pathname !== sourceBase
 }
 const geosite = await download(geoUrl, 8 * 1024 * 1024);
 const patched = patchGeosite(geosite);
+const discordProxyRules = [...discordDomains.map(domain => 'domain:' + domain), 'full:' + discordUploadHost];
+const discordRules = discordProxyRules.map(explicitDomainRule);
+profile.ProxySites = [...new Set([...discordProxyRules, ...profile.ProxySites.filter(rule => rule !== discordUploadHost)])];
 for (const key of ['BlockSites', 'ProxySites', 'DirectSites']) {
   for (const rule of profile[key]) {
-    if (rule.startsWith('geosite:')) {
-      const category = patched.categories.get(rule.slice(8).toUpperCase());
-      if (!category?.length) throw new Error('GeoSite category missing: ' + rule);
-      if (key !== 'DirectSites' && category.some(patched.ruleMatches)) {
-        throw new Error('An upstream ' + key + ' category overrides MapKit direct routing: ' + rule);
-      }
-    } else {
-      const host = rule.replace(/^domain:|^full:/, '').toLowerCase();
-      if (key !== 'DirectSites' && (exception === host || exception.endsWith('.' + host))) {
-        throw new Error('An explicit upstream rule overrides MapKit direct routing');
-      }
+    const entries = rule.startsWith('geosite:')
+      ? patched.categories.get(rule.slice(8).toUpperCase())
+      : [explicitDomainRule(rule)];
+    if (!entries?.length) throw new Error('GeoSite category missing: ' + rule);
+    if (key !== 'DirectSites' && entries.some(entry => matchesDomain(exception, entry))) {
+      throw new Error(key + ' rule overrides MapKit direct routing: ' + rule);
+    }
+    if (key === 'BlockSites' && entries.some(entry => discordRules.some(proxy =>
+      matchesDomain(proxy.value, entry)
+      || (entry.type >= 2 && matchesDomain(entry.value, proxy))
+    ))) {
+      throw new Error('BlockSites rule overrides Discord proxy routing: ' + rule);
     }
   }
 }
@@ -176,4 +202,4 @@ await writeOutput('profile.json', asJson(primary));
 await writeOutput('navigator-test.json', asJson(trial));
 await writeOutput('navigator-test-happ.txt', 'happ://routing/onadd/' + Buffer.from(JSON.stringify(trial)).toString('base64') + '\n');
 await writeOutput('sync.json', asJson({ input, timestamp, upstreamProfile: upstream, upstreamGeoSite: geoUrl.href, patchedGeoSiteSHA256: digest, removedBlockEntries: patched.removed }));
-console.log('Verified MapKit route; removed ' + patched.removed + ' BLOCK rule; profile timestamp ' + timestamp);
+console.log('Verified MapKit direct routing and ' + discordProxyRules.length + ' Discord proxy rules; profile timestamp ' + timestamp);
