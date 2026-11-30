@@ -1,4 +1,6 @@
-# FargoVPN
+# FargoVPN 5.3.8
+
+**Текущая версия: 5.3.8** · [![CI](https://github.com/Menshikovivan/FargoVPN/actions/workflows/ci.yml/badge.svg)](https://github.com/Menshikovivan/FargoVPN/actions/workflows/ci.yml)
 
 FargoVPN связывает Telegram-бота, веб-панель администратора и 3x-ui. Подписчик может купить или продлить доступ, посмотреть срок и получить ссылку для подключения. Владелец сервиса видит заявку, выбранную ноду и фактическое состояние клиента в 3x-ui.
 
