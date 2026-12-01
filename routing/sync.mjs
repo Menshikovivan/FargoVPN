@@ -7,17 +7,6 @@ const upstream = 'https://raw.githubusercontent.com/SpeedeMiner/RU-Speede-VPN/ma
 const sourceBase = 'https://cdn.jsdelivr.net/gh/SpeedeMiner/Geosite-ru-light@release/geosite_RU.dat';
 const publicBase = 'https://raw.githubusercontent.com/Menshikovivan/FargoVPN/main/routing/public';
 const exception = 'proxy.mob.maps.yandex.net';
-const discordDomains = [
-  'discord.com',
-  'discord.gg',
-  'discordapp.com',
-  'discordapp.net',
-  'discord.media',
-  'discordcdn.com',
-  'discordstatus.com',
-  'dis.gd',
-];
-const discordUploadHost = 'discord-attachments-uploads-prd.storage.googleapis.com';
 const output = fileURLToPath(new URL('./public/', import.meta.url));
 const upstreamName = 'RU-Speede-VPN';
 const productionName = 'FargoVPN';
@@ -162,9 +151,6 @@ if (geoUrl.origin + geoUrl.pathname !== sourceBase
 }
 const geosite = await download(geoUrl, 8 * 1024 * 1024);
 const patched = patchGeosite(geosite);
-const discordProxyRules = [...discordDomains.map(domain => 'domain:' + domain), 'full:' + discordUploadHost];
-const discordRules = discordProxyRules.map(explicitDomainRule);
-profile.ProxySites = [...new Set([...discordProxyRules, ...profile.ProxySites.filter(rule => rule !== discordUploadHost)])];
 for (const key of ['BlockSites', 'ProxySites', 'DirectSites']) {
   for (const rule of profile[key]) {
     const entries = rule.startsWith('geosite:')
@@ -173,12 +159,6 @@ for (const key of ['BlockSites', 'ProxySites', 'DirectSites']) {
     if (!entries?.length) throw new Error('GeoSite category missing: ' + rule);
     if (key !== 'DirectSites' && entries.some(entry => matchesDomain(exception, entry))) {
       throw new Error(key + ' rule overrides MapKit direct routing: ' + rule);
-    }
-    if (key === 'BlockSites' && entries.some(entry => discordRules.some(proxy =>
-      matchesDomain(proxy.value, entry)
-      || (entry.type >= 2 && matchesDomain(entry.value, proxy))
-    ))) {
-      throw new Error('BlockSites rule overrides Discord proxy routing: ' + rule);
     }
   }
 }
@@ -203,4 +183,4 @@ await writeOutput('profile.json', asJson(primary));
 await writeOutput('navigator-test.json', asJson(trial));
 await writeOutput('navigator-test-happ.txt', 'happ://routing/onadd/' + Buffer.from(JSON.stringify(trial)).toString('base64') + '\n');
 await writeOutput('sync.json', asJson({ input, timestamp, upstreamProfile: upstream, upstreamGeoSite: geoUrl.href, patchedGeoSiteSHA256: digest, removedBlockEntries: patched.removed }));
-console.log('Verified MapKit direct routing and ' + discordProxyRules.length + ' Discord proxy rules; profile timestamp ' + timestamp);
+console.log('Verified upstream routing and MapKit patch; profile timestamp ' + timestamp);
