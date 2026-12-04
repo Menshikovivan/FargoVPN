@@ -1,8 +1,8 @@
 {
-  "input": "f797546839c108b9075f7ec889184ee26475ab869275564eb7962626081c2d26",
-  "timestamp": "1796327946",
+  "input": "1d422887f6484fa01434229103c38dc74fbc7cf3bca43945eb9c7f47b276b57a",
+  "timestamp": "1796390951",
   "upstreamProfile": "https://raw.githubusercontent.com/SpeedeMiner/RU-Speede-VPN/main/happ/ru-speede-vpn.json",
-  "upstreamGeoSite": "https://cdn.jsdelivr.net/gh/SpeedeMiner/Geosite-ru-light@release/geosite_RU.dat?v=1796270914",
+  "upstreamGeoSite": "https://cdn.jsdelivr.net/gh/SpeedeMiner/Geosite-ru-light@release/geosite_RU.dat?v=1796362125",
   "patchedGeoSiteSHA256": "33f000fe10a2465c974daee6a96ca059190b0c3119dc68087d910350a0fa94cb",
   "removedBlockEntries": 1
 }
