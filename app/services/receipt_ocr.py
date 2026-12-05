@@ -444,6 +444,10 @@ def perceptual_hash(content: bytes) -> str:
         return ""
 
 
+class _NoReceiptText(RuntimeError):
+    """OCR completed without reading any characters."""
+
+
 def recognize_text(content: bytes, languages: str = "rus+eng", timeout_seconds: int = 20) -> str:
     if not content:
         raise ValueError("Пустой файл чека")
@@ -486,7 +490,9 @@ def recognize_text(content: bytes, languages: str = "rus+eng", timeout_seconds: 
         except Exception as error:
             last_error = error
     if not texts:
-        raise RuntimeError(str(last_error or "OCR не нашёл текст"))
+        if last_error is not None:
+            raise RuntimeError(str(last_error)) from last_error
+        raise _NoReceiptText("OCR не нашёл текст")
     unique_lines: list[str] = []
     seen: set[str] = set()
     for block in texts:
@@ -497,6 +503,29 @@ def recognize_text(content: bytes, languages: str = "rus+eng", timeout_seconds: 
                 seen.add(key)
                 unique_lines.append(clean)
     return "\n".join(unique_lines)
+
+
+def _read_light_text(content: bytes, languages: str, timeout_seconds: int) -> str:
+    """Isolate pale lettering on coloured banking screens for sparse-text OCR."""
+    import pytesseract
+    from PIL import Image, ImageChops, ImageOps
+
+    with Image.open(io.BytesIO(content)) as source:
+        if source.width * source.height > 30_000_000:
+            return ""
+        source.thumbnail((1600, 2000))
+        rgb = ImageOps.exif_transpose(source).convert("RGB")
+    red, green, blue = rgb.split()
+    light = ImageChops.darker(ImageChops.darker(red, green), blue)
+    mask = light.point(lambda value: 0 if value >= 196 else 255)
+    if mask.getextrema() != (0, 255):
+        return ""
+    scale = min(2.0, 2400 / max(mask.size))
+    image = mask.resize((max(1, round(mask.width * scale)), max(1, round(mask.height * scale))),
+                        Image.Resampling.LANCZOS)
+    return pytesseract.image_to_string(image, lang=languages or "rus+eng",
+                                       config="--oem 1 --psm 11",
+                                       timeout=max(5, min(int(timeout_seconds), 20))).strip()
 
 
 def analyze_receipt(
@@ -524,8 +553,33 @@ def analyze_receipt(
     error = ""
     try:
         text = ocr_text if ocr_text is not None else recognize_text(content, languages, timeout_seconds)
+    except _NoReceiptText:
+        pass
     except Exception as exc:
         error = str(exc)[:500]
+
+    # A second OCR pass may recover a field, but must never override a known
+    # underpayment, conflicting amount or cancellation from the first pass.
+    if ocr_text is None and not error:
+        aliases = aliases if isinstance(aliases, (str, type(None))) else tuple(aliases)
+        primary_amount = extract_amount(text)
+        missing_amount = check_amount and primary_amount is None
+        missing_name = check_name and not match_receiver_name(text, receiver, aliases)[0]
+        known_underpayment = check_amount and primary_amount is not None and primary_amount < float(minimum_amount)
+        cancelled = check_status and any(word in _normalize_space(text) for word in _FAILURE_WORDS)
+        if (missing_amount or missing_name) and not known_underpayment and not cancelled:
+            try:
+                light_text = _read_light_text(content, languages, timeout_seconds)
+            except Exception:
+                logger.warning("Дополнительный проход OCR для светлого текста недоступен")
+            else:
+                light_amount = extract_amount(light_text)
+                agrees = primary_amount is None or light_amount == primary_amount
+                if (light_text and agrees and (not check_amount or light_amount is not None)
+                        and (not check_name or match_receiver_name(light_text, receiver, aliases)[0])):
+                    text = "\n".join(filter(None, (text, light_text)))
+        if not text:
+            error = "OCR не нашёл текст"
 
     normalized_text = _normalize_space(text)
     text_hash = hashlib.sha256(normalized_text.encode("utf-8")).hexdigest() if normalized_text else ""
@@ -547,7 +601,8 @@ def analyze_receipt(
     enabled_checks = [
         (bool(check_name), name_match, "не найдено имя получателя"),
         (bool(check_phone), phone_match, "не найден номер получателя"),
-        (bool(check_amount), amount_match, f"сумма должна быть не меньше {float(minimum_amount):g} ₽"),
+        (bool(check_amount), amount_match, "не удалось прочитать сумму" if amount is None
+         else f"сумма должна быть не меньше {float(minimum_amount):g} ₽"),
         (bool(check_date), date_match, f"дата должна быть не старше {int(max_age_hours)} ч"),
     ]
     for enabled, matched, reason in enabled_checks:
