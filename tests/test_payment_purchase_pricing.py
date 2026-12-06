@@ -86,7 +86,7 @@ def test_receipt_sends_changed_quote_to_manual_review():
         if isinstance(node, ast.Call)
         and node.args
         and isinstance(node.args[0], ast.Name)
-        and node.args[0].id == "submit_quoted_receipt_sync"
+        and node.args[0].id == "record_quoted_receipt_sync"
     )
     assert any(isinstance(arg, ast.Name) and arg.id == "needs_manual_review" for arg in submit.args)
     ocr_branch = next(

@@ -560,6 +560,62 @@
     window.addEventListener('pageshow', event => { if (event.persisted) { suspended = false; refresh(); } });
   }
 
+  function initPaymentRows() {
+    const results = document.getElementById('payment-results');
+    if (!results) return;
+    let timer;
+    let pending = false;
+    let active = true;
+    const editing = row => row.contains(document.activeElement) ||
+      row.querySelector('details[open], input[type=checkbox]:checked') ||
+      Array.from(row.querySelectorAll('input[type=datetime-local]')).some(input => input.value);
+
+    async function refresh() {
+      if (!active || document.hidden || pending) return;
+      clearTimeout(timer);
+      pending = true;
+      try {
+        const response = await fetch(location.href, {credentials: 'same-origin', cache: 'no-store',
+          headers: {'X-Fargo-Fragment': 'payments'}, signal: AbortSignal.timeout(10000)});
+        if (!response.ok || response.redirected) return;
+        const doc = new DOMParser().parseFromString(await response.text(), 'text/html');
+        const next = doc.querySelector('#payment-results');
+        if (!next || !active) return;
+        const body = results.querySelector('tbody');
+        const remaining = new Map(Array.from(body.rows, row => [row.dataset.paymentId, row]));
+        let anchor = body.firstElementChild;
+        for (const incoming of Array.from(next.querySelector('tbody').rows)) {
+          const key = incoming.dataset.paymentId;
+          let row = remaining.get(key);
+          remaining.delete(key);
+          if (!row) row = incoming;
+          else if (!editing(row) && !row.isEqualNode(incoming)) {
+            if (anchor === row) anchor = incoming;
+            row.replaceWith(incoming);
+            row = incoming;
+          }
+          if (row !== anchor) body.insertBefore(row, anchor);
+          anchor = row.nextElementSibling;
+        }
+        for (const row of remaining.values()) if (!editing(row)) row.remove();
+        const pages = results.querySelector('[data-payment-pages]');
+        const nextPages = next.querySelector('[data-payment-pages]');
+        if (!pages.isEqualNode(nextPages)) pages.replaceChildren(...nextPages.childNodes);
+      } catch {
+        // Keep the last complete page when offline or signed out.
+      } finally {
+        pending = false;
+        if (active && !document.hidden) timer = setTimeout(refresh, 15000);
+      }
+    }
+    const resume = () => {clearTimeout(timer); if (!document.hidden && active) refresh();};
+    document.addEventListener('visibilitychange', resume);
+    window.addEventListener('pagehide', () => { active = false; clearTimeout(timer); });
+    window.addEventListener('pageshow', event => { if (event.persisted) { active = true; resume(); } });
+    timer = setTimeout(refresh, 15000);
+  }
+
+
   function initPaymentAttention() {
     const badges = () => Array.from(document.querySelectorAll('[data-payment-attention]'));
     let timer = 0;
@@ -583,7 +639,7 @@
     window.addEventListener('pagehide', () => clearTimeout(timer), {once:true});
   }
 
-  const PANEL_BUILD_VERSION = '5.3.12';
+  const PANEL_BUILD_VERSION = '5.3.13';
 
   function enforceClientVersion() {
     const meta = document.querySelector('meta[name="fargovpn-app-version"]');
@@ -660,6 +716,7 @@
     if (document.body.classList.contains('panel-page')) {
       safeInit('unread-messages', initUnreadMessages);
       safeInit('payment-attention', initPaymentAttention);
+      safeInit('payment-rows', initPaymentRows);
     }
     setTimeout(pollPlatformUpdate, 3000);
     setInterval(pollPlatformUpdate, 60000);

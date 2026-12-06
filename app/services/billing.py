@@ -321,3 +321,19 @@ def unlink_profile_member_sync(owner_tg_id: int, telegram_id: int, db_path: str 
         if in_flight:
             raise ValueError("Платёж профиля сейчас обрабатывается или требует сверки; повторите отвязку после завершения обработки")
         connection.execute("DELETE FROM telegram_profile_links WHERE telegram_id=?", (int(telegram_id),))
+
+
+def list_payment_page(connection, *, history: bool, page_number: int, page_size: int):
+    """Read one page plus a lookahead row for navigation."""
+    status_filter = ("payments.status NOT IN ('pending','processing')" if history else
+                     "(payments.status IN ('pending','processing') OR payments.status IS NULL)")
+    direction = "DESC" if history else "ASC"
+    return connection.execute(
+            f"""SELECT payments.*,
+                      COALESCE(users.username,'') AS current_username,
+                      COALESCE(users.display_name,'') AS current_display_name,
+                      COALESCE(users.notes,'') AS user_notes
+                 FROM payments LEFT JOIN users ON users.tg_id=payments.tg_id
+                WHERE {status_filter} ORDER BY payments.id {direction} LIMIT ? OFFSET ?""",
+            (page_size + 1, (page_number - 1) * page_size),
+    ).fetchall()

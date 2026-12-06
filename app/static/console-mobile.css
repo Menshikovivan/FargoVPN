@@ -538,3 +538,78 @@ body.panel-page > aside#panel-sidebar nav .nav-group > a.active {
   background: var(--surface-2) !important;
 }
 body.panel-page > aside#panel-sidebar nav .nav-group > a.active .nav-label { font-weight: 650 !important; }
+
+
+/* Receipt timestamps and operator decisions need predictable space at each width. */
+body.panel-page .payments-table .payment-actions {
+  align-items: flex-start;
+  align-content: start;
+}
+.payment-manual {
+  flex-basis: 100%;
+  min-width: 0;
+}
+.payment-manual > summary {
+  display: list-item;
+  cursor: pointer;
+  padding-block: .6rem;
+  color: var(--muted);
+}
+body.panel-page .payments-table .payment-actions form:has(label) {
+  display: grid !important;
+  gap: .6rem;
+  justify-items: start;
+  align-items: start;
+}
+body.panel-page .payments-table .payment-actions label:has(input[type=checkbox]) {
+  display: flex;
+  align-items: flex-start;
+  gap: .5rem;
+  white-space: normal;
+  line-height: 1.4;
+}
+.payment-actions input[type=checkbox] {
+  flex: 0 0 auto;
+  margin: .2em 0 0;
+}
+@media (min-width: 601px) {
+  body.panel-page .payments-table th:nth-child(4),
+  body.panel-page .payments-table td:nth-child(4) {
+    width: auto;
+    min-width: 16ch;
+    white-space: nowrap;
+    word-break: keep-all;
+    overflow-wrap: normal;
+  }
+}
+@media (max-width: 600px) {
+  body.panel-page .payments-table .payment-row td[data-label="Действия"] {
+    display: block !important;
+  }
+  body.panel-page .payments-table td[data-label="Действия"]::before {
+    display: none;
+  }
+  body.panel-page .payments-table .payment-actions {
+    display: grid !important;
+    grid-template-columns: repeat(2, minmax(0, 1fr)) !important;
+    align-items: start;
+  }
+  .payment-actions > a:first-child, .payment-manual,
+  .payment-actions > form:only-of-type,
+  .payment-actions > form:has(label) {
+    grid-column: 1 / -1;
+  }
+}
+
+.user-tools > summary { cursor: pointer; padding: .65rem .85rem; }
+.user-filter-options { display: flex; flex-wrap: wrap; gap: .5rem; }
+@media (min-width: 701px) {
+  .user-tools > summary { display: none; }
+  .user-filters, .user-filter-options { display: contents; }
+}
+@media (max-width: 700px) {
+  body.panel-page .user-tools { width: 100%; }
+  .user-tools > summary { color: var(--muted); font-weight: 600; }
+  .user-filter-options { display: grid; padding: .3rem 0; }
+}
+

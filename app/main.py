@@ -78,7 +78,7 @@ from services.payment_submission import (
     cancel_purchase_quote_sync,
     get_purchase_quote_sync,
     open_purchase_quote_sync,
-    submit_quoted_receipt_sync,
+    record_quoted_receipt_sync,
 )
 from services import billing, subscriptions
 from services.subscription_status import has_subscription, has_active_subscription
@@ -2191,8 +2191,8 @@ async def process_receipt_photo(msg: Message, state: FSMContext, purchase_data: 
         )
         return
 
-    payment_id, created = await asyncio.to_thread(
-        submit_quoted_receipt_sync, payer_id, purchase_token, msg.from_user.username or "",
+    payment_id, created, review_reason = await asyncio.to_thread(
+        record_quoted_receipt_sync, payer_id, purchase_token, msg.from_user.username or "",
         file_id, needs_manual_review, config.DB_PATH,
     )
     if not created:
@@ -2201,6 +2201,8 @@ async def process_receipt_photo(msg: Message, state: FSMContext, purchase_data: 
         else:
             await msg.answer("Реквизиты больше не действуют. Если перевод уже сделан, обратитесь к администратору с чеком.")
         return
+
+    needs_manual_review = bool(review_reason)
 
     # Admin browser/PWA notification for every newly submitted payment.
     # Telegram receipt delivery remains unchanged and is handled below.
@@ -2270,7 +2272,7 @@ async def process_receipt_photo(msg: Message, state: FSMContext, purchase_data: 
         f"(ID: <code>{msg.from_user.id}</code>)"
     )
     if needs_manual_review:
-        user_info += ("\n\n⚠️ Условия оплаты изменились. "
+        user_info += ("\n\n⚠️ " + html.escape(review_reason) + " "
                       f"Исходная сумма <b>{expected_amount} ₽</b> / {purchased_days} дней. "
                       "Проверьте исходный профиль и чек в веб-панели.")
     if analysis:

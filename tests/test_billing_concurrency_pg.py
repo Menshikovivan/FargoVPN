@@ -402,3 +402,52 @@ def test_legacy_processing_requires_evidence_or_manual_closure(app, sample, monk
     sql("UPDATE payments SET status='processing',last_error='synthetic rejected' WHERE id=?", (second,))
     s.close_unapplied_payment_sync(second, "web")
     assert sql("SELECT status FROM payments WHERE id=?", (second,))[0][0] == "declined"
+
+def test_distinct_family_receipts_and_retries(app, sample, monkeypatch):
+    ids, sql = sample
+    owner, member = ids[:2]
+    billing = app['billing']
+    billing.approve_profile_link_sync(billing.create_profile_link_request_sync(owner), member)
+    submit = app['payment_submission']
+    quotes = [submit.open_purchase_quote_sync(p, owner, 400, 30, 'test') for p in (owner, member)]
+    def send(index):
+        return submit.record_quoted_receipt_sync((owner, member)[index], quotes[index]['purchase_token'],
+                                                 '', f'family-file-{index}', False, 'test')
+    with ThreadPoolExecutor(2) as pool:
+        results = list(pool.map(send, [0, 1]))
+    assert all(created for _, created, _ in results)
+    assert len({pid for pid, _, _ in results}) == 2
+    assert sum(bool(reason) for _, _, reason in results) == 1
+    second, _, reason = next(result for result in results if result[2])
+    assert 'отдельный перевод' in reason
+    assert not app['subscriptions'].approve_payment_sync(second, 'ocr:auto').success
+    for i in range(2):
+        assert send(i)[:2] == (results[i][0], False)
+    fresh = submit.open_purchase_quote_sync(owner, owner, 400, 30, 'test')
+    same_file = submit.record_quoted_receipt_sync(owner, fresh['purchase_token'], '', 'family-file-1', False, 'test')
+    assert same_file[:2] == (results[1][0], False)
+    assert len(sql('SELECT id FROM payments WHERE tg_id=?', (owner,))) == 2
+    activated = []
+    def extend(tg_id, username, days, db_path, *, before_write):
+        activated.append((tg_id, days))
+        return app['subscriptions'].SubscriptionResult(tg_id, username, 'demo', 'uuid', 'sub', 1900000000000, True)
+    monkeypatch.setattr(app['subscriptions'], 'ensure_subscription_sync', extend)
+    monkeypatch.setattr(app['referral_rewards'], 'apply_referral_reward', lambda *a, **k: {'status':'not_eligible'})
+    for _ in range(2):
+        app['subscriptions'].approve_payment_sync(second, 'web', accept_original_quote=True)
+    assert activated == [(owner, 30)]
+
+
+def test_payment_queue_keeps_old_open_cases_after_501_archive_entries(app, sample):
+    users, _ = sample
+    with app['db'].connect() as conn:
+        old = conn.execute("INSERT INTO payments(tg_id,status) VALUES (?,NULL) RETURNING id", (users[0],)).fetchone()[0]
+        conn.execute("INSERT INTO payments(tg_id,status) SELECT ?, 'approved' FROM generate_series(1,501)", (users[0],))
+        read = app['billing'].list_payment_page
+        assert old in [r['id'] for r in read(conn, history=False, page_number=1, page_size=50)]
+        archive = []
+        for page_number in range(1,12):
+            rows = read(conn, history=True, page_number=page_number, page_size=50)
+            archive.extend(r['id'] for r in rows[:50] if r['tg_id']==users[0])
+        assert len(set(archive)) == len(archive) == 501
+        assert archive == sorted(archive, reverse=True)

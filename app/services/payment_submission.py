@@ -83,6 +83,13 @@ def cancel_purchase_quote_sync(payer_id: int, cancel_token: str, db_path: str) -
 def submit_quoted_receipt_sync(
     payer_id: int, purchase_token: str, username: str, file_id: str, needs_review: bool, db_path: str,
 ) -> tuple[int, bool]:
+    payment_id, created, _ = record_quoted_receipt_sync(payer_id, purchase_token, username, file_id, needs_review, db_path)
+    return payment_id, created
+
+
+def record_quoted_receipt_sync(
+    payer_id: int, purchase_token: str, username: str, file_id: str, needs_review: bool, db_path: str,
+) -> tuple[int, bool, str]:
     """Record the original terms even when a transfer needs manual review."""
     with db.connect(db_path) as connection:
         quote = connection.execute(
@@ -90,31 +97,32 @@ def submit_quoted_receipt_sync(
             (int(payer_id), purchase_token, int(time.time())),
         ).fetchone()
         if not quote:
-            return 0, False
+            return 0, False, ""
         terms = dict(quote)
         owner = int(terms["billing_tg_id"])
         connection.execute("SELECT pg_advisory_xact_lock(493, hashtext(?))", (str(owner),))
         existing = connection.execute(
-            "SELECT id FROM payments WHERE purchase_token=?", (purchase_token,),
+            "SELECT id FROM payments WHERE purchase_token=? OR (tg_id=? AND telegram_file_id=?) ORDER BY id LIMIT 1",
+            (purchase_token, owner, file_id),
         ).fetchone()
         if existing:
-            return int(existing[0]), False
-        if not needs_review:
-            existing = connection.execute(
-                """SELECT id FROM payments WHERE tg_id=? AND
-                   COALESCE(status,'pending') IN ('pending','processing') ORDER BY id DESC LIMIT 1""",
-                (owner,),
-            ).fetchone()
-            if existing:
-                return int(existing[0]), False
-        reason = ("Условия оплаты изменились после показа реквизитов. Сверьте чек и исходный профиль."
-                  if needs_review else None)
+            return int(existing[0]), False, ""
+        related = connection.execute(
+            """SELECT id FROM payments WHERE tg_id=? AND
+               COALESCE(status,'pending') IN ('pending','processing') ORDER BY id DESC LIMIT 1""", (owner,),
+        ).fetchone()
+        reasons = []
+        if needs_review:
+            reasons.append("Условия оплаты изменились. Сверьте чек и исходный профиль.")
+        if related:
+            reasons.append(f"По этому профилю уже есть заявка #{related[0]}. Убедитесь, что это отдельный перевод.")
+        reason = " ".join(reasons)
         result = connection.execute(
             """INSERT INTO payments
                (tg_id,payer_tg_id,username,telegram_file_id,amount,expected_amount,
                 ocr_status,purchase_token,purchased_days,quote_needs_review,last_error)
                VALUES (?,?,?,?,?,?,'not_checked',?,?,?,?)""",
             (owner, int(payer_id), username, file_id, int(terms["expected_amount"]), int(terms["expected_amount"]),
-             purchase_token, int(terms["purchased_days"]), int(needs_review), reason),
+             purchase_token, int(terms["purchased_days"]), int(bool(reason)), reason or None),
         )
-        return int(result.lastrowid), True
+        return int(result.lastrowid), True, reason

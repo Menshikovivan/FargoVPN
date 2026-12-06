@@ -1,4 +1,10 @@
 (function(){const setText=(el,v)=>{if(el)el.textContent=v==null?"":String(v)};const f=document.querySelector('[data-user-filter-form]');if(!f)return;
+const compact = window.matchMedia('(max-width: 700px)');
+const setTools = () => document.querySelectorAll('details.user-tools').forEach(section => {
+ section.open = !compact.matches;
+});
+setTools();
+compact.addEventListener('change', setTools);
 const search=f.querySelector('#user-filter-search'),status=f.querySelector('[data-filter-status]'),sort=f.querySelector('[data-filter-sort]'),order=f.querySelector('[data-filter-order]');
 const list=document.querySelector('.user-list'),pager=document.querySelector('[data-user-pagination]');
 if(!list||!pager)return;const previous=pager.querySelector('[data-page-prev]'),next=pager.querySelector('[data-page-next]'),pageLabel=pager.querySelector('[data-page-label]');

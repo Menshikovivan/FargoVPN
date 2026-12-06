@@ -1681,7 +1681,7 @@ def payment_attention_count() -> int:
     """Payments that need an operator decision or reconciliation."""
     with database() as connection:
         row = connection.execute(
-            "SELECT COUNT(*) FROM payments WHERE status IN ('pending','processing')"
+            "SELECT COUNT(*) FROM payments WHERE status IN ('pending','processing') OR status IS NULL"
         ).fetchone()
     return max(0, int(row[0] or 0)) if row else 0
 
@@ -3241,9 +3241,9 @@ def users_page(
     source_notice = ""
     if snapshot.get("stale"):
         source_notice = f'<div class="notice">Показан локальный кэш: {html.escape(str(snapshot.get("error") or "3x-ui API недоступна"))}</div>'
-    body = f'''<header><div><h1>Пользователи</h1><div class="subtitle">Актуальные сроки, трафик, Telegram-привязки и история общения · {api_source_badge(bool(snapshot.get("stale")))}</div></div><div class="actions"><form id="subscription-refresh-form" class="inline" method="post" action="/users/refresh-subscription-links"><input type="hidden" name="csrf_token" value="{html.escape(session_csrf_token(request), quote=True)}"><button id="subscription-refresh-start" class="secondary" type="submit">↻ Обновить ссылки</button></form><a class="button secondary" href="/broadcast">✉ Массовая рассылка</a><a class="button secondary" href="/users/import-identities">Импорт привязок</a><form class="inline" method="post" action="/users/import-to-3xui" onsubmit="return confirm('Синхронизировать зарегистрированных Telegram-пользователей с текущим 3x-ui?')"><button class="secondary" type="submit">⬆ Загрузить в 3x-ui</button></form><a class="button" href="/users/new">＋ Создать пользователя</a></div></header><section id="subscription-refresh-panel" class="card subscription-refresh-panel" style="display:none"><div class="section-title"><h2>Обновление ссылок подписки</h2><span id="subscription-refresh-badge" class="badge">Ожидание</span></div><div class="subscription-refresh-progress"><div class="progress large"><span id="subscription-refresh-progress-bar" style="width:0%"></span></div><div class="progress-meta"><span id="subscription-refresh-progress-text">Подготовка…</span><span id="subscription-refresh-progress-percent">0%</span></div></div><div class="subscription-refresh-stats"><span>Обработано <b id="subscription-refresh-processed">0</b></span><span>Отправлено <b id="subscription-refresh-delivered">0</b></span><span>Пропущено <b id="subscription-refresh-skipped">0</b></span><span>Ошибок <b id="subscription-refresh-failed">0</b></span></div><div class="subscription-refresh-current" id="subscription-refresh-current"></div><details class="subscription-refresh-log" open><summary>Журнал выполнения</summary><pre id="subscription-refresh-log-body">Ожидание запуска…</pre></details></section><div id="subscription-refresh-status" class="notice" style="display:none"></div>{source_notice}
+    body = f'''<header><div><h1>Пользователи</h1><div class="subtitle">Актуальные сроки, трафик, Telegram-привязки и история общения · {api_source_badge(bool(snapshot.get("stale")))}</div></div><details class="user-tools" open><summary>Действия</summary><div class="actions"><a class="button secondary" href="/users/expiry-snapshots">Сверка сроков и снимки</a><form id="subscription-refresh-form" class="inline" method="post" action="/users/refresh-subscription-links"><input type="hidden" name="csrf_token" value="{html.escape(session_csrf_token(request), quote=True)}"><button id="subscription-refresh-start" class="secondary" type="submit">↻ Обновить ссылки</button></form><a class="button secondary" href="/broadcast">✉ Массовая рассылка</a><a class="button secondary" href="/users/import-identities">Импорт привязок</a><form class="inline" method="post" action="/users/import-to-3xui" onsubmit="return confirm('Синхронизировать зарегистрированных Telegram-пользователей с текущим 3x-ui?')"><button class="secondary" type="submit">⬆ Загрузить в 3x-ui</button></form><a class="button" href="/users/new">＋ Создать пользователя</a></div></details></header><section id="subscription-refresh-panel" class="card subscription-refresh-panel" style="display:none"><div class="section-title"><h2>Обновление ссылок подписки</h2><span id="subscription-refresh-badge" class="badge">Ожидание</span></div><div class="subscription-refresh-progress"><div class="progress large"><span id="subscription-refresh-progress-bar" style="width:0%"></span></div><div class="progress-meta"><span id="subscription-refresh-progress-text">Подготовка…</span><span id="subscription-refresh-progress-percent">0%</span></div></div><div class="subscription-refresh-stats"><span>Обработано <b id="subscription-refresh-processed">0</b></span><span>Отправлено <b id="subscription-refresh-delivered">0</b></span><span>Пропущено <b id="subscription-refresh-skipped">0</b></span><span>Ошибок <b id="subscription-refresh-failed">0</b></span></div><div class="subscription-refresh-current" id="subscription-refresh-current"></div><details class="subscription-refresh-log" open><summary>Журнал выполнения</summary><pre id="subscription-refresh-log-body">Ожидание запуска…</pre></details></section><div id="subscription-refresh-status" class="notice" style="display:none"></div>{source_notice}
 
-<div class="toolbar"><div class="toolbar-filter" role="search" data-user-filter-form data-initial-status="{html.escape(status, quote=True)}" data-initial-sort="{html.escape(sort, quote=True)}" data-initial-order="{html.escape(order, quote=True)}" data-initial-query="{html.escape(q, quote=True)}" autocomplete="off"><label class="sr-only" for="user-filter-search">Поиск пользователя</label><input id="user-filter-search" value="{html.escape(q)}" placeholder="Имя, TG ID, @username или email" type="search" inputmode="search" autocomplete="off" autocapitalize="none" autocorrect="off" spellcheck="false" aria-autocomplete="none" enterkeyhint="search" data-1p-ignore="true" data-lpignore="true" data-bwignore="true" data-form-type="other" data-purpose="user-search" data-testid="user-search"><select name="status" data-filter-status><option value="all">Все</option><option value="active" {'selected' if status=='active' else ''}>Активные</option><option value="expired" {'selected' if status=='expired' else ''}>Истёкшие</option><option value="blocked" {'selected' if status=='blocked' else ''}>Заблокированные</option><option value="family" {'selected' if status=='family' else ''}>Семейные</option><option value="none" {'selected' if status=='none' else ''}>Без подписки</option><option value="unregistered" {'selected' if status=='unregistered' else ''}>Не зарегистрированные</option><option value="online" {'selected' if status=='online' else ''}>Сейчас онлайн</option></select><select name="sort" data-filter-sort><option value="remaining" {'selected' if sort=='remaining' else ''}>По остатку срока</option><option value="last_online" {'selected' if sort=='last_online' else ''}>По последнему онлайн</option><option value="traffic" {'selected' if sort=='traffic' else ''}>По объёму трафика</option><option value="quota" {'selected' if sort=='quota' else ''}>По остатку лимита</option><option value="name" {'selected' if sort=='name' else ''}>По имени</option><option value="registration" {'selected' if sort=='registration' else ''}>По дате регистрации</option></select><select name="order" data-filter-order><option value="asc" {'selected' if order=='asc' else ''}>По возрастанию</option><option value="desc" {'selected' if order=='desc' else ''}>По убыванию</option></select></div></div><div class="users-list-summary"><span id="users-visible-count">0</span> из <span id="users-total-count">{len(cards)}</span> пользователей</div><div class="actions" data-user-pagination data-initial-page="{max(1, page_number)}"><button type="button" class="secondary" data-page-prev>← Назад</button><span data-page-label></span><button type="button" class="secondary" data-page-next>Далее →</button></div><div class="user-list">{''.join(cards) or '<div class="card">Пользователи не найдены.</div>'}</div>'''
+<div class="toolbar"><div class="toolbar-filter" role="search" data-user-filter-form data-initial-status="{html.escape(status, quote=True)}" data-initial-sort="{html.escape(sort, quote=True)}" data-initial-order="{html.escape(order, quote=True)}" data-initial-query="{html.escape(q, quote=True)}" autocomplete="off"><label class="sr-only" for="user-filter-search">Поиск пользователя</label><input id="user-filter-search" value="{html.escape(q)}" placeholder="Имя, TG ID, @username или email" type="search" inputmode="search" autocomplete="off" autocapitalize="none" autocorrect="off" spellcheck="false" aria-autocomplete="none" enterkeyhint="search" data-1p-ignore="true" data-lpignore="true" data-bwignore="true" data-form-type="other" data-purpose="user-search" data-testid="user-search"><details class="user-tools user-filters" open><summary>Фильтры и сортировка</summary><div class="user-filter-options"><select name="status" data-filter-status><option value="all">Все</option><option value="active" {'selected' if status=='active' else ''}>Активные</option><option value="expired" {'selected' if status=='expired' else ''}>Истёкшие</option><option value="blocked" {'selected' if status=='blocked' else ''}>Заблокированные</option><option value="family" {'selected' if status=='family' else ''}>Семейные</option><option value="none" {'selected' if status=='none' else ''}>Без подписки</option><option value="unregistered" {'selected' if status=='unregistered' else ''}>Не зарегистрированные</option><option value="online" {'selected' if status=='online' else ''}>Сейчас онлайн</option></select><select name="sort" data-filter-sort><option value="remaining" {'selected' if sort=='remaining' else ''}>По остатку срока</option><option value="last_online" {'selected' if sort=='last_online' else ''}>По последнему онлайн</option><option value="traffic" {'selected' if sort=='traffic' else ''}>По объёму трафика</option><option value="quota" {'selected' if sort=='quota' else ''}>По остатку лимита</option><option value="name" {'selected' if sort=='name' else ''}>По имени</option><option value="registration" {'selected' if sort=='registration' else ''}>По дате регистрации</option></select><select name="order" data-filter-order><option value="asc" {'selected' if order=='asc' else ''}>По возрастанию</option><option value="desc" {'selected' if order=='desc' else ''}>По убыванию</option></select></div></details></div></div><div class="users-list-summary"><span id="users-visible-count">0</span> из <span id="users-total-count">{len(cards)}</span> пользователей</div><div class="actions" data-user-pagination data-initial-page="{max(1, page_number)}"><button type="button" class="secondary" data-page-prev>← Назад</button><span data-page-label></span><button type="button" class="secondary" data-page-next>Далее →</button></div><div class="user-list">{''.join(cards) or '<div class="card">Пользователи не найдены.</div>'}</div>'''
     scripts = f'<script src="{html.escape(public_path("/static/users.js"), quote=True)}?v={_panel_asset_version()}" defer></script>'
     # This operation now has a dedicated navigation section.  Strip the old
     # control and persistent completed-status card from the Users workspace.
@@ -3261,7 +3261,6 @@ def users_page(
         count=1,
         flags=re.S,
     )
-    body = '<div class="actions"><a class="button secondary" href="/users/expiry-snapshots">Сверка сроков и снимки</a></div>' + body
     return page(request, "Пользователи", body, "users", scripts)
 
 
@@ -5207,28 +5206,25 @@ def broadcast_start(
 
 
 @app.get("/payments", response_class=HTMLResponse)
-def payments(request: Request):
+def payments(request: Request, view: str = "queue", page_number: int = 1):
     require_auth(request)
+    history = view == "history"
+    view = "history" if history else "queue"
+    page_number = max(1, min(page_number, 100000000))
+    page_size = 50
     with database() as connection:
-        rows = connection.execute(
-            """SELECT payments.*,
-                      COALESCE(users.username,'') AS current_username,
-                      COALESCE(users.display_name,'') AS current_display_name,
-                      COALESCE(users.notes,'') AS user_notes
-                 FROM payments LEFT JOIN users ON users.tg_id=payments.tg_id
-                ORDER BY payments.id DESC LIMIT 500"""
-        ).fetchall()
+        rows = billing.list_payment_page(connection, history=history, page_number=page_number, page_size=page_size)
     csrf = html.escape(session_csrf_token(request), quote=True)
     payment_csrf = f'<input type="hidden" name="csrf_token" value="{csrf}">'
     table_rows: list[str] = []
-    for row in rows:
+    for row in rows[:page_size]:
         actions = f'<a class="button small secondary" href="/payments/{row["id"]}/receipt" target="_blank">Чек</a>'
         if row["status"] in ("pending", None):
             if int(row["quote_needs_review"] or 0):
                 actions += (
                     f' <form class="inline" method="post" action="/payments/{row["id"]}/approve-original">'
                     f'{payment_csrf}<label><input type="checkbox" name="confirm_original" value="1" required> '
-                    'Чек и исходный профиль сверены</label>'
+                    'Перевод и профиль сверены</label>'
                     '<button class="small">Выдать подписку исходному профилю</button></form>'
                 )
             else:
@@ -5249,9 +5245,10 @@ def payments(request: Request):
                 )
             if row["activation_plan"] or not int(row["activation_claim_v2"] or 0):
                 actions += (
-                    f' <form class="inline" method="post" action="/payments/{row["id"]}/close-unapplied">{payment_csrf}'
+                    '<details class="payment-manual"><summary>Урегулировать вручную</summary>'
+                    f'<form class="inline" method="post" action="/payments/{row["id"]}/close-unapplied">{payment_csrf}'
                     '<label><input type="checkbox" name="confirm_closed" value="1" required> Платёж урегулирован вручную</label>'
-                    '<button class="small danger">Закрыть без продления</button></form>'
+                    '<button class="small danger">Закрыть без продления</button></form></details>'
                 )
         if row["status"] == "declined":
             badge = '<span class="badge bad">Отклонён</span>'
@@ -5293,10 +5290,27 @@ def payments(request: Request):
             int(row["tg_id"] or 0), payment_user_label, "telegram-inline-link",
             username=row["current_username"],
         )
+        payer_id = int(row["payer_tg_id"] or row["tg_id"] or 0)
+        if payer_id and payer_id != int(row["tg_id"] or 0):
+            payment_user_link += f'<br><small>Плательщик: {_panel_user_link(payer_id, str(payer_id))}</small>'
         table_rows.append(
-            f'<tr class="payment-row"><td data-label="ID">#{row["id"]}</td><td data-label="Пользователь">{payment_user_link}<br><small>ID {row["tg_id"]}</small></td><td data-label="Сумма">{amount_text}</td><td data-label="Получен">{html.escape(row["created_at"] or "")}</td><td data-label="OCR">{ocr_badge}{ocr_note}</td><td data-label="Статус">{badge}{error_note}</td><td data-label="Действия"><div class="payment-actions">{actions}</div></td></tr>'
+            f'<tr class="payment-row" data-payment-id="{int(row["id"])}"><td data-label="ID">#{row["id"]}</td><td data-label="Пользователь">{payment_user_link}<br><small>ID {row["tg_id"]}</small></td><td data-label="Сумма">{amount_text}</td><td data-label="Получен">{html.escape(row["created_at"] or "")}</td><td data-label="OCR">{ocr_badge}{ocr_note}</td><td data-label="Статус">{badge}{error_note}</td><td data-label="Действия"><div class="payment-actions">{actions}</div></td></tr>'
         )
-    body = f'''<header><div><h1>Платежи</h1><div class="subtitle">Все чеки в одном списке: новые платежи всегда сверху, статус и результат OCR видны в строке</div></div><span class="badge">{len(rows)} записей</span></header><div class="card table-wrap payments-table"><table><thead><tr><th>ID</th><th>Пользователь</th><th>Сумма чека</th><th>Получен</th><th>OCR</th><th>Статус</th><th>Действия</th></tr></thead><tbody>{''.join(table_rows) or '<tr><td colspan="7"><div class="empty-state">Платежей пока нет.</div></td></tr>'}</tbody></table></div>'''
+    def page_link(number: int, title: str) -> str:
+        return f'<a class="button secondary" href="{public_path("/payments")}?view={view}&amp;page_number={number}">{title}</a>'
+
+    previous = page_link(page_number - 1, "← Назад") if page_number > 1 else ""
+    following = page_link(page_number + 1, "Далее →") if len(rows) > page_size else ""
+    pagination = f'{previous}<span>Страница {page_number}</span>{following}' if previous or following else ""
+    empty = "В архиве пока нет платежей." if history else "Заявок на этой странице нет."
+    content = f'''<div id="payment-results"><div class="card table-wrap payments-table"><table><thead><tr><th>ID</th><th>Пользователь</th><th>Сумма чека</th><th>Получен</th><th>OCR</th><th>Статус</th><th>Действия</th></tr></thead><tbody>{''.join(table_rows) or f'<tr><td colspan="7"><div class="empty-state">{empty}</div></td></tr>'}</tbody></table></div><div class="actions" data-payment-pages>{pagination}</div></div>'''
+    if request.headers.get("X-Fargo-Fragment") == "payments":
+        return HTMLResponse(content, headers={"Cache-Control": "no-store", "Vary": "X-Fargo-Fragment"})
+    tabs = []
+    for key, title in (("queue", "Требуют решения"), ("history", "Архив")):
+        current = ' aria-current="page" class="button"' if key == view else ' class="button secondary"'
+        tabs.append(f'<a{current} href="{public_path("/payments")}?view={key}">{title}</a>')
+    body = '<header><h1>Платежи</h1></header><nav class="tabs" aria-label="Разделы платежей">' + ''.join(tabs) + '</nav>' + content
     return page(request, "Платежи", body, "payments")
 
 

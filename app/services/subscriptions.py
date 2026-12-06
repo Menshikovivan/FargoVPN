@@ -718,6 +718,8 @@ def approve_payment_sync(
                 message = ("С момента заявки изменился владелец или стоимость семейного профиля. "
                            "Доступ не выдавался; требуется ручная сверка чека и исходного профиля в веб-панели. "
                            "Повторный перевод не требуется.")
+                if saved_quote.get("quote_needs_review") and saved_quote.get("last_error"):
+                    message = str(saved_quote["last_error"])
                 connection.execute("UPDATE payments SET last_error=?,quote_needs_review=1 WHERE id=? AND (status='pending' OR status IS NULL)", (message, payment_id))
                 return PaymentApprovalResult(False, message)
             from types import SimpleNamespace
