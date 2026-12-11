@@ -78,6 +78,7 @@ from services.media import (
 from services.subscriptions import (
     approve_payment_sync,
     decline_payment_sync,
+    release_stale_ocr_sync,
     ensure_subscription_sync,
     import_local_users_to_3xui_sync,
     repair_panel_client_identities_sync,
@@ -805,6 +806,38 @@ def user_subscription_badge(label: str) -> str:
     return f'<span class="badge {css}">{html.escape(str(label or ""))}</span>'
 
 
+def _user_subscription_summary(item: dict[str, Any], now_ms: int) -> str:
+    """Keep billing status and the effective (possibly family) deadline together."""
+    status = user_subscription_label(item, now_ms)
+    badge = user_subscription_badge(status)
+    if not billing.has_subscription(item):
+        return badge
+    raw = item.get("family_owner_expiry_time") if item.get("family_subscription") else item.get("expiry_time")
+    try:
+        expiry = int(raw) if item.get("expiry_known", True) else None
+    except (TypeError, ValueError, OverflowError):
+        expiry = None
+    if expiry is None:
+        if "бессроч" in status.casefold():
+            return '<span class="badge warn">Срок не указан</span>'
+        return badge + '<span>Срок не указан</span>'
+    if expiry == 0:
+        return badge if "бессроч" in status.casefold() else badge + '<span>Бессрочно</span>'
+    if expiry < 0:
+        days, remainder = divmod(-expiry, 86_400_000)
+        duration = f"{days} дн." if not remainder else ""
+        if "первого подключения" not in status.casefold():
+            duration = (duration + " после первого подключения").strip().capitalize()
+        return badge + (f"<span>{duration}</span>" if duration else "")
+    date = fmt_date(expiry)
+    if date == "—":
+        return badge + '<span>Дата недоступна</span>'
+    if expiry <= now_ms:
+        relative = remaining_label(expiry, now_ms).removeprefix("Истекла ").capitalize()
+        return badge + f'<b>{date}</b><span>{relative}</span>'
+    return badge + f'<b>До {date}</b><span>{remaining_label(expiry, now_ms)}</span>'
+
+
 def api_source_badge(stale: bool) -> str:
     return (
         '<span class="badge warn">Локальный кэш</span>'
@@ -1170,6 +1203,21 @@ def _user_actions_html(tg_id: int, identity_conflict: bool, enabled: bool) -> st
     return message_button + f"""<details class="row-more"><summary aria-label="Дополнительные действия">•••</summary><div class="row-more-menu"><form class="inline" method="post" action="/users/{tg_id}/days"><input name="days" type="number" value="30" min="-3650" max="3650" step="1" aria-label="Изменение срока в днях" title="Изменить дни"><button class="small" title="Изменить дни">Срок</button></form><form method="post" action="/users/{tg_id}/toggle"><button class="small secondary">{toggle_label}</button></form><form method="post" action="/users/{tg_id}/delete" onsubmit="return confirm('Удалить пользователя из базы и 3x-ui?')"><button class="small danger">Удалить</button></form></div></details>"""
 
 
+def _attach_user_metadata(users: list[dict[str, Any]], local: list[dict[str, Any]]) -> None:
+    by_id = {int(row["tg_id"]): row for row in local if int(row.get("tg_id") or 0) > 0}
+    for item in users:
+        row = by_id.get(int(item.get("tg_id") or 0), {})
+        referrer_id = int(row.get("referred_by_tg_id") or 0)
+        referrer = by_id.get(referrer_id, {})
+        item.update(
+            referred_by_tg_id=referrer_id,
+            referred_by_username=str(referrer.get("username") or ""),
+            referred_by_notes=str(referrer.get("notes") or ""),
+            telegram_available=row.get("telegram_available") is None or bool(row["telegram_available"]),
+            telegram_unavailable_reason=str(row.get("telegram_unavailable_reason") or "")[:240],
+        )
+
+
 def live_users(force: bool = False) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     """Merge live 3x-ui values with local Telegram metadata.
 
@@ -1201,7 +1249,7 @@ def live_users(force: bool = False) -> tuple[list[dict[str, Any]], dict[str, Any
                 "email": row.get("email") or "",
                 "uuid": row.get("uuid") or "",
                 "sub_id": row.get("sub_id") or "",
-                "expiry_time": int(row.get("expiry_time") or 0),
+                "expiry_time": row.get("expiry_time"),
                 "enable": bool(row.get("enable")),
                 "up": int(row.get("up") or 0),
                 "down": int(row.get("down") or 0),
@@ -1211,6 +1259,7 @@ def live_users(force: bool = False) -> tuple[list[dict[str, Any]], dict[str, Any
                 "tg_id": int(row.get("tg_id") or 0),
             }
             for row in local
+            if row.get("email") or row.get("uuid")
         ]
 
     merged: list[dict[str, Any]] = []
@@ -1252,6 +1301,7 @@ def live_users(force: bool = False) -> tuple[list[dict[str, Any]], dict[str, Any
             "username": cabinet_service.public_username(tg_id, row.get("username")),
             "display_name": str(row.get("display_name") or ""),
             "comment": str(row.get("notes") or client.get("comment") or "")[:255],
+            "expiry_known": client.get("expiry_time") not in (None, ""),
             "expiry_time": expiry,
             "up": up,
             "down": down,
@@ -1278,10 +1328,6 @@ def live_users(force: bool = False) -> tuple[list[dict[str, Any]], dict[str, Any
             local_tg_id = 0
         if local_tg_id <= 0 or local_tg_id in matched_local_ids:
             continue
-        if str(row.get("email") or "").strip() or str(row.get("uuid") or "").strip():
-            # Keep old/stale local records visible even if 3x-ui is temporarily
-            # unavailable; they can still contain a useful conversation journal.
-            pass
         family = family_profiles.get(local_tg_id, {})
         family_has_subscription = bool(family.get("family_owner_has_subscription"))
         expiry = int(
@@ -1306,6 +1352,7 @@ def live_users(force: bool = False) -> tuple[list[dict[str, Any]], dict[str, Any
             "identity_conflict": False,
             "display_name": str(row.get("display_name") or ""),
             "comment": str(row.get("notes") or "")[:255],
+            "expiry_known": (family.get("family_owner_expiry_time") if family_has_subscription else row.get("expiry_time")) not in (None, ""),
             "expiry_time": expiry,
             "up": int(row.get("up") or 0),
             "down": int(row.get("down") or 0),
@@ -1322,7 +1369,10 @@ def live_users(force: bool = False) -> tuple[list[dict[str, Any]], dict[str, Any
             "remaining_days": remaining,
             "source_stale": bool(snapshot.get("stale")),
         })
-    return billing.apply_registration_filter(merged, config.DB_PATH), snapshot
+    # All fields below come from the same local read as the identity match.
+    # Do not join Telegram metadata to detached clients by remote tgId.
+    _attach_user_metadata(merged, local)
+    return merged, snapshot
 
 
 def get_user(tg_id: int) -> dict[str, Any] | None:
@@ -1691,7 +1741,7 @@ def _brand_mark(class_name: str = "brand-image") -> str:
     return f'<img class="{html.escape(class_name, quote=True)}" src="{html.escape(source, quote=True)}" alt="FargoVPN" width="48" height="48" decoding="async">'
 
 
-def navigation(active: str) -> str:
+def navigation(active: str, *, unread_total: int | None = None) -> str:
     items = [
         ("dashboard", "/", "home", "Обзор"),
         ("users", "/users", "users", "Пользователи"),
@@ -1730,10 +1780,11 @@ def navigation(active: str) -> str:
         "check": '<svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="8.5"/><path d="m8.5 12 2.3 2.3 4.7-5"/></svg>',
     }
     links: dict[str, str] = {}
-    try:
-        unread_total = int(user_events.unread_messages_summary(db_path=config.DB_PATH).get("total") or 0)
-    except Exception:
-        unread_total = 0
+    if unread_total is None:
+        try:
+            unread_total = int(user_events.unread_messages_summary(db_path=config.DB_PATH).get("total") or 0)
+        except Exception:
+            unread_total = 0
     try:
         payment_total = payment_attention_count()
     except Exception:
@@ -1760,8 +1811,9 @@ def navigation(active: str) -> str:
             + (str(payment_total) if payment_total else "")
             + "</span>"
         ) if key == "payments" else ""
+        current_page = ' aria-current="page"' if key == active else ""
         links[key] = (
-            f'<a class="{("active" if key == active else "")}" href="{url}">'
+            f'<a class="{("active" if key == active else "")}" href="{url}"{current_page}>'
             f'<i class="nav-icon">{nav_svgs.get(icon, nav_svgs["settings"])}</i><span class="nav-label">{label}</span>'
             f'{unread_badge}{payment_badge}</a>'
         )
@@ -1811,11 +1863,11 @@ def _panel_asset_version() -> str:
     return hashlib.sha256("|".join(values).encode("utf-8")).hexdigest()[:16]
 
 
-def page(request: Request, title: str, body: str, active: str = "", scripts: str = "") -> str:
+def page(request: Request, title: str, body: str, active: str = "", scripts: str = "", *, unread_total: int | None = None) -> str:
     banner = update_banner() if active else ""
     banner_slot = banner if banner else ('<div id="global-update-slot"></div>' if active else "")
     flash = pop_flash(request) if active else ""
-    navigation_html = navigation(active) if active else ""
+    navigation_html = navigation(active, unread_total=unread_total) if active else ""
     body_class = "panel-page" if active else "login-page"
     mobile_controls = (
         '<div class="mobile-topbar"><button type="button" class="mobile-nav-toggle" id="mobile-nav-toggle" aria-label="Открыть меню" aria-expanded="false" aria-controls="panel-sidebar">'
@@ -2482,9 +2534,6 @@ def dashboard(request: Request):
         if item["active"] and item["expiry_time"] > 0
         and now_ms < item["expiry_time"] <= now_ms + 7 * 86_400_000
     )
-    server_traffic = snapshot.get("server_traffic_summary") if isinstance(snapshot.get("server_traffic_summary"), dict) else {}
-    inbound_traffic = snapshot.get("traffic_summary") if isinstance(snapshot.get("traffic_summary"), dict) else {}
-    traffic_summary = server_traffic or inbound_traffic
     cpu = psutil.cpu_percent()
     ram = psutil.virtual_memory().percent
     disk = psutil.disk_usage("/").percent
@@ -2504,13 +2553,14 @@ def dashboard(request: Request):
         db_status = True
         payment_columns = {str(row[1]) for row in connection.execute("PRAGMA table_info(payments)")}
         receipt_expr = "receipt_amount" if "receipt_amount" in payment_columns else "NULL"
-        pending = int(connection.execute("SELECT count(*) FROM payments WHERE status='pending'").fetchone()[0] or 0)
         month_start = utc_sql_day_start_for_local(now_local().replace(day=1))
-        revenue = float(connection.execute(
-            f"SELECT COALESCE(SUM(COALESCE({receipt_expr},amount)),0) FROM payments WHERE status='approved' AND created_at>=?",
+        totals = connection.execute(
+            f"SELECT COALESCE(SUM(COALESCE({receipt_expr},amount)),0), COUNT(*) "
+            "FROM payments WHERE status='approved' AND created_at>=?",
             (month_start,),
-        ).fetchone()[0] or 0)
-        payment_count = int(connection.execute("SELECT COUNT(*) FROM payments WHERE status='approved' AND created_at>=?", (month_start,)).fetchone()[0] or 0)
+        ).fetchone()
+        revenue = float(totals[0] or 0)
+        payment_count = int(totals[1] or 0)
         message_feed = _dashboard_message_feed(connection)
 
     recent_audit = []
@@ -2551,14 +2601,14 @@ def dashboard(request: Request):
         source_notice = f'<div class="notice"><strong>{title}</strong> Причина: {html.escape(str(snapshot.get("error") or "неизвестно"))}</div>'
 
     configured_xui_url = str(getattr(config, "XUI_PANEL_URL", "") or "").strip().rstrip("/")
-    quick_xui = f'<a class="quick-action xui" href="{html.escape(configured_xui_url, quote=True)}" target="_blank" rel="noopener noreferrer"><span class="quick-icon">◇</span><span><b>Открыть 3x-ui</b><small>Панель сервера</small></span></a>' if configured_xui_url else ''
+    quick_xui = f'<a class="quick-action xui" href="{html.escape(configured_xui_url, quote=True)}" target="_blank" rel="noopener noreferrer"><span class="quick-icon">◇</span><span><b>Открыть 3x-ui</b></span></a>' if configured_xui_url else ''
     quick_actions = (
         '<div class="quick-actions-grid">'
-        '<a class="quick-action purple" href="/users/new"><span class="quick-icon">＋</span><span><b>Добавить пользователя</b><small>Создать нового пользователя</small></span></a>'
-        '<a class="quick-action blue" href="/messages"><span class="quick-icon">✉</span><span><b>Отправить сообщение</b><small>Написать пользователю</small></span></a>'
-        '<a class="quick-action green" href="/broadcast"><span class="quick-icon">➤</span><span><b>Создать рассылку</b><small>Отправить сообщение всем</small></span></a>'
-        '<a class="quick-action gold" href="/backups"><span class="quick-icon">□</span><span><b>Резервная копия</b><small>Создать бэкап данных</small></span></a>'
-        '<a class="quick-action magenta" href="/updates"><span class="quick-icon">↥</span><span><b>Проверить обновления</b><small>Поиск новой версии</small></span></a>'
+        '<a class="quick-action purple" href="/users/new"><span class="quick-icon">＋</span><span><b>Добавить пользователя</b></span></a>'
+        '<a class="quick-action blue" href="/messages"><span class="quick-icon">✉</span><span><b>Отправить сообщение</b></span></a>'
+        '<a class="quick-action green" href="/broadcast"><span class="quick-icon">➤</span><span><b>Создать рассылку</b></span></a>'
+        '<a class="quick-action gold" href="/backups"><span class="quick-icon">□</span><span><b>Резервная копия</b></span></a>'
+        '<a class="quick-action magenta" href="/updates"><span class="quick-icon">↥</span><span><b>Проверить обновления</b></span></a>'
         f'{quick_xui}'
         '</div>'
     )
@@ -2566,14 +2616,14 @@ def dashboard(request: Request):
     nav_unread = f'<span class="header-counter" data-unread-total{"" if unread_total else " hidden"}>{unread_total or ""}</span>'
     body = f"""<header class="dash-header"><h1>Обзор</h1><div class="header-tools"><label class="global-search"><span>⌕</span><input type="search" placeholder="Поиск пользователей…" aria-label="Поиск пользователей" data-panel-search inputmode="search" autocomplete="off" autocapitalize="none" autocorrect="off" spellcheck="false" aria-autocomplete="none" enterkeyhint="search" data-1p-ignore="true" data-lpignore="true" data-bwignore="true" data-form-type="other"></label><a class="header-icon" href="/settings" aria-label="Настройки">Настройки</a><a class="header-icon has-counter" href="/messages" aria-label="Сообщения">Сообщения{nav_unread}</a><a class="header-icon" href="/logout" aria-label="Выйти">Выйти</a></div></header>{source_notice}
 <div class="dash-kpis">
-<div class="dash-kpi purple"><span class="kpi-icon">♙</span><div><span class="kpi-label">Всего пользователей</span><strong>{total:,}</strong><small>Активных: {active}</small></div></div>
-<div class="dash-kpi blue"><span class="kpi-icon">♕</span><div><span class="kpi-label">Активные подписки</span><strong>{active:,}</strong><small>Истекают за 7 дней: {expiring}</small><small>Доля активных: {int(active / total * 100) if total else 0}%</small></div></div>
-<div class="dash-kpi green"><span class="kpi-icon">↗</span><div><span class="kpi-label">Доход (месяц)</span><strong>{revenue:,.0f} ₽</strong><small>Платежей: {payment_count}</small></div></div>
-<div class="dash-kpi gold"><span class="kpi-icon">▱</span><div><span class="kpi-label">Сообщения (сегодня)</span><strong data-dashboard-messages-today>{messages_today}</strong><small>Непрочитанных: <span data-dashboard-unread>{unread_total}</span></small></div></div>
+<div class="dash-kpi purple"><div><span class="kpi-label">Всего пользователей</span><strong>{total:,}</strong><small>В сети: {online_now}</small></div></div>
+<div class="dash-kpi blue"><div><span class="kpi-label">Активные подписки</span><strong>{active:,}</strong><small>Истекают за неделю: {expiring}</small></div></div>
+<div class="dash-kpi green"><div><span class="kpi-label">Доход за месяц</span><strong>{revenue:,.0f} ₽</strong><small>Платежей: {payment_count}</small></div></div>
+<div class="dash-kpi gold"><div><span class="kpi-label">Сообщения сегодня</span><strong data-dashboard-messages-today>{messages_today}</strong><small>Непрочитанных: <span data-dashboard-unread>{unread_total}</span></small></div></div>
 </div>
 <div class="panel-matrix">
-<div class="card dash-card server-resources-main"><div class="dash-section-head"><div><h2>Ресурсы сервера</h2></div><a href="/monitoring">Мониторинг</a></div><div class="resources-grid"><div class="resource-box"><div class="resource-box-head"><span>CPU</span><b id="dash-cpu-main">{cpu:.0f}%</b></div><div class="resource-bar large"><span id="dash-cpu-main-bar" style="width:{cpu}%"></span></div></div><div class="resource-box"><div class="resource-box-head"><span>RAM</span><b id="dash-ram-main">{ram:.0f}%</b></div><div class="resource-bar large"><span id="dash-ram-main-bar" style="width:{ram}%"></span></div></div><div class="resource-box"><div class="resource-box-head"><span>Диск</span><b id="dash-disk-main">{disk:.0f}%</b></div><div class="resource-bar large"><span id="dash-disk-main-bar" style="width:{disk}%"></span></div></div><div class="resource-box network"><div class="resource-box-head"><span>Скорость сети</span></div><dl class="network-speeds"><div><dt>Приём</dt><dd id="dash-net-down-main">—</dd></div><div><dt>Передача</dt><dd id="dash-net-up-main">—</dd></div></dl></div></div><div class="server-resource-footer"><span>Обновляется автоматически</span><time id="dash-metrics-updated-main">Сейчас</time></div></div>
-<div class="card dash-card system-card"><div class="dash-section-head"><div><h2>Состояние системы</h2><span>Живой статус служб и резервного копирования</span></div><time id="system-status-updated">Сейчас</time></div><div class="system-list">
+<div class="card dash-card server-resources-main"><div class="dash-section-head"><div><h2>Ресурсы сервера</h2></div><a href="/monitoring">Мониторинг</a></div><div class="resources-grid"><div class="resource-box"><div class="resource-box-head"><span>CPU</span><b id="dash-cpu-main">{cpu:.0f}%</b></div><div class="resource-bar large"><span id="dash-cpu-main-bar" style="width:{cpu}%"></span></div></div><div class="resource-box"><div class="resource-box-head"><span>RAM</span><b id="dash-ram-main">{ram:.0f}%</b></div><div class="resource-bar large"><span id="dash-ram-main-bar" style="width:{ram}%"></span></div></div><div class="resource-box"><div class="resource-box-head"><span>Диск</span><b id="dash-disk-main">{disk:.0f}%</b></div><div class="resource-bar large"><span id="dash-disk-main-bar" style="width:{disk}%"></span></div></div><div class="resource-box network"><div class="resource-box-head"><span>Скорость сети</span></div><dl class="network-speeds"><div><dt>Приём</dt><dd id="dash-net-down-main">—</dd></div><div><dt>Передача</dt><dd id="dash-net-up-main">—</dd></div></dl></div></div><div class="server-resource-footer"><span>Автообновление</span><time id="dash-metrics-updated-main">Сейчас</time></div></div>
+<div class="card dash-card system-card"><div class="dash-section-head"><div><h2>Состояние системы</h2></div><time id="system-status-updated">Сейчас</time></div><div class="system-list">
 <div><span>Бот</span><span class="system-state {"ok" if bot_status else "bad"}" id="system-bot-state"><i></i>{"Работает" if bot_status else "Остановлен"}</span></div>
 <div><span>Веб-панель</span><span class="system-state {"ok" if web_status else "bad"}" id="system-web-state"><i></i>{"Работает" if web_status else "Остановлена"}</span></div>
 <div><span>3x-ui панель</span><span class="system-state {"ok" if xui_status else "bad"}" id="system-xui-state"><i></i>{"Работает" if xui_status else "Нет связи"}</span></div>
@@ -2584,7 +2634,7 @@ def dashboard(request: Request):
 <div><span>Версия</span><span class="system-state neutral" id="system-version-state"><i></i>v{html.escape(version)}</span></div>
 </div></div>
 <div class="card dash-card quick-card"><div class="dash-section-head"><div><h2>Быстрые действия</h2></div></div>{quick_actions}</div>
-<div class="card dash-card journal-card"><div class="dash-section-head"><h2>Сообщения и активность</h2></div><div class="record-part messages-card compact-messages-card"><div class="dash-section-head"><div><h3>Последние сообщения</h3><span>Свежая переписка пользователей</span></div><a href="/messages">Все сообщения</a></div><div class="dash-messages" data-dashboard-messages>{messages_html}</div></div><div class="record-part activity-card"><div class="dash-section-head"><div><h3>Недавняя активность</h3><span>Последние действия в панели</span></div><a href="/audit">Вся активность</a></div><div class="activity-list">{activity_html}</div></div></div>
+<div class="card dash-card journal-card"><div class="dash-section-head"><h2>Сообщения и активность</h2></div><div class="record-part messages-card compact-messages-card"><div class="dash-section-head"><div><h3>Последние сообщения</h3></div><a href="/messages">Все сообщения</a></div><div class="dash-messages" data-dashboard-messages>{messages_html}</div></div><div class="record-part activity-card"><div class="dash-section-head"><div><h3>Недавняя активность</h3></div><a href="/audit">Вся активность</a></div><div class="activity-list">{activity_html}</div></div></div>
 </div>
 </div>"""
     script = """<script>
@@ -2599,12 +2649,13 @@ function setPercent(name, value) {
   const bar = document.getElementById('dash-' + name + '-main-bar');
   if (bar) bar.style.width = (percent === null ? 0 : Math.min(100, Math.max(0, percent))) + '%';
 }
-async function dashboardTick() {
+async function dashboardTick(signal) {
   let stamp = 'Нет свежих данных';
   try {
-    const response = await fetch('/api/metrics', {cache:'no-store', credentials:'same-origin', headers:{Accept:'application/json'}});
+    const response = await fetch('/api/metrics', {signal, cache:'no-store', credentials:'same-origin', headers:{Accept:'application/json'}});
     if (response.ok) {
       const data = await response.json();
+      if (signal.aborted) return;
       for (const metric of ['cpu', 'ram', 'disk']) setPercent(metric, data[metric]);
       setText('dash-net-down-main', data.net_down ?? '—');
       setText('dash-net-up-main', data.net_up ?? '—');
@@ -2613,8 +2664,7 @@ async function dashboardTick() {
   } catch {
     // The last successful reading stays visible if the network is interrupted.
   }
-  setText('dash-metrics-updated-main', stamp);
-  window.setTimeout(dashboardTick, 3000);
+  if (!signal.aborted || signal.reason?.name === 'TimeoutError') setText('dash-metrics-updated-main', stamp);
 }
 function setSystemState(id, state, label) {
   const node = document.getElementById(id);
@@ -2626,12 +2676,13 @@ function setService(id, value, stopped) {
   if (typeof value !== 'boolean') setSystemState(id, 'neutral', 'Нет данных');
   else setSystemState(id, value ? 'ok' : 'bad', value ? 'Работает' : stopped);
 }
-async function refreshSystemStatus() {
+async function refreshSystemStatus(signal) {
   let stamp = 'Нет свежих данных';
   try {
-    const response = await fetch('/api/system-status', {cache:'no-store', credentials:'same-origin', headers:{Accept:'application/json'}});
+    const response = await fetch('/api/system-status', {signal, cache:'no-store', credentials:'same-origin', headers:{Accept:'application/json'}});
     if (response.ok) {
       const data = await response.json();
+      if (signal.aborted) return;
       setService('system-bot-state', data.bot, 'Остановлен');
       setService('system-web-state', data.web, 'Остановлена');
       setService('system-xui-state', data.xui, 'Нет связи');
@@ -2646,15 +2697,16 @@ async function refreshSystemStatus() {
   } catch {
     // Keep existing service states with a stale-data timestamp.
   }
-  setText('system-status-updated', stamp);
-  window.setTimeout(refreshSystemStatus, 10000);
+  if (!signal.aborted || signal.reason?.name === 'TimeoutError') setText('system-status-updated', stamp);
 }
-dashboardTick();
-refreshSystemStatus();
+document.addEventListener('DOMContentLoaded', () => {
+  window.panelPollVisible(dashboardTick, 3000);
+  window.panelPollVisible(refreshSystemStatus, 10000);
+}, {once:true});
 const search=document.querySelector('[data-panel-search]');if(search){search.addEventListener('keydown',e=>{if(e.key==='Enter'&&search.value.trim())window.location.href='/users?q='+encodeURIComponent(search.value.trim())})}
 })();
 </script>"""
-    return page(request, "Обзор", body, "dashboard", script)
+    return page(request, "Обзор", body, "dashboard", script, unread_total=unread_total)
 
 
 @app.get("/api/panel/update-status")
@@ -3086,27 +3138,8 @@ def users_page(
             users = _local_users()
         except Exception:
             users = []
-    # Enrich each live row with referral ownership from the bot DB.  This does not
-    # alter 3x-ui data and keeps the referral chain visible to the administrator.
-    try:
-        with database_adapter.connect(config.DB_PATH, timeout=10) as _conn:
-            _conn.row_factory = sqlite3.Row
-            _ref_rows = _conn.execute("SELECT u.tg_id,u.referred_by_tg_id,COALESCE(r.username,'') AS referred_by_username,COALESCE(r.notes,'') AS referred_by_notes,COALESCE(u.telegram_available,1) AS telegram_available,u.telegram_unavailable_reason,u.registered_at,u.registration_status,u.custom_payment_price FROM users u LEFT JOIN users r ON r.tg_id=u.referred_by_tg_id WHERE u.tg_id>0").fetchall()
-        _ref_map = {int(r['tg_id']): dict(r) for r in _ref_rows}
-        for _user in users:
-            _extra = _ref_map.get(int(_user.get('tg_id') or 0), {})
-            _user['registered_at'] = _extra.get('registered_at') or _user.get('registered_at') or ''
-            _user['referred_by_tg_id'] = int(_extra.get('referred_by_tg_id') or 0)
-            _user['referred_by_username'] = str(_extra.get('referred_by_username') or '')
-            _user['referred_by_notes'] = str(_extra.get('referred_by_notes') or '')
-            _user['telegram_available'] = bool(_extra.get('telegram_available', 1))
-            _user['telegram_unavailable_reason'] = str(_extra.get('telegram_unavailable_reason') or '')[:240]
-            _user['registration_status'] = str(_extra.get('registration_status') or 'active')
-            _user['custom_payment_price'] = _extra.get('custom_payment_price')
-    except Exception as _error:
-        LOGGER.debug("Referral enrichment skipped: %s", _error)
-    # Клиентская фильтрация остаётся для мгновенной реакции, но здесь есть
-    # серверный fallback: фильтры из URL работают даже при отключённом/кэшированном JS.
+        _attach_user_metadata(users, users)
+    # The browser needs the whole list so clearing a filter also works after reload.
     sort = sort if sort in {"remaining", "last_online", "traffic", "quota", "name", "registration"} else "remaining"
     order = order if order in ("asc", "desc") else "asc"
     clean_q = str(q or "").strip().casefold()[:120]
@@ -3151,6 +3184,7 @@ def users_page(
         }
     except Exception as error:
         LOGGER.warning("Не удалось получить непрочитанные сообщения для списка пользователей: %s", error)
+        unread_snapshot = {}
         unread_map = {}
     cards: list[str] = []
     for item in users:
@@ -3160,8 +3194,8 @@ def users_page(
         unread_count = max(0, int(unread.get("count") or 0))
         unread_preview = " ".join(str(unread.get("preview") or "").split())[:180]
         preview_hidden = "" if unread_count and unread_preview else "hidden"
-        quota = "∞" if item["quota_remaining"] is None else fmt_bytes(item["quota_remaining"])
-        payment_status = user_subscription_label(item, now_ms)
+        quota = "∞" if item.get("quota_remaining") is None else fmt_bytes(item["quota_remaining"])
+        subscription_summary = _user_subscription_summary(item, now_ms)
         display_name = (
             _panel_user_label(
                 tg_id,
@@ -3184,7 +3218,7 @@ def users_page(
             family_statuses = ["family"]
             if not billing.has_subscription(item):
                 family_statuses.append("none")
-            elif not item["enable"]:
+            elif not item.get("enable"):
                 family_statuses.append("blocked")
             elif int(item.get("expiry_time") or 0) > 0 and int(item["expiry_time"]) <= now_ms:
                 family_statuses.append("expired")
@@ -3193,7 +3227,7 @@ def users_page(
             row_status = " ".join(family_statuses)
         elif not billing.has_subscription(item):
             row_status = "none"
-        elif not item["enable"]:
+        elif not item.get("enable"):
             row_status = "blocked"
         elif int(item.get("expiry_time") or 0) > 0 and int(item["expiry_time"]) <= now_ms:
             row_status = "expired"
@@ -3231,8 +3265,8 @@ def users_page(
         cards.append(
             f'''<article class="user-row" data-user-tg-id="{tg_id}" data-user-registered="{html.escape(registered_day, quote=True)}" data-user-search="{html.escape(search_blob, quote=True)}" data-user-status="{row_status}" data-user-online="{1 if item.get('online') else 0}" data-user-remaining="{remaining_sort}" data-user-last-online="{int(item.get('last_online_ts') or 0)}" data-user-traffic="{int(item.get('traffic_used') or 0)}" data-user-quota="{html.escape(quota_sort, quote=True)}" data-user-name="{html.escape(display_name.casefold(), quote=True)}">
 <div class="user-main"><div class="avatar avatar-{(tg_id % 5) + 1}">{html.escape((display_name.strip('@ ')[:2] or '?').upper())}</div><div class="user-main-copy"><div class="user-name-line"><strong>{_panel_user_link(tg_id, display_name, username=item.get("username"))}</strong></div><div class="meta">TG: {tg_id if tg_id > 0 else "не привязан"} · {html.escape(str(item.get("email") or "—"))}{referral_note}</div></div></div>
-<div class="user-status">{user_subscription_badge(payment_status)}{telegram_badge}<span class="muted">{html.escape(fmt_last_online(item.get("last_online_ts"), item.get("online", False)))}</span></div>
-<div class="user-stat"><small>Подписка</small><b>{html.escape(payment_status)}</b><span>{remaining_label(item["expiry_time"], now_ms) if billing.has_subscription(item) else "—"}</span></div>
+<div class="user-subscription">{subscription_summary}</div>
+<div class="user-status">{telegram_badge}<span class="muted">{"Активность: " if not item.get("online") else ""}{html.escape(fmt_last_online(item.get("last_online_ts"), item.get("online", False)))}</span></div>
 <div class="user-stat"><small>Трафик</small><b>{fmt_bytes(item["traffic_used"])}</b><span>↑ {fmt_bytes(item["up"])} · ↓ {fmt_bytes(item["down"])}</span></div>
 <div class="user-stat"><small>Лимит</small><b>{quota}</b><span>{"безлимит" if item["quota_remaining"] is None else "осталось"}</span></div>
 <div class="user-actions">{user_actions_html}</div>
@@ -3241,9 +3275,9 @@ def users_page(
     source_notice = ""
     if snapshot.get("stale"):
         source_notice = f'<div class="notice">Показан локальный кэш: {html.escape(str(snapshot.get("error") or "3x-ui API недоступна"))}</div>'
-    body = f'''<header><div><h1>Пользователи</h1><div class="subtitle">Актуальные сроки, трафик, Telegram-привязки и история общения · {api_source_badge(bool(snapshot.get("stale")))}</div></div><details class="user-tools" open><summary>Действия</summary><div class="actions"><a class="button secondary" href="/users/expiry-snapshots">Сверка сроков и снимки</a><form id="subscription-refresh-form" class="inline" method="post" action="/users/refresh-subscription-links"><input type="hidden" name="csrf_token" value="{html.escape(session_csrf_token(request), quote=True)}"><button id="subscription-refresh-start" class="secondary" type="submit">↻ Обновить ссылки</button></form><a class="button secondary" href="/broadcast">✉ Массовая рассылка</a><a class="button secondary" href="/users/import-identities">Импорт привязок</a><form class="inline" method="post" action="/users/import-to-3xui" onsubmit="return confirm('Синхронизировать зарегистрированных Telegram-пользователей с текущим 3x-ui?')"><button class="secondary" type="submit">⬆ Загрузить в 3x-ui</button></form><a class="button" href="/users/new">＋ Создать пользователя</a></div></details></header><section id="subscription-refresh-panel" class="card subscription-refresh-panel" style="display:none"><div class="section-title"><h2>Обновление ссылок подписки</h2><span id="subscription-refresh-badge" class="badge">Ожидание</span></div><div class="subscription-refresh-progress"><div class="progress large"><span id="subscription-refresh-progress-bar" style="width:0%"></span></div><div class="progress-meta"><span id="subscription-refresh-progress-text">Подготовка…</span><span id="subscription-refresh-progress-percent">0%</span></div></div><div class="subscription-refresh-stats"><span>Обработано <b id="subscription-refresh-processed">0</b></span><span>Отправлено <b id="subscription-refresh-delivered">0</b></span><span>Пропущено <b id="subscription-refresh-skipped">0</b></span><span>Ошибок <b id="subscription-refresh-failed">0</b></span></div><div class="subscription-refresh-current" id="subscription-refresh-current"></div><details class="subscription-refresh-log" open><summary>Журнал выполнения</summary><pre id="subscription-refresh-log-body">Ожидание запуска…</pre></details></section><div id="subscription-refresh-status" class="notice" style="display:none"></div>{source_notice}
+    body = f'''<header><div><h1>Пользователи</h1><div class="subtitle">{api_source_badge(bool(snapshot.get("stale")))}</div></div><details class="user-tools" open><summary>Действия</summary><div class="actions"><a class="button secondary" href="/users/expiry-snapshots">Сверка сроков и снимки</a><form id="subscription-refresh-form" class="inline" method="post" action="/users/refresh-subscription-links"><input type="hidden" name="csrf_token" value="{html.escape(session_csrf_token(request), quote=True)}"><button id="subscription-refresh-start" class="secondary" type="submit">↻ Обновить ссылки</button></form><a class="button secondary" href="/broadcast">✉ Массовая рассылка</a><a class="button secondary" href="/users/import-identities">Импорт привязок</a><form class="inline" method="post" action="/users/import-to-3xui" onsubmit="return confirm('Синхронизировать зарегистрированных Telegram-пользователей с текущим 3x-ui?')"><button class="secondary" type="submit">⬆ Загрузить в 3x-ui</button></form><a class="button" href="/users/new">＋ Создать пользователя</a></div></details></header><section id="subscription-refresh-panel" class="card subscription-refresh-panel" style="display:none"><div class="section-title"><h2>Обновление ссылок подписки</h2><span id="subscription-refresh-badge" class="badge">Ожидание</span></div><div class="subscription-refresh-progress"><div class="progress large"><span id="subscription-refresh-progress-bar" style="width:0%"></span></div><div class="progress-meta"><span id="subscription-refresh-progress-text">Подготовка…</span><span id="subscription-refresh-progress-percent">0%</span></div></div><div class="subscription-refresh-stats"><span>Обработано <b id="subscription-refresh-processed">0</b></span><span>Отправлено <b id="subscription-refresh-delivered">0</b></span><span>Пропущено <b id="subscription-refresh-skipped">0</b></span><span>Ошибок <b id="subscription-refresh-failed">0</b></span></div><div class="subscription-refresh-current" id="subscription-refresh-current"></div><details class="subscription-refresh-log" open><summary>Журнал выполнения</summary><pre id="subscription-refresh-log-body">Ожидание запуска…</pre></details></section><div id="subscription-refresh-status" class="notice" style="display:none"></div>{source_notice}
 
-<div class="toolbar"><div class="toolbar-filter" role="search" data-user-filter-form data-initial-status="{html.escape(status, quote=True)}" data-initial-sort="{html.escape(sort, quote=True)}" data-initial-order="{html.escape(order, quote=True)}" data-initial-query="{html.escape(q, quote=True)}" autocomplete="off"><label class="sr-only" for="user-filter-search">Поиск пользователя</label><input id="user-filter-search" value="{html.escape(q)}" placeholder="Имя, TG ID, @username или email" type="search" inputmode="search" autocomplete="off" autocapitalize="none" autocorrect="off" spellcheck="false" aria-autocomplete="none" enterkeyhint="search" data-1p-ignore="true" data-lpignore="true" data-bwignore="true" data-form-type="other" data-purpose="user-search" data-testid="user-search"><details class="user-tools user-filters" open><summary>Фильтры и сортировка</summary><div class="user-filter-options"><select name="status" data-filter-status><option value="all">Все</option><option value="active" {'selected' if status=='active' else ''}>Активные</option><option value="expired" {'selected' if status=='expired' else ''}>Истёкшие</option><option value="blocked" {'selected' if status=='blocked' else ''}>Заблокированные</option><option value="family" {'selected' if status=='family' else ''}>Семейные</option><option value="none" {'selected' if status=='none' else ''}>Без подписки</option><option value="unregistered" {'selected' if status=='unregistered' else ''}>Не зарегистрированные</option><option value="online" {'selected' if status=='online' else ''}>Сейчас онлайн</option></select><select name="sort" data-filter-sort><option value="remaining" {'selected' if sort=='remaining' else ''}>По остатку срока</option><option value="last_online" {'selected' if sort=='last_online' else ''}>По последнему онлайн</option><option value="traffic" {'selected' if sort=='traffic' else ''}>По объёму трафика</option><option value="quota" {'selected' if sort=='quota' else ''}>По остатку лимита</option><option value="name" {'selected' if sort=='name' else ''}>По имени</option><option value="registration" {'selected' if sort=='registration' else ''}>По дате регистрации</option></select><select name="order" data-filter-order><option value="asc" {'selected' if order=='asc' else ''}>По возрастанию</option><option value="desc" {'selected' if order=='desc' else ''}>По убыванию</option></select></div></details></div></div><div class="users-list-summary"><span id="users-visible-count">0</span> из <span id="users-total-count">{len(cards)}</span> пользователей</div><div class="actions" data-user-pagination data-initial-page="{max(1, page_number)}"><button type="button" class="secondary" data-page-prev>← Назад</button><span data-page-label></span><button type="button" class="secondary" data-page-next>Далее →</button></div><div class="user-list">{''.join(cards) or '<div class="card">Пользователи не найдены.</div>'}</div>'''
+<div class="toolbar"><div class="toolbar-filter" role="search" data-user-filter-form data-initial-status="{html.escape(status, quote=True)}" data-initial-sort="{html.escape(sort, quote=True)}" data-initial-order="{html.escape(order, quote=True)}" data-initial-query="{html.escape(q, quote=True)}" autocomplete="off"><label class="sr-only" for="user-filter-search">Поиск пользователя</label><input id="user-filter-search" value="{html.escape(q)}" placeholder="Имя, ID, @ник или email" type="search" inputmode="search" autocomplete="off" autocapitalize="none" autocorrect="off" spellcheck="false" aria-autocomplete="none" enterkeyhint="search" data-1p-ignore="true" data-lpignore="true" data-bwignore="true" data-form-type="other" data-purpose="user-search" data-testid="user-search"><details class="user-tools user-filters" open><summary>Фильтры и сортировка</summary><div class="user-filter-options"><select name="status" aria-label="Статус подписки" data-filter-status><option value="all">Все</option><option value="active" {'selected' if status=='active' else ''}>Активные</option><option value="expired" {'selected' if status=='expired' else ''}>Истёкшие</option><option value="blocked" {'selected' if status=='blocked' else ''}>Заблокированные</option><option value="family" {'selected' if status=='family' else ''}>Семейные</option><option value="none" {'selected' if status=='none' else ''}>Без подписки</option><option value="unregistered" {'selected' if status=='unregistered' else ''}>Не зарегистрированные</option><option value="online" {'selected' if status=='online' else ''}>Сейчас онлайн</option></select><select name="sort" aria-label="Сортировать по" data-filter-sort><option value="remaining" {'selected' if sort=='remaining' else ''}>По остатку срока</option><option value="last_online" {'selected' if sort=='last_online' else ''}>По последнему онлайн</option><option value="traffic" {'selected' if sort=='traffic' else ''}>По объёму трафика</option><option value="quota" {'selected' if sort=='quota' else ''}>По остатку лимита</option><option value="name" {'selected' if sort=='name' else ''}>По имени</option><option value="registration" {'selected' if sort=='registration' else ''}>По дате регистрации</option></select><select name="order" aria-label="Порядок сортировки" data-filter-order><option value="asc" {'selected' if order=='asc' else ''}>По возрастанию</option><option value="desc" {'selected' if order=='desc' else ''}>По убыванию</option></select></div></details></div></div><div class="users-list-summary"><span id="users-visible-count">0</span> из <span id="users-total-count">{len(cards)}</span> пользователей</div><div class="actions" data-user-pagination data-initial-page="{max(1, page_number)}"><button type="button" class="secondary" data-page-prev>← Назад</button><span data-page-label></span><button type="button" class="secondary" data-page-next>Далее →</button></div><div class="user-list">{''.join(cards) or '<div class="card">Пользователи не найдены.</div>'}</div>'''
     scripts = f'<script src="{html.escape(public_path("/static/users.js"), quote=True)}?v={_panel_asset_version()}" defer></script>'
     # This operation now has a dedicated navigation section.  Strip the old
     # control and persistent completed-status card from the Users workspace.
@@ -3261,7 +3295,7 @@ def users_page(
         count=1,
         flags=re.S,
     )
-    return page(request, "Пользователи", body, "users", scripts)
+    return page(request, "Пользователи", body, "users", scripts, unread_total=int(unread_snapshot.get("total") or 0))
 
 
 @app.get("/subscription-tools", response_class=HTMLResponse)
@@ -4378,7 +4412,7 @@ def open_native_app(request: Request, app: str, exp: int = 0, tg_id: int = 0, si
         '<!doctype html><html lang="ru"><head><meta charset="utf-8">'
         '<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">'
         f'<meta http-equiv="refresh" content="2;url={native_html}"><title>Открытие {app_label}</title>'
-        '<style>body{font-family:system-ui,sans-serif;background:#10161a;color:#fff;min-height:100vh;display:grid;place-items:center;margin:0;padding:24px}'
+        '<style>body{font-family:system-ui,sans-serif;background:#10161a;color:#fff;min-height:100vh;display:grid;place-items:center;box-sizing:border-box;margin:0;padding:24px}'
         '.box{max-width:480px;text-align:center;background:#111a2d;border:1px solid #263656;border-radius:20px;padding:28px}'
         'a{display:inline-block;margin-top:16px;padding:12px 18px;border-radius:12px;background:#2f80ed;color:#fff;text-decoration:none}</style>'
         '</head><body><div class="box">'
@@ -4705,7 +4739,7 @@ window.addEventListener('pagehide',()=>{{stopped=true;clearTimeout(dialogTimer);
 window.addEventListener('pageshow',event=>{{if(event.persisted){{stopped=false;pollDialogFeed();pollSelectedChat();}}}});
 window.__fargovpnUnreadMap=new Map();if(chat)chat.scrollTop=chat.scrollHeight;applySearch();setTimeout(pollDialogFeed,1200);setTimeout(pollSelectedChat,650);
 }})();</script>'''.replace('__MESSAGES_PATH__', messages_path_js).replace('__USER_CARD_PATH__', json.dumps(public_path('/users/id/'))).replace('__MESSAGES_FEED_PATH__', messages_feed_path_js).replace('__MESSAGES_CHAT_FEED_PATH__', messages_chat_feed_path_js).replace('__MESSAGES_USER_EVENTS_PATH__', messages_user_events_path_js)
-    return page(request, "Сообщения", body, "messages", scripts)
+    return page(request, "Сообщения", body, "messages", scripts, unread_total=int(unread_snapshot.get("total") or 0))
 
 
 @app.get("/users/new", response_class=HTMLResponse)
@@ -5220,7 +5254,24 @@ def payments(request: Request, view: str = "queue", page_number: int = 1):
     for row in rows[:page_size]:
         actions = f'<a class="button small secondary" href="/payments/{row["id"]}/receipt" target="_blank">Чек</a>'
         if row["status"] in ("pending", None):
-            if int(row["quote_needs_review"] or 0):
+            if row["ocr_status"] == "checking":
+                try:
+                    submitted = datetime.fromisoformat(str(row["created_at"]).replace("Z", "+00:00"))
+                    if submitted.tzinfo is None:
+                        submitted = submitted.replace(tzinfo=timezone.utc)
+                    stale = datetime.now(timezone.utc) - submitted >= timedelta(minutes=15)
+                except (TypeError, ValueError):
+                    stale = False
+                if stale:
+                    actions += (
+                        f'<form class="inline" method="post" action="/payments/{row["id"]}/release-ocr">'
+                        f'{payment_csrf}<button class="small secondary">Проверить вручную</button></form>'
+                    )
+            elif row["ocr_status"] == "duplicate":
+                actions += '<small>Повторная выдача недоступна</small>'
+            elif (row["ocr_status"] or "not_checked") not in {"not_checked", "passed", "manual", "error"}:
+                actions += '<small>Неизвестный статус проверки</small>'
+            elif int(row["quote_needs_review"] or 0):
                 actions += (
                     f' <form class="inline" method="post" action="/payments/{row["id"]}/approve-original">'
                     f'{payment_csrf}<label><input type="checkbox" name="confirm_original" value="1" required> '
@@ -5262,6 +5313,7 @@ def payments(request: Request, view: str = "queue", page_number: int = 1):
             badge += '<br><span class="badge good" style="margin-top:5px">Автоматически</span>'
         ocr_status = str(row["ocr_status"] or "not_checked")
         ocr_badges = {
+            "checking": '<span class="badge warn">Идёт проверка</span>',
             "passed": '<span class="badge good">Все совпало</span>',
             "duplicate": '<span class="badge bad">Дубликат</span>',
             "error": '<span class="badge bad">Ошибка OCR</span>',
@@ -5331,7 +5383,8 @@ def receipt(request: Request, payment_id: int):
     if not row["telegram_file_id"]:
         raise HTTPException(404)
     amount = "—" if row["receipt_amount"] is None else f"{float(row['receipt_amount']):g} ₽"
-    status = html.escape(str(row["ocr_status"] or "not_checked"))
+    status = {"checking": "Идёт проверка", "passed": "Все совпало", "duplicate": "Дубликат",
+              "manual": "Нужна проверка", "error": "Ошибка OCR"}.get(row["ocr_status"], "Не проверен")
     try:
         details = json.loads(str(row["ocr_details"] or "{}"))
     except (ValueError, TypeError):
@@ -5378,6 +5431,25 @@ def receipt_image(request: Request, payment_id: int):
     )
 
 
+@app.post("/payments/{payment_id}/release-ocr")
+def release_payment_ocr(request: Request, payment_id: int, csrf_token: str = Form("")):
+    require_auth(request, csrf_token)
+    if release_stale_ocr_sync(payment_id, db_path=config.DB_PATH):
+        audit(str(request.session.get("user", "web")), "release_payment_ocr", str(payment_id))
+        set_flash(request, "Чек передан на ручную проверку. Сверьте поступление перед подтверждением.")
+    else:
+        set_flash(request, "Статус изменился или с начала проверки прошло меньше 15 минут.", "bad")
+    return RedirectResponse(public_path("/payments"), 303)
+
+
+def _notify_payment_payer(payer_id: int | None, owner_id: int, payment_id: int, approved: bool) -> None:
+    if not payer_id or int(payer_id) <= 0 or int(payer_id) == int(owner_id):
+        return
+    text = (f"✅ Ваш платёж №{payment_id} подтверждён." if approved else
+            f"❌ Чек №{payment_id} отклонён. Если перевод прошёл, обратитесь в поддержку.")
+    telegram_send(int(payer_id), text, message_kind="service", event_type="payment_notification" if approved else "payment_declined_notification")
+
+
 def approve_payment_logic(payment_id: int, *, accept_original_quote: bool = False) -> tuple[bool, str]:
     result = approve_payment_sync(
         payment_id, "web", days=int(getattr(config, "SUBSCRIPTION_DAYS", 30)),
@@ -5404,6 +5476,7 @@ def approve_payment_logic(payment_id: int, *, accept_original_quote: bool = Fals
         f"до {format_subscription_expiry(subscription.expiry_time)}!"
     )
     sent, detail = telegram_send(subscription.tg_id, notification, message_kind="service", event_type="payment_notification")
+    _notify_payment_payer(getattr(result, "payer_tg_id", None), subscription.tg_id, payment_id, True)
     referral = result.referral or {}
     referral_notice = (" Требуется ручная сверка реферального бонуса; повторно не начислять." if referral.get("status") == referral_rewards.RECONCILE else "")
     if referral.get("status") == referral_rewards.GRANTED and not referral.get("already_processed"):
@@ -5473,6 +5546,7 @@ def finalize_payment_processing(
                 subscription.tg_id, f"✅ Платёж подтверждён. Подписка действует до {format_subscription_expiry(subscription.expiry_time)}.",
                 message_kind="service", event_type="payment_notification",
             )
+            _notify_payment_payer(getattr(result, "payer_tg_id", None), subscription.tg_id, payment_id, True)
             audit(actor, "finalize_payment_processing", str(payment_id))
         set_flash(request, result.message)
     return RedirectResponse(public_path("/payments"), 303)
@@ -5506,6 +5580,10 @@ def decline_payment(request: Request, payment_id: int):
     except Exception as error:
         set_flash(request, str(error), "bad")
         return RedirectResponse(public_path("/payments"), 303)
+    if payment.get("already_processed"):
+        set_flash(request, "Этот чек уже отклонён.")
+        return RedirectResponse(public_path("/payments"), 303)
+    _notify_payment_payer(payment.get("payer_tg_id"), payment["tg_id"], payment_id, False)
     telegram_send(int(payment["tg_id"]), "❌ Платёж не подтверждён. Проверьте чек или обратитесь к администратору.", message_kind="service", event_type="payment_declined_notification")
     audit(str(request.session.get("user", "web")), "decline_payment", str(payment_id))
     set_flash(request, "Платёж отклонён")
@@ -6137,6 +6215,35 @@ def _bot_community_url_from_form(form) -> str:
     return _validate_bot_community_url(raw)
 
 
+def _bot_new_year_field() -> str:
+    mode = str(getattr(config, "BOT_NEW_YEAR_THEME", "auto")).strip().lower()
+    choices = (("auto", "По календарю"), ("on", "Всегда"), ("off", "Выключено"))
+    options = "".join(
+        f'<option value="{key}"{" selected" if mode == key else ""}>{text}</option>'
+        for key, text in choices
+    )
+    greeting = "С наступающим Новым годом!" if now_local().month == 12 else "С Новым годом!"
+    return (
+        '<div class="setting bot-season"><label for="setting-bot_new_year_theme">Новогодняя тема Telegram</label>'
+        f'<select name="bot_new_year_theme" id="setting-bot_new_year_theme" aria-describedby="season-help">{options}</select>'
+        '<div class="muted" id="season-help">По календарю — с 15 декабря по 10 января включительно, по времени сервиса. '
+        'Оформление появится при следующем открытии меню пользователем или администратором.</div>'
+        f'<details class="bot-season-example"{" hidden" if mode == "off" else ""}>'
+        '<summary>Пример праздничного меню</summary>'
+        '<div class="bot-season-grid">'
+        '<div><div class="bot-season-bubble"><strong>🎄 <span data-season-service>'
+        f'{_config_text("SERVICE_NAME", "FargoVPN")}</span></strong><br>{greeting}'
+        '<div aria-hidden="true">🔵 ─ ✧ ─ 🟢 ─ ✧ ─ 🔵</div></div>'
+        '<div class="bot-season-keys"><span>🎄 Моя подписка</span><span>🔄 Продлить</span></div></div>'
+        '<div><div class="bot-season-bubble"><strong>🎄 Админ-панель · <span data-season-service>'
+        f'{_config_text("SERVICE_NAME", "FargoVPN")}</span></strong>'
+        '<div aria-hidden="true">🔵 ─ ✧ ─ 🟢 ─ ✧ ─ 🔵</div></div>'
+        '<div class="bot-season-keys"><span>❄️ Сводка</span><span>👥 Пользователи</span></div></div>'
+        '</div><div class="muted">Показаны первые кнопки меню. Цвета зависят от приложения Telegram.</div>'
+        '</details></div>'
+    )
+
+
 def _bot_community_url_field() -> str:
     value = _config_text("BOT_COMMUNITY_URL", BOT_COMMUNITY_URL_DEFAULT)
     return (
@@ -6311,7 +6418,7 @@ def settings(request: Request):
 
     body = f'''
 <header>
-  <div><h1>Настройки</h1><div class="subtitle">Разделены по назначению. Обязательны только данные, без которых конкретная функция не может работать.</div></div>
+  <h1>Настройки</h1>
   <span class="badge {role_class}">{html.escape(role_label)}</span>
 </header>
 <form id="settings-form" data-xui-action="{html.escape(public_path('/settings/xui'), quote=True)}" data-settings-action="{html.escape(public_path('/settings'), quote=True)}" method="post" action="{html.escape(public_path("/settings"), quote=True)}" autocomplete="off" novalidate>
@@ -6338,7 +6445,8 @@ def settings(request: Request):
         <div class="setting"><label for="setting-subscription_days">Срок одной покупки, дней</label><input id="setting-subscription_days" type="number" name="subscription_days" value="{subscription_days}" min="1" max="3650" required></div>
       </div>
       <div class="card half">
-        <h2>Тексты и интерактивность</h2>
+        <h2>Оформление и тексты бота</h2>
+        {_bot_new_year_field()}
         <div class="setting"><label for="setting-bot_welcome_text">Приветствие / текст главного меню</label><textarea id="setting-bot_welcome_text" name="bot_welcome_text" maxlength="3500" placeholder="Пусто — стандартный текст. Можно использовать {{service}}.">{_config_text('BOT_WELCOME_TEXT')}</textarea></div>
         <div class="setting"><label for="setting-bot_support_prompt">Подсказка перед обращением в поддержку</label><textarea id="setting-bot_support_prompt" name="bot_support_prompt" maxlength="1500" placeholder="Пусто — стандартная подсказка.">{_config_text('BOT_SUPPORT_PROMPT')}</textarea></div>
         {_bot_community_url_field()}
@@ -6512,8 +6620,8 @@ def settings(request: Request):
     </div>
   </section>
 
-  <div class="card full settings-actions">
-    <div><strong>Сохранение применит конфигурацию атомарно.</strong><div class="muted">Бот и веб-панель автоматически перезапустятся через несколько секунд.</div></div>
+  <div class="card full settings-actions" id="settings-save" tabindex="-1">
+    <div><strong>После сохранения бот и панель перезапустятся.</strong><div class="muted">Подключение восстановится через несколько секунд.</div></div>
     <button type="submit">Сохранить настройки</button>
   </div>
 </form>
@@ -6729,6 +6837,12 @@ def _save_settings(request: Request, form):
     welcome_text = text_value("bot_welcome_text")
     support_prompt = text_value("bot_support_prompt")
     bot_community_url = _bot_community_url_from_form(form)
+    new_year_settings = {}
+    if "bot_new_year_theme" in form:
+        mode = text_value("bot_new_year_theme")
+        if mode not in {"auto", "on", "off"}:
+            raise HTTPException(400, "Выберите режим новогодней темы Telegram")
+        new_year_settings["BOT_NEW_YEAR_THEME"] = mode
     aliases = text_value("receipt_aliases")
     if len(welcome_text) > 3500 or len(support_prompt) > 1500 or len(aliases) > 2000:
         raise HTTPException(400, "Один из текстовых параметров превышает допустимую длину")
@@ -6760,6 +6874,7 @@ def _save_settings(request: Request, form):
         "SERVICE_NAME": service_name,
         "ADMIN_IDS": admin_ids,
         "SUBSCRIPTION_DAYS": _form_int(form, "subscription_days", 30, 1, 3650, "Срок подписки"),
+        **new_year_settings,
         "BOT_WELCOME_TEXT": welcome_text,
         "BOT_SUPPORT_PROMPT": support_prompt,
         "BOT_COMMUNITY_URL": bot_community_url,

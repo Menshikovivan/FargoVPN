@@ -1,6 +1,7 @@
 """Shared subscription status and family billing helpers."""
 from __future__ import annotations
 
+from collections.abc import Iterable
 from typing import Any
 import config
 import db
@@ -75,13 +76,24 @@ def telegram_identity_label(
     )
 
 
-def family_profile_map(db_path: str | None = None) -> dict[int, dict[str, Any]]:
+def family_profile_map(
+    db_path: str | None = None, *, telegram_ids: Iterable[int] | None = None
+) -> dict[int, dict[str, Any]]:
+    """Resolve owners for the requested members, or all links if unfiltered."""
+    ids: tuple[int, ...] = ()
+    where = ""
+    if telegram_ids is not None:
+        ids = tuple(dict.fromkeys(int(value) for value in telegram_ids))
+        if not ids:
+            return {}
+        where = " WHERE l.telegram_id IN (" + ",".join("?" for _ in ids) + ")"
     with db.connect(db_path) as connection:
         rows = connection.execute(
             """SELECT l.telegram_id,l.profile_tg_id,
                       p.uuid,p.email,p.sub_id,p.expiry_time,p.enable
                  FROM telegram_profile_links l
-                 LEFT JOIN users p ON p.tg_id=l.profile_tg_id"""
+                 LEFT JOIN users p ON p.tg_id=l.profile_tg_id""" + where,
+            ids,
         ).fetchall()
     profiles: dict[int, dict[str, Any]] = {}
     for row in rows:
@@ -130,21 +142,6 @@ def expected_payment_amount(tg_id: int, db_path: str | None = None) -> int:
         return max(0, int(override))
     base = max(0, int(round(float(getattr(config, 'PAYMENT_PRICE', 0) or 0))))
     return base * linked_count(owner, db_path)
-
-
-def apply_registration_filter(rows: list[dict[str, Any]], db_path: str | None = None) -> list[dict[str, Any]]:
-    ids = [int(row.get('tg_id') or 0) for row in rows if int(row.get('tg_id') or 0) > 0]
-    states: dict[int, str] = {}
-    if ids:
-        with db.connect(db_path) as connection:
-            placeholders = ','.join('?' for _ in ids)
-            found = connection.execute(
-                f"SELECT tg_id,COALESCE(registration_status,'active') FROM users WHERE tg_id IN ({placeholders})", ids
-            ).fetchall()
-        states = {int(row[0]): str(row[1] or 'active') for row in found}
-    for row in rows:
-        row['registration_status'] = states.get(int(row.get('tg_id') or 0), str(row.get('registration_status') or 'active'))
-    return rows
 
 
 def payment_profile_id(tg_id: int, db_path: str | None = None) -> int:

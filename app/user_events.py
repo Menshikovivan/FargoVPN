@@ -94,38 +94,6 @@ def _install_unread_trigger(connection: sqlite3.Connection) -> None:
     """Compatibility hook; PostgreSQL trigger is installed by init_db.migrate()."""
     return
 
-def _baseline_message_state(connection: sqlite3.Connection) -> None:
-    """Mark history that predates unread tracking as already read."""
-    placeholders, event_types = _event_type_clause()
-    connection.execute(
-        f"""
-        INSERT OR IGNORE INTO user_message_state(
-            tg_id,last_read_event_id,last_incoming_event_id,unread_count,
-            last_message_at,last_message_text
-        )
-        SELECT
-            events.tg_id,
-            MAX(events.id),
-            MAX(events.id),
-            0,
-            MAX(events.created_at),
-            COALESCE((
-                SELECT latest.text
-                FROM user_events AS latest
-                WHERE latest.tg_id=events.tg_id
-                  AND latest.direction='in'
-                  AND latest.event_type IN ({placeholders})
-                ORDER BY latest.id DESC
-                LIMIT 1
-            ), '')
-        FROM user_events AS events
-        WHERE events.direction='in' AND events.event_type IN ({placeholders})
-        GROUP BY events.tg_id
-        """,
-        [*event_types, *event_types],
-    )
-
-
 def ensure_schema(db_path: str | Path | None = None) -> None:
     key = str(_db_path(db_path))
     if key in _SCHEMA_READY:

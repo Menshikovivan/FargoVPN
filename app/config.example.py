@@ -5,6 +5,7 @@ SERVICE_NAME = "MyVPN"
 BOT_TOKEN = ""
 ADMIN_IDS = []
 SUBSCRIPTION_DAYS = 30
+BOT_NEW_YEAR_THEME = "auto"  # auto: Dec 15 through Jan 10, service time. Also on / off.
 BOT_WELCOME_TEXT = ""  # optional; {service} is replaced with SERVICE_NAME
 BOT_SUPPORT_PROMPT = ""
 # Публичная ссылка Telegram-сообщества; пустое значение скрывает кнопку в меню бота.

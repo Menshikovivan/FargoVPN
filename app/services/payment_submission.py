@@ -82,15 +82,21 @@ def cancel_purchase_quote_sync(payer_id: int, cancel_token: str, db_path: str) -
 
 def submit_quoted_receipt_sync(
     payer_id: int, purchase_token: str, username: str, file_id: str, needs_review: bool, db_path: str,
+    *, ocr_required: bool | None = None,
 ) -> tuple[int, bool]:
-    payment_id, created, _ = record_quoted_receipt_sync(payer_id, purchase_token, username, file_id, needs_review, db_path)
+    payment_id, created, _ = record_quoted_receipt_sync(
+        payer_id, purchase_token, username, file_id, needs_review, db_path, ocr_required=ocr_required,
+    )
     return payment_id, created
 
 
 def record_quoted_receipt_sync(
     payer_id: int, purchase_token: str, username: str, file_id: str, needs_review: bool, db_path: str,
+    *, ocr_required: bool | None = None,
 ) -> tuple[int, bool, str]:
-    """Record the original terms even when a transfer needs manual review."""
+    """Publish the receipt and its OCR gate together, before any admin notification."""
+    if ocr_required is None:
+        ocr_required = bool(getattr(config, "RECEIPT_OCR_ENABLED", True))
     with db.connect(db_path) as connection:
         quote = connection.execute(
             "SELECT * FROM payment_quotes WHERE payer_tg_id=? AND purchase_token=? AND expires_at>? FOR UPDATE",
@@ -102,11 +108,19 @@ def record_quoted_receipt_sync(
         owner = int(terms["billing_tg_id"])
         connection.execute("SELECT pg_advisory_xact_lock(493, hashtext(?))", (str(owner),))
         existing = connection.execute(
-            "SELECT id FROM payments WHERE purchase_token=? OR (tg_id=? AND telegram_file_id=?) ORDER BY id LIMIT 1",
+            """SELECT id,status,tg_id,payer_tg_id FROM payments
+               WHERE purchase_token=? OR (tg_id=? AND telegram_file_id=?) ORDER BY id LIMIT 1""",
             (purchase_token, owner, file_id),
         ).fetchone()
         if existing:
-            return int(existing[0]), False, ""
+            note = ""
+            if existing[1] == "declined":
+                if int(existing[3] or existing[2]) == int(payer_id):
+                    note = ("Этот чек уже отклонён. Если перевод прошёл, обратитесь в поддержку "
+                            "для ручной сверки. Повторно платить не нужно.")
+                else:
+                    note = "Этот чек уже отправляли. Обратитесь в поддержку для ручной сверки."
+            return int(existing[0]), False, note
         related = connection.execute(
             """SELECT id FROM payments WHERE tg_id=? AND
                COALESCE(status,'pending') IN ('pending','processing') ORDER BY id DESC LIMIT 1""", (owner,),
@@ -117,12 +131,16 @@ def record_quoted_receipt_sync(
         if related:
             reasons.append(f"По этому профилю уже есть заявка #{related[0]}. Убедитесь, что это отдельный перевод.")
         reason = " ".join(reasons)
+        note = reason
+        if not ocr_required:
+            note = (note + " Автопроверка отключена. Сверьте чек и поступление вручную.").strip()
         result = connection.execute(
             """INSERT INTO payments
                (tg_id,payer_tg_id,username,telegram_file_id,amount,expected_amount,
                 ocr_status,purchase_token,purchased_days,quote_needs_review,last_error)
-               VALUES (?,?,?,?,?,?,'not_checked',?,?,?,?)""",
+               VALUES (?,?,?,?,?,?,?,?,?,?,?)""",
             (owner, int(payer_id), username, file_id, int(terms["expected_amount"]), int(terms["expected_amount"]),
-             purchase_token, int(terms["purchased_days"]), int(bool(reason)), reason or None),
+             "checking" if ocr_required else "manual", purchase_token, int(terms["purchased_days"]),
+             int(bool(reason)), note or None),
         )
         return int(result.lastrowid), True, reason

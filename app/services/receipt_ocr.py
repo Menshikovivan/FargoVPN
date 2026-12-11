@@ -25,35 +25,18 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 logger = logging.getLogger(__name__)
 
 _PHONE_WORDS = ("телефон", "номер", "сбп", "получател", "перевод", "карта")
-_POSITIVE_AMOUNT_WORDS = (
-    "сумма",
-    "перевод",
-    "получено",
-    "получатель получил",
-    "зачислено",
-    "итого",
-    "оплата",
+# Applied to NFKC-normalized text, including any supplementary OCR pass.
+_UNSETTLED = re.compile(
+    r"\b(?:отклонен[аоы]?|отменен[аоы]?|не\s*успешн[аоы]?|не\s+(?:выполнен|проведен|"
+    r"завершен|исполнен|зачислен)[аоы]?|не\s+прош(?:ел|ла|ло)|ошибка перевода|недостаточно средств|"
+    r"в обработке|в процессе|на проверке|обрабатывается|ожидает|ожидани[еи]|запланирован[аоы]?|"
+    r"pending|processing|failed|declined|rejected|cancelled|canceled)\b"
 )
-_NEGATIVE_AMOUNT_WORDS = (
-    "комиссия",
-    "баланс",
-    "остаток",
-    "доступно",
-    "на счету",
-    "кэшбэк",
-    "кешбэк",
-    "возврат",
-)
-_FAILURE_WORDS = (
-    "отклонено",
-    "отменено",
-    "операция отменена",
-    "перевод отменен",
-    "перевод отменён",
-    "не выполнено",
-    "неуспешно",
-    "ошибка перевода",
-    "недостаточно средств",
+_PAYEE = re.compile(r"\b(?:получатель(?!\s+получил)|(?:имя|фио)\s+получателя|кому|recipient)\b")
+_SENDER = re.compile(r"\b(?:отправитель|плательщик|(?:имя|фио)\s+отправителя|от кого|sender)\b")
+_FIELD_BREAK = re.compile(
+    rf"{_PAYEE.pattern}|{_SENDER.pattern}|"
+    r"\b(?:сумма|перевод|итого|комиссия|статус|банк|номер|телефон|карта|счет|операция|дата)\b"
 )
 _RUSSIAN_MONTHS = {
     "января": 1,
@@ -145,7 +128,7 @@ class ReceiptAnalysis:
             f"{mark(self.check_date, self.date_match)} Дата: {date}" + (" (фильтр выкл.)" if not self.check_date else ""),
         ]
         if self.check_status:
-            rows.append("✗ В чеке найден отказ/отмена" if self.explicit_failure else "✓ Нет признаков отказа/отмены")
+            rows.append("✗ Платёж не завершён или отклонён" if self.explicit_failure else "✓ Нет признаков отказа или ожидания")
         else:
             rows.append("○ Фильтр статуса отключён")
         if self.check_duplicate:
@@ -218,10 +201,39 @@ def _edit_distance_at_most_one(left: str, right: str) -> bool:
 
 
 def match_receiver_name(text: str, receiver: str, aliases: str | Iterable[str] | None = None) -> tuple[bool, str]:
-    normalized = _word_text(text)
+    # OCR may put the value on the next line, or both parties on the same line.
+    # An explicitly named recipient takes precedence over any unrelated mention.
+    lines = [_word_text(line) for line in text.splitlines() if line.strip()]
+    candidates: list[str] = []
+    sender_present = False
+    for i, line in enumerate(lines):
+        sender_present |= bool(_SENDER.search(line))
+        for label in _PAYEE.finditer(line):
+            # A bare surname/alias can itself end in "Получатель".
+            if label.start() and not line[label.end():].strip() and not _SENDER.search(line):
+                continue
+            value = line[label.end():].strip()
+            if not value and i + 1 < len(lines):
+                value = lines[i + 1]
+            value = _FIELD_BREAK.split(value, maxsplit=1)[0].strip()
+            candidates.append(value)
+    names = _split_aliases(receiver, aliases)
+    if not candidates:
+        if sender_present:
+            return False, ""
+        return _match_name_tokens(_word_text(text), names)
+    evidence = ""
+    for value in candidates:
+        matched, evidence = _match_name_tokens(value, names)
+        if not matched:
+            return False, ""
+    return True, evidence
+
+
+def _match_name_tokens(normalized: str, names: list[str]) -> tuple[bool, str]:
     words = normalized.split()
     word_set = set(words)
-    for alias in _split_aliases(receiver, aliases):
+    for alias in names:
         tokens = alias.split()
         if not tokens:
             continue
@@ -231,9 +243,9 @@ def match_receiver_name(text: str, receiver: str, aliases: str | Iterable[str] |
             return True, alias
         if len(tokens) >= 2:
             first, surname = tokens[0], tokens[-1]
-            first_matches = [word for word in words if _edit_distance_at_most_one(word, first)]
-            surname_matches = [word for word in words if _edit_distance_at_most_one(word, surname)]
-            if first_matches and surname_matches:
+            first_matches = [word for word in words if word == first or (len(first) >= 4 and _edit_distance_at_most_one(word, first))]
+            surname_matches = [word for word in words if word == surname or (len(surname) >= 4 and _edit_distance_at_most_one(word, surname))]
+            if first_matches and surname_matches and first_matches[0] != surname_matches[0]:
                 return True, f"{first_matches[0]} {surname_matches[0]}"
             initial = surname[:1]
             if first in word_set and initial in word_set:
@@ -285,56 +297,69 @@ def _parse_decimal(raw: str) -> float | None:
     return value if 0 <= value <= 10_000_000 else None
 
 
+# Grouping separators require a full group, so 1200 cannot match just "120".
+_MONEY = r"(?<!\d)(\d{1,3}(?: \d{3})+|\d+)(?:[.,](\d{1,2}))?(?!\d|[.,:/-]\d)"
+_CURRENCY = re.compile(_MONEY + r"\s*(?:₽|[рp](?:уб(?:лей|ля|ль)?)?\b)")
+_TRANSFER = re.compile(
+    r"\b(?:сумма(?:\s+(?:перевода|платежа|операции|к зачислению))?|к зачислению|"
+    r"зачислено|получено|получатель получил)\b"
+)
+_TOTAL = re.compile(r"\b(?:итого|всего списано|сумма списания|сумма с комиссией)\b")
+_EXTRA = re.compile(r"\b(?:комисси[яию]|баланс|остаток|доступно|на счету|к[эе]шбэк|возврат)\b")
+_LABELLED_MONEY = re.compile(r"[\s:₽=+\-−–—]*" + _MONEY + r"(?!\s+\d)")
+_AMOUNT_SPLIT = re.compile(rf"(?={_TOTAL.pattern}|{_EXTRA.pattern}|{_TRANSFER.pattern})")
+
+
 def extract_amount(text: str) -> float | None:
-    candidates: list[tuple[int, float]] = []
-    currency_pattern = re.compile(
-        r"(?<!\d)(\d{1,3}(?:[ \u00a0]\d{3})*|\d+)(?:[.,](\d{1,2}))?\s*(?:₽|[рp](?:уб(?:\.|лей|ля)?)?\b)",
-        re.IGNORECASE,
-    )
-    # Labels below explicitly describe money.  A generic word such as
-    # "перевод" is intentionally excluded: on many receipts it is followed by
-    # a phone number or a date and could otherwise be mistaken for an amount.
-    labelled_pattern = re.compile(
-        r"(?:сумма(?:\s+перевода)?|итого|зачислено|получено|к\s+зачислению)"
-        r"\D{0,25}(\d{1,3}(?:[ \u00a0]\d{3})*|\d+)(?:[.,](\d{1,2}))?",
-        re.IGNORECASE,
-    )
+    """Prefer the actual transfer over the payer's total including fees."""
+    transfers: set[float] = set()
+    totals: set[float] = set()
+    standalone: set[float] = set()
+    fee = False
+    pending_label = ""
     for raw_line in text.splitlines():
-        line = _normalize_space(raw_line)
-        if not line:
-            continue
-        score = 0
-        if any(word in line for word in _POSITIVE_AMOUNT_WORDS):
-            score += 10
-        if any(word in line for word in _NEGATIVE_AMOUNT_WORDS):
-            score -= 12
-        # A leading dash/minus on a bank receipt means money was debited from
-        # the sender. It is not a negative payment amount. Tesseract also often
-        # reads the rouble sign as Latin "P", so treat lines like "-150 P" as
-        # strong amount candidates and keep the numeric value positive.
-        if re.fullmatch(
-            r"[+\-−–—]?\s*\d{1,3}(?:[ \u00a0]\d{3})*(?:[.,]\d{1,2})?\s*(?:₽|[рp])",
-            line,
-            re.IGNORECASE,
-        ):
-            score += 15
-        # Balance-before/after rows are not the transfer amount.
-        if "->" in line or "→" in line:
-            score -= 10
-        for pattern, bonus in ((currency_pattern, 3), (labelled_pattern, 5)):
-            for match in pattern.finditer(line):
-                whole = match.group(1)
-                fraction = match.group(2) or ""
-                value = _parse_decimal(whole + ("." + fraction if fraction else ""))
+        for fragment in _AMOUNT_SPLIT.split(_normalize_space(raw_line)):
+            line = fragment.strip()
+            if not line:
+                continue
+            if pending_label:
+                if _LABELLED_MONEY.match(line):
+                    line = pending_label + " " + line
+                pending_label = ""
+            extra = _EXTRA.match(line)
+            total = _TOTAL.match(line)
+            label = extra or total or _TRANSFER.match(line)
+            if "->" in line or "→" in line:
+                continue
+            if label:
+                fee |= "с комиссией" in label.group()
+                tail = line[label.end():]
+                if not tail.strip(" :₽="):
+                    pending_label = label.group()
+                    continue
+                amount = _LABELLED_MONEY.match(tail)
+                if extra:
+                    if line.startswith("комисси"):
+                        fee |= not amount or _parse_decimal(amount.group()) != 0
+                    continue
+                if amount:
+                    value = _parse_decimal(amount.group())
+                    if value is not None:
+                        (totals if total else transfers).add(value)
+                    line = tail[amount.end():]
+            for match in _CURRENCY.finditer(line):
+                value = _parse_decimal(match.group(1) + "." + (match.group(2) or "0"))
                 if value is not None:
-                    candidates.append((score + bonus, value))
-    if not candidates:
+                    standalone.add(value)
+    if transfers:
+        if len(transfers) != 1 or standalone - transfers - totals:
+            return None
+        transfer = next(iter(transfers))
+        return None if any(total < transfer for total in totals) else transfer
+    if fee and totals:
         return None
-    best_score = max(score for score, _value in candidates)
-    if best_score < 0:
-        return None
-    best = [value for score, value in candidates if score == best_score]
-    return max(best) if best else None
+    candidates = standalone | totals
+    return next(iter(candidates)) if len(candidates) == 1 else None
 
 
 def _timezone(name: str) -> ZoneInfo:
@@ -566,7 +591,7 @@ def analyze_receipt(
         missing_amount = check_amount and primary_amount is None
         missing_name = check_name and not match_receiver_name(text, receiver, aliases)[0]
         known_underpayment = check_amount and primary_amount is not None and primary_amount < float(minimum_amount)
-        cancelled = check_status and any(word in _normalize_space(text) for word in _FAILURE_WORDS)
+        cancelled = check_status and bool(_UNSETTLED.search(_normalize_space(text)))
         if (missing_amount or missing_name) and not known_underpayment and not cancelled:
             try:
                 light_text = _read_light_text(content, languages, timeout_seconds)
@@ -595,7 +620,7 @@ def analyze_receipt(
     else:
         date_match = False
     amount_match = amount is not None and amount >= float(minimum_amount)
-    explicit_failure = any(word in normalized_text for word in _FAILURE_WORDS)
+    explicit_failure = bool(_UNSETTLED.search(normalized_text))
 
     reasons: list[str] = []
     enabled_checks = [
@@ -609,7 +634,7 @@ def analyze_receipt(
         if enabled and not matched:
             reasons.append(reason)
     if check_status and explicit_failure:
-        reasons.append("в чеке найден признак отмены или ошибки")
+        reasons.append("платёж не завершён, отменён или отклонён")
     if error:
         reasons.append("OCR не смог надёжно прочитать изображение")
 
@@ -700,10 +725,35 @@ def find_duplicate_receipt(
     return None
 
 
-def save_analysis(db_path: str | Path, payment_id: int, analysis: ReceiptAnalysis, connection: Any = None) -> None:
+def save_analysis(
+    db_path: str | Path, payment_id: int, analysis: ReceiptAnalysis, connection: Any = None,
+) -> ReceiptAnalysis:
+    """Reserve matching fingerprints and publish the decision in the same transaction."""
     owned_connection = connection is None
     connection = _connect(db_path) if owned_connection else connection
     try:
+        # Same order as approve_payment_sync: payment row, then shared fingerprint locks.
+        # OCR runs before this transaction, never while a remote request is pending.
+        row = connection.execute(
+            "SELECT status,ocr_status,receipt_sha256 FROM payments WHERE id=? FOR UPDATE",
+            (int(payment_id),),
+        ).fetchone()
+        if not row:
+            raise LookupError("Платёж не найден")
+        current = row["ocr_status"] or "not_checked"
+        if (row["status"] or "pending") != "pending" or current not in {"checking", "not_checked"}:
+            # An exact retry is read-only. Never reopen a duplicate, a timed-out
+            # job released for manual review, or a terminal/claimed payment.
+            if ((row["status"] or "pending") == "pending" and current == "passed"
+                    and analysis.passed and analysis.file_sha256 and row["receipt_sha256"] == analysis.file_sha256):
+                return analysis
+            return replace(analysis, passed=False, status="ignored",
+                           reasons=("Статус заявки уже изменился. Поздний результат не применён.",))
+        lock_receipt_fingerprints(connection, analysis)
+        duplicate = find_duplicate_receipt(db_path, payment_id, analysis, connection) if analysis.check_duplicate else None
+        if duplicate:
+            analysis = replace(analysis, passed=False, status="duplicate", duplicate_payment_id=duplicate,
+                               reasons=(*analysis.reasons, f"чек уже использован в платеже #{duplicate}"))
         connection.execute(
             """
             UPDATE payments SET
@@ -728,6 +778,11 @@ def save_analysis(db_path: str | Path, payment_id: int, analysis: ReceiptAnalysi
         )
         if owned_connection:
             connection.commit()
+        return analysis
+    except Exception:
+        if owned_connection:
+            connection.rollback()
+        raise
     finally:
         if owned_connection:
             connection.close()
@@ -759,20 +814,4 @@ def analyze_payment_receipt(
 ) -> ReceiptAnalysis:
     analysis = analyze_receipt(content, **kwargs)
     analysis = replace(analysis, check_duplicate=bool(check_duplicate))
-    connection = _connect(db_path)
-    try:
-        if check_duplicate:
-            lock_receipt_fingerprints(connection, analysis)
-        duplicate = find_duplicate_receipt(db_path, payment_id, analysis, connection) if check_duplicate else None
-        if duplicate:
-            reasons = tuple(list(analysis.reasons) + [f"чек уже использован в платеже #{duplicate}"])
-            analysis = replace(analysis, passed=False, status="duplicate",
-                               duplicate_payment_id=duplicate, reasons=reasons)
-        save_analysis(db_path, payment_id, analysis, connection)
-        connection.commit()
-    except Exception:
-        connection.rollback()
-        raise
-    finally:
-        connection.close()
-    return analysis
+    return save_analysis(db_path, payment_id, analysis)

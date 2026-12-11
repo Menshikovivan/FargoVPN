@@ -3,6 +3,20 @@
   // Settings must remain usable even when an old PWA cache delays panel.js.
   const settingsForm=document.getElementById('settings-form');
   if(settingsForm){
+    const season=settingsForm.querySelector('[name="bot_new_year_theme"]');
+    const example=settingsForm.querySelector('.bot-season-example');
+    if(season && example){
+      const service=settingsForm.querySelector('[name="service_name"]');
+      const syncExample=()=>{
+        example.hidden=season.value==='off';
+        if(service) example.querySelectorAll('[data-season-service]').forEach(node=>{
+          node.textContent=service.value.trim()||'FargoVPN';
+        });
+      };
+      season.addEventListener('change',syncExample);
+      if(service) service.addEventListener('input',syncExample);
+      syncExample();
+    }
     const saveButton=settingsForm.querySelector('.settings-actions button[type="submit"]');
     const saveCard=settingsForm.querySelector('.settings-actions');
     let status=settingsForm.querySelector('#settings-save-status');
@@ -38,8 +52,24 @@
   const buttons=[...root.querySelectorAll('[data-tab]')];
   const sections=[...document.querySelectorAll('[data-tab-section]')];
   const selected=settingsForm.querySelector('[name="settings_tab"]');
+  // Mirror the same tab list on narrow screens. Without JS the links remain.
+  let picker;
+  if (root.before && buttons.length) {
+    const tools=document.createElement('div');
+    tools.className='settings-mobile-tools';
+    picker=document.createElement('select');
+    picker.setAttribute('aria-label','Раздел настроек');
+    buttons.forEach(b=>picker.add(new Option(b.textContent.trim(),b.dataset.tab)));
+    const jump=document.createElement('a');
+    jump.href='#settings-save';
+    jump.textContent='К сохранению';
+    tools.append(picker,jump);
+    root.before(tools);
+    picker.addEventListener('change',()=>activate(picker.value,true));
+  }
   const activate=(name, clicked=false)=>{
     if(selected) selected.value=name;
+    if(picker) picker.value=name;
     buttons.forEach(b=>{
       const on=b.dataset.tab===name;
       b.classList.toggle('active',on);

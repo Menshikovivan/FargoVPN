@@ -335,39 +335,6 @@ def _nginx_loaded_conf_files() -> list[Path]:
     return result_files
 
 
-def _candidate_conf_files() -> list[Path]:
-    seen: set[Path] = set()
-    result: list[Path] = []
-    # First use the files nginx actually loaded. Keep the filesystem scan as a
-    # fallback for installations where nginx -T cannot be executed yet.
-    loaded = _nginx_loaded_conf_files()
-    for path in loaded:
-        seen.add(path)
-        result.append(path)
-    # When nginx -T provides its file list, an unreferenced file in conf.d
-    # cannot affect the running server. Never edit one as a fallback.
-    if loaded:
-        return result
-    roots = [Path("/etc/nginx/conf.d"), Path("/etc/nginx/sites-enabled"), Path("/etc/nginx/streams-enabled"), Path("/etc/nginx")]
-    for root in roots:
-        if not root.exists():
-            continue
-        try:
-            paths = sorted(root.rglob("*.conf"))
-        except OSError:
-            continue
-        for path in paths:
-            try:
-                real = path.resolve()
-            except OSError:
-                continue
-            if real in seen or not real.is_file():
-                continue
-            seen.add(real)
-            result.append(real)
-    return result
-
-
 def _file_contains_target_server(text: str) -> bool:
     return any(_server_score(server) >= 0 for _, _, server in _server_blocks(text))
 

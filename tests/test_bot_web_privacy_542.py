@@ -156,13 +156,18 @@ def test_crm_pagination_reaches_records_beyond_old_hundred_row_limit(page_no,fir
         def button(self,**kw):buttons.append(kw)
         def adjust(self,*a):pass
         def as_markup(self):return buttons
-    async def to_thread(fn,*args):return fn(*args)
+    async def to_thread(fn,*args,**kwargs):return fn(*args,**kwargs)
+    page_ids=[]
+    def profiles_on_page(_path, *, telegram_ids):
+        page_ids.extend(telegram_ids)
+        return {}
     msg=NS(answer=AsyncMock())
-    env={'Message':object,'database_adapter':NS(connect=lambda *a,**kw:Conn()),'config':NS(DB_PATH='unused'),'asyncio':NS(to_thread=to_thread),'billing':NS(family_profile_map=lambda _: {},subscription_label=lambda _: 'active',subscription_status_emoji=lambda _: 'ok',telegram_identity_label=lambda tid,*a:str(tid)),'InlineKeyboardBuilder':Builder,'get_admin_menu':lambda:None}
+    env={'Message':object,'database_adapter':NS(connect=lambda *a,**kw:Conn()),'config':NS(DB_PATH='unused'),'asyncio':NS(to_thread=to_thread),'billing':NS(family_profile_map=profiles_on_page,subscription_label=lambda _: 'active',subscription_status_emoji=lambda _: 'ok',telegram_identity_label=lambda tid,*a:str(tid)),'InlineKeyboardBuilder':Builder,'get_admin_menu':lambda:None}
     load('main.py',{'send_crm_list'},env);immediate(env['send_crm_list'](msg,page_no))
     profiles=[b for b in buttons if b['callback_data'].startswith('crmv_')]
     assert len(profiles)==shown and profiles[0]['callback_data']==f'crmv_{first_id}'
     assert queries==[(11,(page_no-1)*10)]
+    assert page_ids==list(range(first_id, first_id+shown))
     assert any(b['callback_data']==f'crm_page:{page_no+1}' for b in buttons)==has_next
 
 def test_bot_operational_delete_refuses_family_before_revoke():

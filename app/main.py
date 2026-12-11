@@ -14,7 +14,7 @@ from contextlib import closing
 from pathlib import Path
 from urllib.parse import quote
 from datetime import datetime
-from time_utils import format_subscription_expiry, subscription_datetime
+from time_utils import format_subscription_expiry, now_local, subscription_datetime
 from typing import Any, Awaitable, Callable
 
 from aiogram import BaseMiddleware, Bot, Dispatcher, F
@@ -637,7 +637,14 @@ class EventJournalMiddleware(BaseMiddleware):
                 # Identity refresh may query 3x-ui when the local snapshot is stale.
                 # It is maintenance work, not part of Telegram handler latency.
                 _schedule_identity_refresh(tg_id, username, display_name)
-            event_type, text, metadata = incoming_event_payload(event, source)
+            # Neither a draft nor its approval nonce belongs in chat history or a push.
+            if (is_message and tg_id in config.ADMIN_IDS and
+                    data.get("raw_state") in {FSMStates.wait_for_broadcast_msg.state, FSMStates.confirm_broadcast.state}):
+                event_type, text, metadata = "admin_broadcast_input", "Подготовка рассылки", {}
+            elif is_callback and str(source.data or "").startswith("broadcast:"):
+                event_type, text, metadata = "admin_broadcast_action", "Проверка рассылки", {}
+            else:
+                event_type, text, metadata = incoming_event_payload(event, source)
             # Conversation history is useful but must not delay every Telegram
             # handler on a database round-trip.  Deduplication remains awaited
             # by the outer middleware; journaling is best-effort in background.
@@ -761,6 +768,7 @@ class FSMStates(StatesGroup):
     wait_for_admin_msg = State()
     wait_for_user_support_msg = State()
     wait_for_broadcast_msg = State()
+    confirm_broadcast = State()
     wait_for_manual_username = State()
     wait_for_referral_code = State()
 
@@ -950,50 +958,63 @@ def register_referral_user(
     )
     return result.registered
 
+def new_year_greeting() -> str:
+    """Resolve the current service-local theme on each screen, including after midnight."""
+    mode = str(getattr(config, "BOT_NEW_YEAR_THEME", "auto") or "auto").strip().lower()
+    if mode == "off":
+        return ""
+    today = now_local().date()
+    in_season = (today.month == 12 and today.day >= 15) or (today.month == 1 and today.day <= 10)
+    if mode != "on" and not in_season:
+        return ""
+    return "С наступающим Новым годом!" if today.month == 12 else "С Новым годом!"
+
+
+def new_year_garland() -> str:
+    return "🔵 ─ ✧ ─ 🟢 ─ ✧ ─ 🔵"
+
+
 def invitation_text(user_id: int) -> str:
     code = ensure_referral_code(int(user_id))
-    return f"🎟 <b>Ваш код приглашения</b>\n\n<code>{html.escape(code)}</code>\n\nПередайте этот 4-значный код знакомому для регистрации в боте.\n\n🎁 <b>Реферальная программа:</b> если приглашённый пользователь зарегистрируется по вашему коду и хотя бы один раз успешно оплатит подписку, вы получите <b>+10 бесплатных дней</b>. Бонус начисляется один раз за каждого приглашённого пользователя.\n\n⏱ <i>Код автоматически обновляется раз в 24 часа.</i> Старый код после обновления больше не подходит для новой регистрации."
+    icon = "❄️" if new_year_greeting() else "🎟"
+    return f"{icon} <b>Ваш код приглашения</b>\n\n<code>{html.escape(code)}</code>\n\nПередайте этот 4-значный код знакомому для регистрации в боте.\n\n🎁 <b>Реферальная программа:</b> если приглашённый пользователь зарегистрируется по вашему коду и хотя бы один раз успешно оплатит подписку, вы получите <b>+10 бесплатных дней</b>. Бонус начисляется один раз за каждого приглашённого пользователя.\n\n⏱ <i>Код автоматически обновляется раз в 24 часа.</i> Старый код после обновления больше не подходит для новой регистрации."
 
-def get_user_menu(user_id: int, user: dict | None = None):
+def get_user_menu(user_id: int, user: dict | None = None, *, festive: bool | None = None):
+    """Render the menu, falling back to plain controls without a calendar provider."""
+    if festive is None:
+        calendar = globals().get("new_year_greeting")
+        festive = bool(calendar and calendar())
+    subscription_label = "🎄 Моя подписка" if festive else "📋 Моя подписка"
     active = has_active_subscription(user)
     builder = InlineKeyboardBuilder()
-    if not active:
-        builder.button(text="💳 Купить подписку", style="primary", callback_data="menu:buy")
-    builder.button(text="📋 Моя подписка", style="primary" if active else None, callback_data="menu:stats")
     if active:
-        builder.button(text="🔄 Продлить подписку", callback_data="menu:buy")
-    if user and has_subscription(user):
-        builder.button(text="📱 Устройства", callback_data="menu:devices")
-    builder.button(text="📘 Как подключиться", callback_data="menu:faq")
+        builder.button(text=subscription_label, style="primary", callback_data="menu:stats")
+        builder.button(text="🔄 Продлить", style="success" if festive else None, callback_data="menu:buy")
+    else:
+        builder.button(text="💳 Купить подписку", style="primary", callback_data="menu:buy")
+        builder.button(text=subscription_label, style="success" if festive else None, callback_data="menu:stats")
+    builder.button(text="📘 Подключение", callback_data="menu:faq")
     builder.button(text="🛜 Белые списки", callback_data="menu:whitelist")
+    show_devices = bool(user and has_subscription(user))
+    if show_devices:
+        builder.button(text="📱 Устройства", callback_data="menu:devices")
+    if user:
+        builder.button(text="👥 Семья", callback_data="menu:family")
+        builder.button(text="❄️ Пригласить" if festive else "🎟 Пригласить", callback_data="menu:invite")
     builder.button(text="🆘 Поддержка", callback_data="menu:support")
+    personal_cabinet_url = get_personal_cabinet_url(user_id, user) if active else ""
+    if personal_cabinet_url:
+        builder.button(text="👤 Кабинет", url=personal_cabinet_url)
+    if user_id in config.ADMIN_IDS:
+        builder.button(text="🛠 Админ-панель", callback_data="menu:admin")
     community_url = str(getattr(config, "BOT_COMMUNITY_URL", "https://t.me/fargovpn") or "").strip()
     if community_url:
         builder.button(text="📣 Новости и сообщество", url=community_url)
-    if user:
-        builder.button(text="🎟 Код приглашения", callback_data="menu:invite")
-        builder.button(text="👨‍👩‍👧‍👦 Семейный доступ", callback_data="menu:family")
-    personal_cabinet_url = get_personal_cabinet_url(user_id, user) if active else ""
-    if personal_cabinet_url:
-        builder.button(text="👤 Кабинет на сайте", url=personal_cabinet_url)
-    is_admin = user_id in config.ADMIN_IDS
-    if is_admin:
-        builder.button(text="🛠 Админ-панель", callback_data="menu:admin")
-    if not active:
-        if is_admin:
-            builder.adjust(1, 2, 2, 2, 1, 1)
-        elif user:
-            builder.adjust(1, 2, 2, 2, 1)
-        else:
-            builder.adjust(1, 1, 2, 2)
-    elif is_admin:
-        builder.adjust(2, 2, 2, 2, 1, 1)
-    elif personal_cabinet_url:
-        builder.adjust(2, 2, 2, 2, 1)
-    elif user:
-        builder.adjust(2, 2, 2, 2)
-    else:
-        builder.adjust(2, 2, 2)
+    # Reserve a full row for the long community label, even with optional links.
+    optional = int(show_devices) + int(bool(personal_cabinet_url)) + int(user_id in config.ADMIN_IDS)
+    first = 2 if active else 1
+    pairs, single = divmod(5 - first + 2 * bool(user) + optional, 2)
+    builder.adjust(first, *([2] * pairs + [1] * (single + bool(community_url))))
     return builder.as_markup()
 
 
@@ -1051,32 +1072,38 @@ def get_messages_notification_markup():
     return builder.as_markup()
 
 
-def admin_menu_text() -> str:
+def admin_menu_text(*, festive: bool | None = None) -> str:
     """Short, structured entry screen for the Telegram admin keyboard."""
+    if festive is None:
+        calendar = globals().get("new_year_greeting")
+        festive = bool(calendar and calendar())
+    ornaments = "\n" + new_year_garland() if festive else ""
+    icon = "🎄" if festive else "🛠"
     return (
-        f"<b>🛠 Админ-панель {html.escape(str(config.SERVICE_NAME))}</b>\n"
-        "<i>Выберите раздел:</i>\n\n"
-        "<b>📊 Отчёты</b> — сводка, пользователи, подписки\n"
-        "<b>💬 Коммуникации</b> — рассылка, сообщения\n"
-        "<b>⚙️ Обслуживание</b> — резервная копия, синхронизация с 3x-ui\n"
-        "<b>🔑 Доступ</b> — ручная выдача VPN-доступа"
+        f"<b>{icon} Админ-панель · {html.escape(str(config.SERVICE_NAME))}</b>{ornaments}\n\n"
+        "📊 Отчёты · пользователи и подписки\n"
+        "💬 Коммуникации · сообщения и рассылка\n"
+        "⚙️ Обслуживание · резервная копия и синхронизация с 3x-ui"
     )
 
 
-def get_admin_menu():
+def get_admin_menu(*, festive: bool | None = None):
+    if festive is None:
+        calendar = globals().get("new_year_greeting")
+        festive = bool(calendar and calendar())
     builder = InlineKeyboardBuilder()
-    builder.button(text="📊 Сводка", callback_data="admin:summary")
-    builder.button(text="👥 Пользователи", callback_data="admin:users")
-    builder.button(text="📋 Подписки", callback_data="admin:subscriptions")
-    builder.button(text="✉ Рассылка", callback_data="admin:broadcast")
+    builder.button(text="❄️ Сводка" if festive else "📊 Сводка", style="primary" if festive else None, callback_data="admin:summary")
+    builder.button(text="👥 Пользователи", style="success" if festive else None, callback_data="admin:users")
     messages_url = get_messages_panel_url()
     if messages_url:
         builder.button(text="💬 Открыть сообщения", url=messages_url)
+    builder.button(text="📋 Подписки", callback_data="admin:subscriptions")
+    builder.button(text="🔑 Выдать доступ", callback_data="admin:grant")
+    builder.button(text="✉ Рассылка", callback_data="admin:broadcast")
     builder.button(text="💾 Резервная копия", callback_data="admin:backup")
     builder.button(text="🔄 Синхронизация 3x-ui", callback_data="admin:sync")
-    builder.button(text="🔑 Выдать доступ", callback_data="admin:grant")
-    builder.button(text="🏠 Главное меню", callback_data="menu:home")
-    # Group reports, communication, maintenance, and access into separate rows.
+    builder.button(text="🎄 Главное меню" if festive else "🏠 Главное меню", callback_data="menu:home")
+    # Keep both long labels on their own rows on narrow Telegram clients.
     if messages_url:
         builder.adjust(2, 1, 2, 2, 1, 1)
     else:
@@ -1162,17 +1189,14 @@ def home_text(*, first_visit: bool = False, summary: str = "") -> str:
         f"👋 Добро пожаловать в <b>{html.escape(str(config.SERVICE_NAME))}</b>!"
         if first_visit else f"<b>🏠 {html.escape(str(config.SERVICE_NAME))}</b>"
     )
-    community_note = (
-        "\n\n📣 Новости сервиса, обсуждения и голосования — в сообществе."
-        if str(getattr(config, "BOT_COMMUNITY_URL", "https://t.me/fargovpn") or "").strip() else ""
-    )
+    greeting = new_year_greeting()
+    if greeting:
+        intro = f"<b>🎄 {html.escape(str(config.SERVICE_NAME))}</b>\n{greeting}\n{new_year_garland()}"
     return (
-        intro + "\n\n" +
-        (summary + "\n\n" if summary else "") +
-        "Чтобы подключиться, откройте «Моя подписка» и проверьте срок. Если подписка активна, скопируйте ссылку. "
-        "Затем выберите «Как подключить» и укажите своё устройство. Если приложение не открылось, "
-        "скопируйте ссылку вручную со страницы запуска. Работа зависит от вашей сети и доступности сервера."
-        + community_note
+        intro + ("\n" + summary if summary else "") +
+        "\n\nСсылка и срок — в разделе «Моя подписка»."
+        "\nВыберите «Подключение» для настройки VPN."
+        "\n\n<i>Работа зависит от вашей сети и доступности сервера.</i>"
     )
 
 
@@ -1268,8 +1292,9 @@ async def send_user_stats(
         if sub_url
         else "<i>Ссылка временно недоступна; обратитесь к администратору.</i>"
     )
+    icon = "🎄" if new_year_greeting() else "📊"
     text = (
-        f"<b>📊 Подписка {html.escape(str(config.SERVICE_NAME))}</b>\n\n"
+        f"<b>{icon} Подписка {html.escape(str(config.SERVICE_NAME))}</b>\n\n"
         f"📅 Срок до: <code>{html.escape(expiry_str)}</code>{freshness}\n"
         "⚡ Статус: <b>🟢 Активен</b>\n"
         f"📤 Отдано: <code>{up_gb} GB</code>\n"
@@ -1388,9 +1413,12 @@ def payment_text_for_user(amount: int, days: int | None = None) -> str:
 
 async def start_support(message: Message, state: FSMContext) -> None:
     prompt = str(getattr(config, "BOT_SUPPORT_PROMPT", "") or "").strip()
+    builder = InlineKeyboardBuilder()
+    builder.button(text="🏠 Главное меню", callback_data="menu:home")
     await message.answer(
         prompt[:1500]
-        or "💬 Напишите вопрос одним сообщением. Он появится у администратора и в истории веб-панели."
+        or "💬 Напишите вопрос одним сообщением. Он появится у администратора и в истории веб-панели.",
+        reply_markup=builder.as_markup(),
     )
     await state.set_state(FSMStates.wait_for_user_support_msg)
 
@@ -1728,7 +1756,7 @@ async def dynamic_user_menu(call: CallbackQuery, state: FSMContext):
         accounts = await asyncio.to_thread(billing.profile_accounts, user_id, config.DB_PATH)
         builder = InlineKeyboardBuilder()
         if len(accounts) < 4:
-            builder.button(text="➕ Создать ссылку привязки на 30 минут", callback_data="family:create")
+            builder.button(text="➕ Создать ссылку · 30 мин", callback_data="family:create")
         for account in accounts:
             member_id = int(account["tg_id"])
             if member_id != user_id:
@@ -1736,8 +1764,9 @@ async def dynamic_user_menu(call: CallbackQuery, state: FSMContext):
                 builder.button(text=f"❌ Отвязать {member_name}", callback_data=f"family:remove:{member_id}")
         builder.button(text="🏠 Главное меню", callback_data="menu:home")
         builder.adjust(1)
+        icon = "❄️" if new_year_greeting() else "👨‍👩‍👧‍👦"
         await call.message.answer(
-            f"<b>👨‍👩‍👧‍👦 Семейный доступ</b>\n\nВ профиле {len(accounts)} из 4 аккаунтов. Дополнительные аккаунты получают ту же подписку и рассылки FargoVPN.",
+            f"<b>{icon} Семейный доступ</b>\n\nВ профиле {len(accounts)} из 4 аккаунтов. Дополнительные аккаунты получают ту же подписку и рассылки FargoVPN.",
             parse_mode="HTML", reply_markup=builder.as_markup(),
         )
         return
@@ -1764,7 +1793,7 @@ async def dynamic_user_menu(call: CallbackQuery, state: FSMContext):
     elif action == "faq":
         await state.clear()
         await call.message.answer(
-            "<b>📘 Как подключить</b>\n\n"
+            "<b>📘 Подключение</b>\n\n"
             "1. Откройте «Моя подписка», проверьте срок и скопируйте ссылку.\n"
             "2. Выберите устройство, затем приложение.\n"
             "3. Разрешите браузеру открыть приложение, сохраните подписку и выберите сервер.\n\n"
@@ -1783,10 +1812,11 @@ async def dynamic_user_menu(call: CallbackQuery, state: FSMContext):
         )
     elif action == "admin":
         await state.clear()
+        festive = bool(new_year_greeting())
         await call.message.answer(
-            admin_menu_text(),
+            admin_menu_text(festive=festive),
             parse_mode="HTML",
-            reply_markup=get_admin_menu(),
+            reply_markup=get_admin_menu(festive=festive),
         )
 
 
@@ -1945,7 +1975,7 @@ async def family_callbacks(call: CallbackQuery):
             accounts = await asyncio.to_thread(billing.profile_accounts, user_id, config.DB_PATH)
             builder = InlineKeyboardBuilder()
             if len(accounts) < 4:
-                builder.button(text="➕ Создать ссылку привязки на 30 минут", callback_data="family:create")
+                builder.button(text="➕ Создать ссылку · 30 мин", callback_data="family:create")
             for account in accounts:
                 member = int(account["tg_id"])
                 if member != user_id:
@@ -2016,8 +2046,175 @@ async def process_instruction(call: CallbackQuery):
         reply_markup=get_instruction_menu(),
     )
 
+
+async def prompt_admin_grant(msg: Message, state: FSMContext) -> None:
+    keyboard = ReplyKeyboardMarkup(
+        keyboard=[[
+            KeyboardButton(
+                text="🔎 Выбрать в Telegram",
+                request_users=KeyboardButtonRequestUsers(
+                    request_id=MANUAL_USER_REQUEST_ID,
+                    user_is_bot=False,
+                    max_quantity=1,
+                    request_name=True,
+                    request_username=True,
+                ),
+            )
+        ], [KeyboardButton(text="✖ Отменить выдачу")]],
+        resize_keyboard=True,
+        one_time_keyboard=True,
+    )
+    await msg.answer(
+        f"<b>Выдать доступ на {SUBSCRIPTION_DAYS} дн.</b>\n\n"
+        "Выберите человека в Telegram или пришлите ID и ник, например <code>123456789 ivan</code>.\n"
+        "Для локального доступа без Telegram пришлите только ник, например <code>ivan</code>.\n\n"
+        "Доступ будет выдан сразу. Для отмены нажмите /cancel.",
+        parse_mode="HTML",
+        reply_markup=keyboard,
+    )
+    await state.set_state(FSMStates.wait_for_manual_username)
+
+
+async def prompt_admin_broadcast(msg: Message, state: FSMContext) -> None:
+    builder = InlineKeyboardBuilder()
+    builder.button(text="✖ Отменить рассылку", callback_data="admin:cancel")
+    await state.clear()
+    await state.set_state(FSMStates.wait_for_broadcast_msg)
+    prompt = await msg.answer(
+        "<b>Рассылка пользователям</b>\n\n"
+        "Пришлите текст, фото, документ или видео. Перед отправкой бот покажет черновик и попросит подтверждение.",
+        parse_mode="HTML", reply_markup=builder.as_markup(),
+    )
+    if prompt and await state.get_state() == FSMStates.wait_for_broadcast_msg.state:
+        await state.set_data({"broadcast_prompt": prompt.message_id})
+
+
+# A navigation tap on an older message must disarm the next-message admin forms.
+@dp.callback_query.middleware()
+async def leave_admin_form(handler, event: CallbackQuery, data: dict):
+    raw_state = data.get("raw_state")
+    action = event.data or ""
+    navigation = ("admin:", "menu:", "crm_page:", "crmv_", "faq:", "connect:",
+                  "whitelist:", "device:", "family:", "show_instruction")
+    if (
+        raw_state in {FSMStates.wait_for_broadcast_msg.state, FSMStates.confirm_broadcast.state, FSMStates.wait_for_manual_username.state}
+        and event.from_user.id in config.ADMIN_IDS and event.message
+        and action != "admin:cancel" and action.startswith(navigation)
+    ):
+        await data["state"].clear()
+        if raw_state == FSMStates.wait_for_manual_username.state:
+            await event.message.answer("Выдача отменена.", reply_markup=ReplyKeyboardRemove())
+    return await handler(event, data)
+
+
+async def clear_admin_form(msg: Message, state: FSMContext) -> None:
+    if msg.from_user.id not in config.ADMIN_IDS:
+        return
+    current = await state.get_state()
+    if current in {FSMStates.wait_for_broadcast_msg.state, FSMStates.confirm_broadcast.state, FSMStates.wait_for_manual_username.state}:
+        await state.clear()
+        if current == FSMStates.wait_for_manual_username.state:
+            await msg.answer("Выдача отменена.", reply_markup=ReplyKeyboardRemove())
+
+
+# Register commands and old reply buttons before free-text form handlers.
+@dp.message(Command("cancel"), F.from_user.id.in_(config.ADMIN_IDS))
+@dp.message(F.text.in_({"✖ Отменить выдачу", "❌ Отмена рассылки"}), F.from_user.id.in_(config.ADMIN_IDS))
+async def cancel_admin_input(msg: Message, state: FSMContext):
+    current = await state.get_state()
+    if current not in {FSMStates.wait_for_manual_username.state, FSMStates.wait_for_broadcast_msg.state, FSMStates.confirm_broadcast.state}:
+        await msg.answer("Нет активной выдачи или рассылки.", reply_markup=ReplyKeyboardRemove())
+        return
+    await state.clear()
+    if current == FSMStates.wait_for_manual_username.state:
+        await msg.answer("Выдача отменена.", reply_markup=ReplyKeyboardRemove())
+    label = "Админ-меню" if current == FSMStates.wait_for_manual_username.state else "Рассылка отменена."
+    await msg.answer(label, reply_markup=get_admin_menu())
+
+
+@dp.message(Command("backup"))
+async def cmd_backup(msg: Message, state: FSMContext):
+    if msg.from_user.id not in config.ADMIN_IDS:
+        return
+    await clear_admin_form(msg, state)
+    await run_admin_backup(msg)
+
+
+@dp.message(Command("cabinet"))
+async def cmd_cabinet(msg: Message, state: FSMContext):
+    await clear_admin_form(msg, state)
+    if not get_cabinet_url() or not bool(getattr(config, "CABINET_ENABLED", True)):
+        await msg.answer("❌ Личный кабинет сейчас недоступен.")
+        return
+    user = await resolve_user(msg.from_user.id, msg.from_user.username)
+    if not user:
+        await msg.answer("❌ Личный кабинет доступен только пользователям с оформленной подпиской.")
+        return
+    await msg.answer("👤 Откройте личный кабинет на сайте. Ссылка персональная — не пересылайте её другим:", reply_markup=await get_cabinet_markup_async(
+        int(msg.from_user.id), user, msg.from_user.username, msg.from_user.full_name
+    ))
+
+@dp.message(lambda m: m.from_user and m.from_user.id in config.ADMIN_IDS and m.text and "Администратора" in m.text)
+@dp.message(Command("admin"), F.from_user.id.in_(config.ADMIN_IDS))
+async def cmd_admin_kb(msg: Message, state: FSMContext):
+    if msg.from_user.id in config.ADMIN_IDS:
+        if await state.get_state() == FSMStates.wait_for_manual_username.state:
+            await msg.answer("Выдача отменена.", reply_markup=ReplyKeyboardRemove())
+        await state.clear()
+        festive = bool(new_year_greeting())
+        await msg.answer(
+            admin_menu_text(festive=festive),
+            parse_mode="HTML",
+            reply_markup=get_admin_menu(festive=festive),
+        )
+
+@dp.message(lambda m: m.from_user and m.from_user.id in config.ADMIN_IDS and m.text and "Синхронизация" in m.text)
+async def cmd_sync_button(msg: Message, state: FSMContext):
+    if msg.from_user.id not in config.ADMIN_IDS:
+        return
+    await clear_admin_form(msg, state)
+    await run_admin_sync(msg)
+
+@dp.message(lambda m: m.from_user and m.from_user.id in config.ADMIN_IDS and m.text and "Управление" in m.text)
+async def crm_main(msg: Message, state: FSMContext):
+    if msg.from_user.id not in config.ADMIN_IDS:
+        return
+    await clear_admin_form(msg, state)
+    await send_crm_list(msg)
+
+@dp.message(lambda m: m.text and "Выйти" in m.text)
+async def back_to_user_menu(msg: Message, state: FSMContext):
+    await clear_admin_form(msg, state)
+    await send_home(
+        msg,
+        msg.from_user.id,
+        msg.from_user.username,
+        msg.from_user.full_name,
+    )
+
+@dp.message(lambda m: m.from_user and m.from_user.id in config.ADMIN_IDS and m.text and "Подписки и уведомления" in m.text)
+async def admin_subscriptions_report(msg: Message, state: FSMContext):
+    if msg.from_user.id not in config.ADMIN_IDS:
+        return
+    await clear_admin_form(msg, state)
+    await send_subscription_report(msg)
+
+
+@dp.message(lambda m: m.from_user and m.from_user.id in config.ADMIN_IDS and m.text and "Рассылка" in m.text)
+async def broad_start(msg: Message, state: FSMContext):
+    if msg.from_user.id in config.ADMIN_IDS:
+        await prompt_admin_broadcast(msg, state)
+
+
+@dp.message(lambda m: m.from_user and m.from_user.id in config.ADMIN_IDS and m.text and "вручную" in m.text)
+async def manual_grant_start(msg: Message, state: FSMContext):
+    if msg.from_user.id in config.ADMIN_IDS:
+        await prompt_admin_grant(msg, state)
+
+
 @dp.message(lambda m: m.text and ("Моя подписка" in m.text or "Статистика" in m.text))
-async def user_stats(msg: Message):
+async def user_stats(msg: Message, state: FSMContext):
+    await clear_admin_form(msg, state)
     await send_user_stats(
         msg,
         msg.from_user.id,
@@ -2049,16 +2246,29 @@ def receipt_ocr_options(minimum_amount: float | None = None) -> dict:
     }
 
 
-def mark_receipt_error(payment_id: int, error: Exception) -> None:
+def mark_receipt_error(payment_id: int) -> None:
     conn = database_adapter.connect(config.DB_PATH)
     try:
         conn.execute(
-            "UPDATE payments SET ocr_status='error',last_error=? WHERE id=?",
-            (f"OCR: {str(error)[:900]}", int(payment_id)),
+            """UPDATE payments SET ocr_status='error', last_error=CONCAT_WS(' ', NULLIF(last_error,''), CAST(? AS TEXT))
+               WHERE id=? AND COALESCE(status,'pending')='pending' AND ocr_status='checking'""",
+            ("Чек не удалось загрузить или проверить. Сверьте поступление вручную.", int(payment_id)),
         )
         conn.commit()
     finally:
         conn.close()
+
+
+async def notify_payment_payer(payer_id: int | None, owner_id: int, payment_id: int, approved: bool) -> None:
+    if not payer_id or int(payer_id) <= 0 or int(payer_id) == int(owner_id):
+        return
+    text = (f"✅ Ваш платёж №{payment_id} подтверждён." if approved else
+            f"❌ Чек №{payment_id} отклонён. Если перевод прошёл, обратитесь в поддержку.")
+    try:
+        with message_journal.service_message():
+            await bot.send_message(chat_id=int(payer_id), text=text)
+    except Exception as error:
+        logger.warning("Не доставлено уведомление плательщику по чеку %s (%s)", payment_id, type(error).__name__)
 
 
 async def send_subscription_activated(user_id: int, subscription) -> str:
@@ -2191,18 +2401,25 @@ async def process_receipt_photo(msg: Message, state: FSMContext, purchase_data: 
         )
         return
 
+    ocr_enabled = bool(getattr(config, "RECEIPT_OCR_ENABLED", True))
     payment_id, created, review_reason = await asyncio.to_thread(
         record_quoted_receipt_sync, payer_id, purchase_token, msg.from_user.username or "",
-        file_id, needs_manual_review, config.DB_PATH,
+        file_id, needs_manual_review, config.DB_PATH, ocr_required=ocr_enabled,
     )
     if not created:
         if payment_id:
-            await msg.answer("ℹ️ Заявка на оплату уже принята. Дождитесь результата проверки.")
+            await msg.answer(review_reason or "ℹ️ Заявка на оплату уже принята. Дождитесь результата проверки.")
         else:
             await msg.answer("Реквизиты больше не действуют. Если перевод уже сделан, обратитесь к администратору с чеком.")
         return
 
     needs_manual_review = bool(review_reason)
+
+    async def finish_receipt_wait() -> None:
+        current_quote = await asyncio.to_thread(get_purchase_quote_sync, payer_id, config.DB_PATH)
+        if ((current_quote or {}).get("purchase_token") == purchase_token
+                and await state.get_state() == FSMStates.wait_for_receipt.state):
+            await state.clear()
 
     # Admin browser/PWA notification for every newly submitted payment.
     # Telegram receipt delivery remains unchanged and is handled below.
@@ -2225,7 +2442,6 @@ async def process_receipt_photo(msg: Message, state: FSMContext, purchase_data: 
 
     analysis: ReceiptAnalysis | None = None
     approval = None
-    ocr_enabled = bool(getattr(config, "RECEIPT_OCR_ENABLED", True))
     if ocr_enabled:
         try:
             content, _media_type, _filename = await asyncio.to_thread(
@@ -2241,6 +2457,11 @@ async def process_receipt_photo(msg: Message, state: FSMContext, purchase_data: 
                 content,
                 **receipt_ocr_options(expected_amount),
             )
+            if analysis.status == "ignored":
+                # A moderator already closed the receipt or took over a stale OCR job.
+                # Do not recreate actionable buttons or report a stale decision.
+                await finish_receipt_wait()
+                return
             if analysis.passed and not needs_manual_review and bool(getattr(config, "RECEIPT_AUTO_APPROVE", True)):
                 approval = await asyncio.to_thread(
                     approve_payment_sync,
@@ -2250,12 +2471,19 @@ async def process_receipt_photo(msg: Message, state: FSMContext, purchase_data: 
                     config.DB_PATH,
                 )
         except Exception as error:
-            logger.exception("Ошибка автоматического распознавания чека %s", payment_id)
-            await asyncio.to_thread(mark_receipt_error, payment_id, error)
+            # Media transport exceptions may contain a private download URL.
+            logger.warning("Ошибка обработки чека %s (%s)", payment_id, type(error).__name__)
+            if analysis is None:
+                await asyncio.to_thread(mark_receipt_error, payment_id)
 
     automatically_approved = bool(approval and approval.success and not approval.already_processed and approval.subscription)
+    if approval and approval.success and approval.already_processed:
+        await finish_receipt_wait()
+        return
     if automatically_approved:
         subscription = approval.subscription
+        if int(subscription.tg_id) != payer_id:
+            await send_subscription_activated(int(subscription.tg_id), subscription)
         await send_referral_reward_notification(approval.referral)
         expiry_date = format_subscription_expiry(subscription.expiry_time)
         action = "активирована" if subscription.created else "продлена"
@@ -2289,7 +2517,7 @@ async def process_receipt_photo(msg: Message, state: FSMContext, purchase_data: 
         if approval and not approval.success:
             user_info += "\n\n⚠ Совпадения найдены, но активация не выполнена: " + html.escape(approval.message)
         keyboard = InlineKeyboardBuilder()
-        if not needs_manual_review:
+        if not needs_manual_review and not (analysis and analysis.status == "duplicate"):
             keyboard.button(text="Подтвердить оплату", style="success", callback_data=f"approve_{msg.from_user.id}_{payment_id}")
         keyboard.button(text="Отклонить чек", style="danger", callback_data=f"decline_{msg.from_user.id}_{payment_id}")
         keyboard.adjust(1)
@@ -2310,9 +2538,7 @@ async def process_receipt_photo(msg: Message, state: FSMContext, purchase_data: 
     await msg.answer(user_reply, reply_markup=await get_user_menu_async(
         msg.from_user.id, username=msg.from_user.username, display_name=msg.from_user.full_name
     ), parse_mode="HTML")
-    current_quote = await asyncio.to_thread(get_purchase_quote_sync, payer_id, config.DB_PATH)
-    if (current_quote or {}).get("purchase_token") == purchase_token and await state.get_state() == FSMStates.wait_for_receipt.state:
-        await state.clear()
+    await finish_receipt_wait()
 
 @dp.message(lambda m: m.text and "Связь" in m.text)
 async def support_request(msg: Message, state: FSMContext):
@@ -2402,7 +2628,9 @@ async def send_crm_list(message: Message, page_no: int = 1, edit: bool = False) 
         return
     has_next = len(rows) > page_size
     rows = rows[:page_size]
-    family_profiles = await asyncio.to_thread(billing.family_profile_map, config.DB_PATH)
+    family_profiles = await asyncio.to_thread(
+        billing.family_profile_map, config.DB_PATH, telegram_ids=[int(row[0]) for row in rows]
+    )
     builder = InlineKeyboardBuilder()
     for tg_id, username, display_name, enabled, expiry, uuid_value, email, sub_id, registration, notes in rows:
         account = {
@@ -2423,11 +2651,12 @@ async def send_crm_list(message: Message, page_no: int = 1, edit: bool = False) 
         label = billing.telegram_identity_label(int(tg_id), account["username"], account["display_name"], str(notes or ""))
         builder.button(text=f"{icon} {label} · {state}"[:48], callback_data=f"crmv_{tg_id}")
     if page_no > 1:
-        builder.button(text="← Предыдущая страница", callback_data=f"crm_page:{page_no - 1}")
+        builder.button(text="← Назад", callback_data=f"crm_page:{page_no - 1}")
     if has_next:
-        builder.button(text="Следующая страница →", callback_data=f"crm_page:{page_no + 1}")
+        builder.button(text="Далее →", callback_data=f"crm_page:{page_no + 1}")
     builder.button(text="← Админ-меню", callback_data="menu:admin")
-    builder.adjust(1)
+    paging = int(page_no > 1) + int(has_next)
+    builder.adjust(*([1] * len(rows)), *([paging] if paging else []), 1)
     text = f"<b>👥 Пользователи · страница {page_no}</b>\n\nПоказано: {len(rows)}. Нажмите на пользователя, чтобы открыть карточку."
     if edit and hasattr(message, 'edit_text'):
         try:
@@ -2763,7 +2992,7 @@ async def run_admin_backup(message: Message) -> None:
         )
     except Exception as error:  # noqa: BLE001
         logger.exception("Ошибка запуска ручной резервной копии")
-        await message.answer(f"❌ Не удалось запустить резервную копию: {html.escape(str(error))}", parse_mode="HTML")
+        await message.answer("Не удалось запустить резервную копию. Проверьте журнал службы.", reply_markup=get_admin_menu())
 
 
 @dp.callback_query(F.data.startswith("admin:"))
@@ -2817,48 +3046,20 @@ async def dynamic_admin_menu(call: CallbackQuery, state: FSMContext):
     elif action == "backup":
         await run_admin_backup(call.message)
     elif action == "broadcast":
-        await state.set_state(FSMStates.wait_for_broadcast_msg)
-        builder = InlineKeyboardBuilder()
-        builder.button(text="❌ Отмена", callback_data="admin:cancel")
-        await call.message.answer(
-            "📢 Отправьте текст, фото, документ или видео для рассылки всем пользователям.",
-            reply_markup=builder.as_markup(),
-        )
+        await prompt_admin_broadcast(call.message, state)
     elif action == "grant":
-        await state.set_state(FSMStates.wait_for_manual_username)
-        keyboard = ReplyKeyboardMarkup(
-            keyboard=[[
-                KeyboardButton(
-                    text="🔎 Выбрать пользователя в Telegram",
-                    request_users=KeyboardButtonRequestUsers(
-                        request_id=MANUAL_USER_REQUEST_ID,
-                        user_is_bot=False,
-                        max_quantity=1,
-                        request_name=True,
-                        request_username=True,
-                    ),
-                )
-            ]],
-            resize_keyboard=True,
-            one_time_keyboard=True,
-        )
-        await call.message.answer(
-            "👤 Введите имя пользователя. Telegram ID указывать необязательно.\n"
-            "Примеры: <code>ivan</code> или <code>123456789 ivan</code>.\n\n"
-            "Либо нажмите кнопку ниже и выберите человека прямо из Telegram —\n"
-            "в этом случае Telegram передаст боту настоящий ID автоматически.",
-            parse_mode="HTML",
-            reply_markup=keyboard,
-        )
+        await prompt_admin_grant(call.message, state)
     elif action == "cancel":
+        if (
+            await state.get_state() != FSMStates.wait_for_broadcast_msg.state
+            or (await state.get_data()).get("broadcast_prompt") != call.message.message_id
+        ):
+            await call.message.answer("Эта кнопка устарела. Для отмены текущего действия нажмите /cancel.")
+            return
         await state.clear()
-        await call.message.answer("Действие отменено.", reply_markup=get_admin_menu())
-
-@dp.message(lambda m: m.text and "Синхронизация" in m.text)
-async def cmd_sync_button(msg: Message):
-    if msg.from_user.id not in config.ADMIN_IDS:
-        return
-    await run_admin_sync(msg)
+        await call.message.answer("Рассылка отменена.", reply_markup=get_admin_menu())
+    else:
+        await call.message.answer("Эта кнопка устарела. Выберите раздел.", reply_markup=get_admin_menu())
 
 @dp.callback_query(F.data.startswith("approve_"))
 async def handle_pay_approve_callback(call: CallbackQuery):
@@ -2899,6 +3100,7 @@ async def handle_pay_approve_callback(call: CallbackQuery):
         user_id = int(subscription.tg_id)
         action = "активирована" if subscription.created else "продлена"
         expiry_date = await send_subscription_activated(user_id, subscription)
+        await notify_payment_payer(getattr(result, "payer_tg_id", None), user_id, payment_id, True)
         await send_referral_reward_notification(result.referral)
         await asyncio.to_thread(
             user_events.safe_record_event,
@@ -2940,7 +3142,11 @@ async def handle_pay_decline_callback(call: CallbackQuery):
             str(call.from_user.id),
             config.DB_PATH,
         )
+        if payment.get("already_processed"):
+            await call.message.answer("ℹ️ Этот чек уже отклонён.")
+            return
         user_id = int(payment["tg_id"])
+        await notify_payment_payer(payment.get("payer_tg_id"), user_id, payment_id, False)
         await asyncio.to_thread(
             user_events.safe_record_event,
             user_id,
@@ -2961,31 +3167,101 @@ async def handle_pay_decline_callback(call: CallbackQuery):
     except Exception as error:
         await call.message.answer(f"❌ Не удалось отклонить чек: {error}")
 
-@dp.message(lambda m: m.text and "Рассылка" in m.text)
-async def broad_start(msg: Message, state: FSMContext):
-    if msg.from_user.id not in config.ADMIN_IDS:
-        return
-    builder = InlineKeyboardBuilder()
-    builder.button(text="❌ Отмена", callback_data="admin:cancel")
-    await msg.answer(
-        "📢 Отправьте текст, фото, документ или видео для массовой рассылки всем пользователям:",
-        reply_markup=builder.as_markup(),
-    )
-    await state.set_state(FSMStates.wait_for_broadcast_msg)
+@dp.message(FSMStates.confirm_broadcast, F.text.startswith("/"))
+@dp.message(FSMStates.wait_for_broadcast_msg, F.text.startswith("/"))
+@dp.message(FSMStates.wait_for_manual_username, F.text.startswith("/"))
+async def unknown_admin_command(msg: Message, state: FSMContext):
+    await state.clear()
+    if msg.from_user.id in config.ADMIN_IDS:
+        await msg.answer("Команда не распознана. Действие отменено. Откройте /admin.",
+                         reply_markup=ReplyKeyboardRemove())
+
+
+# Only the in-process MemoryStorage holds this per-user, per-chat draft.
+_broadcast_claim_lock = asyncio.Lock()
+
 
 @dp.message(FSMStates.wait_for_broadcast_msg)
-async def broad_proc(msg: Message, state: FSMContext):
+@dp.message(FSMStates.confirm_broadcast)
+async def prepare_broadcast(msg: Message, state: FSMContext):
     if msg.from_user.id not in config.ADMIN_IDS:
         await state.clear()
         return
-    if msg.text == "❌ Отмена рассылки":
-        await state.clear()
-        return await msg.answer("❌ Рассылка успешно отменена.", reply_markup=get_admin_menu())
-    await state.clear()
+    if msg.photo:
+        kind, file_id = "photo", msg.photo[-1].file_id
+    elif msg.document:
+        kind, file_id = "document", msg.document.file_id
+    elif msg.video:
+        kind, file_id = "video", msg.video.file_id
+    elif msg.text:
+        kind, file_id = "text", None
+    else:
+        await msg.answer("Пришлите текст, фото, видео или документ. Для отмены нажмите /cancel.")
+        return
+    body = msg.caption if file_id else msg.text
+    token = secrets.token_urlsafe(12)
+    draft = dict(token=token, actor=msg.from_user.id, chat=msg.chat.id, kind=kind,
+                 file_id=file_id, body=body, expires=time.monotonic() + 600)
+    async with _broadcast_claim_lock:
+        if await state.get_state() not in {FSMStates.wait_for_broadcast_msg.state, FSMStates.confirm_broadcast.state}:
+            return
+        await state.set_data({"broadcast_draft": draft})
+        await state.set_state(FSMStates.confirm_broadcast)
+    builder = InlineKeyboardBuilder()
+    builder.button(text="Отменить", callback_data=f"broadcast:cancel:{token}")
+    builder.button(text="Отправить всем", callback_data=f"broadcast:send:{token}", style="primary")
+    builder.adjust(2)
+    sample = (body or "")[:360]
+    if len(body or "") > len(sample):
+        sample += "…"
+    label = {"photo": "Фото", "video": "Видео", "document": "Документ", "text": "Текст"}[kind]
+    preview = f"<b>Черновик рассылки · {label}</b>\n"
+    if sample:
+        preview += "\n" + html.escape(sample) + "\n"
+    preview += (
+        "\nПолучатели — все доступные пользователи рассылки. Пока никому не отправлено.\n"
+        "Подтвердите в течение 10 минут или пришлите новое сообщение взамен."
+    )
+    with message_journal.suppress():
+        await msg.reply(preview, parse_mode="HTML", reply_markup=builder.as_markup(),
+                        disable_web_page_preview=True)
+
+
+@dp.callback_query(F.data.startswith("broadcast:"))
+async def broad_proc(call: CallbackQuery, state: FSMContext):
+    if call.from_user.id not in config.ADMIN_IDS or not call.message:
+        await safe_callback_answer(call, "Недостаточно прав", show_alert=True)
+        return
+    msg = call.message
+    match = re.fullmatch(r"broadcast:(send|cancel):([A-Za-z0-9_-]{16})", call.data or "")
+    # Consume before acknowledging or fetching recipients. Never hold the lock over network I/O.
+    async with _broadcast_claim_lock:
+        draft = (await state.get_data()).get("broadcast_draft") or {}
+        valid = (
+            match and await state.get_state() == FSMStates.confirm_broadcast.state
+            and draft.get("actor") == call.from_user.id and draft.get("chat") == msg.chat.id
+            and secrets.compare_digest(match[2], draft.get("token", ""))
+        )
+        if valid:
+            await state.clear()
+    if not valid or time.monotonic() >= draft["expires"]:
+        await safe_callback_answer(call, "Черновик закрыт или устарел. Откройте /admin.", show_alert=True)
+        return
+    if not await safe_callback_answer(call):
+        await msg.edit_text("Подтверждение не получено. Ничего не отправлено.", reply_markup=get_admin_menu())
+        return
+    if match[1] == "cancel":
+        await msg.edit_text("Рассылка отменена. Ничего не отправлено.", reply_markup=get_admin_menu())
+        return
     # Reuse the same recipient policy as the web-panel broadcast path: active
     # PIN status, reachable Telegram chats, and valid family-profile members.
-    users = await asyncio.to_thread(broadcast_manager._recipients)
-    await msg.answer(f"🚀 Запуск рассылки по базе из {len(users)} записей...")
+    try:
+        users = await asyncio.to_thread(broadcast_manager._recipients)
+        await msg.edit_text(f"Рассылка запущена. Получателей — {len(users)}.")
+    except Exception:
+        logger.exception("Не удалось запустить рассылку из Telegram")
+        await msg.answer("Рассылка не запущена. Создайте новый черновик.", reply_markup=get_admin_menu())
+        return
     cnt = 0
     failed = 0
     for row in users:
@@ -2994,14 +3270,14 @@ async def broad_proc(msg: Message, state: FSMContext):
             if target_id <= 0:
                 continue
             with message_journal.service_message():
-                if msg.photo:
-                    result = await bot.send_photo(chat_id=target_id, photo=msg.photo[-1].file_id, caption=msg.caption)
-                elif msg.document:
-                    result = await bot.send_document(chat_id=target_id, document=msg.document.file_id, caption=msg.caption)
-                elif msg.video:
-                    result = await bot.send_video(chat_id=target_id, video=msg.video.file_id, caption=msg.caption)
+                if draft["kind"] == "photo":
+                    result = await bot.send_photo(chat_id=target_id, photo=draft["file_id"], caption=draft["body"])
+                elif draft["kind"] == "document":
+                    result = await bot.send_document(chat_id=target_id, document=draft["file_id"], caption=draft["body"])
+                elif draft["kind"] == "video":
+                    result = await bot.send_video(chat_id=target_id, video=draft["file_id"], caption=draft["body"])
                 else:
-                    result = await bot.send_message(chat_id=target_id, text=msg.text)
+                    result = await bot.send_message(chat_id=target_id, text=draft["body"])
             if result is None:
                 failed += 1
             else:
@@ -3012,12 +3288,12 @@ async def broad_proc(msg: Message, state: FSMContext):
             logger.debug("Рассылка пользователю %s не доставлена: %s", row.get("tg_id"), error)
     await asyncio.to_thread(
         user_events.safe_record_event,
-        msg.from_user.id,
-        username=msg.from_user.username,
+        call.from_user.id,
+        username=call.from_user.username,
         direction="system",
         event_type="broadcast_completed",
         text=f"Рассылка завершена: доставлено {cnt}, ошибок {failed}",
-        actor=f"admin:{msg.from_user.id}",
+        actor=f"admin:{call.from_user.id}",
         metadata={"delivered": cnt, "failed": failed, "total": len(users)},
         db_path=config.DB_PATH,
     )
@@ -3025,12 +3301,6 @@ async def broad_proc(msg: Message, state: FSMContext):
         f"☑ Рассылка завершена. Доставлено: {cnt}; ошибок: {failed}.",
         reply_markup=get_admin_menu(),
     )
-
-@dp.message(lambda m: m.text and "Управление" in m.text)
-async def crm_main(msg: Message):
-    if msg.from_user.id not in config.ADMIN_IDS:
-        return
-    await send_crm_list(msg)
 
 @dp.callback_query(F.data.startswith("crm_page:"))
 async def crm_page_callback(call: CallbackQuery):
@@ -3056,12 +3326,16 @@ async def crmview_card(call: CallbackQuery):
     await safe_callback_answer(call)
     tg_id = int(call.data.split("_")[-1])
     u = await asyncio.to_thread(db_get_user, tg_id)
-    if not u: return
+    if not u:
+        await call.message.answer("Пользователь не найден.", reply_markup=get_admin_menu())
+        return
     builder = InlineKeyboardBuilder()
-    builder.button(text=f"➕ Продлить на {SUBSCRIPTION_DAYS} дн.", callback_data=f"crmmod_{SUBSCRIPTION_DAYS}_{tg_id}")
-    builder.button(text=f"➖ Сократить на {SUBSCRIPTION_DAYS} дн.", callback_data=f"crmmod_-{SUBSCRIPTION_DAYS}_{tg_id}")
+    builder.button(text=f"+{SUBSCRIPTION_DAYS} дн. · продлить", callback_data=f"crmmod_{SUBSCRIPTION_DAYS}_{tg_id}")
+    builder.button(text=f"−{SUBSCRIPTION_DAYS} дн. · сократить", callback_data=f"crmmod_-{SUBSCRIPTION_DAYS}_{tg_id}")
     builder.button(text="🗑 Удалить пользователя", callback_data=f"crmdel_{tg_id}")
-    builder.adjust(2, 1)
+    builder.button(text="← Пользователи", callback_data="admin:users")
+    builder.button(text="Админ-меню", callback_data="menu:admin")
+    builder.adjust(2, 1, 2)
     date_str = billing.subscription_label(u)
     if billing.has_subscription(u) and int(u.get("expiry_time") or 0) > 0:
         date_str += " · " + format_subscription_expiry(u["expiry_time"])
@@ -3081,8 +3355,10 @@ async def crm_mod_proc(call: CallbackQuery):
     days = int(parts[1])
     tg_id = int(parts[-1])
     u = await asyncio.to_thread(db_get_user, tg_id)
-    if not u: return
-    
+    if not u:
+        await call.message.answer("Пользователь не найден.", reply_markup=get_admin_menu())
+        return
+
     panel_client = await update_client_in_panel(
         u["email"], u["uuid"], u["sub_id"], days, tg_id=tg_id
     )
@@ -3177,68 +3453,6 @@ async def crm_delete_proc(call: CallbackQuery):
         return
     await call.message.answer("🗑 Пользователь удалён из базы бота и 3x-ui. История сохранена.", reply_markup=get_admin_menu())
     await call.message.delete()
-
-@dp.message(Command("backup"))
-async def cmd_backup(msg: Message):
-    if msg.from_user.id not in config.ADMIN_IDS:
-        return
-    await run_admin_backup(msg)
-
-
-@dp.message(Command("cabinet"))
-async def cmd_cabinet(msg: Message):
-    if not get_cabinet_url() or not bool(getattr(config, "CABINET_ENABLED", True)):
-        await msg.answer("❌ Личный кабинет сейчас недоступен.")
-        return
-    user = await resolve_user(msg.from_user.id, msg.from_user.username)
-    if not user:
-        await msg.answer("❌ Личный кабинет доступен только пользователям с оформленной подпиской.")
-        return
-    await msg.answer("👤 Откройте личный кабинет на сайте. Ссылка персональная — не пересылайте её другим:", reply_markup=await get_cabinet_markup_async(
-        int(msg.from_user.id), user, msg.from_user.username, msg.from_user.full_name
-    ))
-
-@dp.message(lambda m: m.text and "Администратора" in m.text)
-@dp.message(Command("admin"))
-async def cmd_admin_kb(msg: Message, state: FSMContext):
-    await state.clear()
-    if msg.from_user.id in config.ADMIN_IDS:
-        await msg.answer(
-            admin_menu_text(),
-            parse_mode="HTML",
-            reply_markup=get_admin_menu(),
-        )
-
-@dp.message(lambda m: m.text and "вручную" in m.text)
-async def manual_grant_start(msg: Message, state: FSMContext):
-    if msg.from_user.id not in config.ADMIN_IDS: return
-    keyboard = ReplyKeyboardMarkup(
-        keyboard=[[
-            KeyboardButton(
-                text="🔎 Выбрать пользователя в Telegram",
-                request_users=KeyboardButtonRequestUsers(
-                    request_id=MANUAL_USER_REQUEST_ID,
-                    user_is_bot=False,
-                    max_quantity=1,
-                    request_name=True,
-                    request_username=True,
-                ),
-            )
-        ]],
-        resize_keyboard=True,
-        one_time_keyboard=True,
-    )
-    await msg.answer(
-        "👤 Введите данные пользователя.\n\n"
-        "С Telegram: <code>123456789 ivan</code>\n"
-        "Без Telegram: <code>ivan</code> — только имя, без ID\n\n"
-        "Или выберите человека кнопкой ниже — Telegram передаст настоящий ID автоматически.\n\n"
-        "Для пользователя без Telegram доступ создаётся локально, "
-        "а введённый ник станет именем клиента в 3x-ui.",
-        parse_mode="HTML",
-        reply_markup=keyboard,
-    )
-    await state.set_state(FSMStates.wait_for_manual_username)
 
 @dp.message(F.users_shared, FSMStates.wait_for_manual_username)
 async def manual_grant_from_shared_user(msg: Message, state: FSMContext):
@@ -3388,21 +3602,6 @@ async def manual_grant_process(msg: Message, state: FSMContext):
         parse_mode="HTML",
         reply_markup=get_admin_menu(),
     )
-
-@dp.message(lambda m: m.text and "Выйти" in m.text)
-async def back_to_user_menu(msg: Message):
-    await send_home(
-        msg,
-        msg.from_user.id,
-        msg.from_user.username,
-        msg.from_user.full_name,
-    )
-
-@dp.message(lambda m: m.text and "Подписки и уведомления" in m.text)
-async def admin_subscriptions_report(msg: Message):
-    if msg.from_user.id not in config.ADMIN_IDS:
-        return
-    await send_subscription_report(msg)
 
 async def main():
     global bot

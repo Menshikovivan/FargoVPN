@@ -59,6 +59,7 @@ class PaymentApprovalResult:
     already_processed: bool = False
     referral: dict[str, Any] | None = None
     purchased_days: int | None = None
+    payer_tg_id: int | None = None
 
 
 PaymentPanelCheckpoint = Callable[[str, str, int, bool, tuple[int, ...]], None]
@@ -220,7 +221,14 @@ def _upsert_user(
                 remote_comment=excluded.remote_comment,
                 last_online=excluded.last_online,
                 last_sync_at=excluded.last_sync_at,
-                last_reminder_days=-1
+                last_reminder_days=CASE
+                    WHEN users.expiry_time=excluded.expiry_time AND (
+                        (excluded.uuid<>'' AND LOWER(users.uuid)=LOWER(excluded.uuid))
+                        OR (excluded.uuid='' AND COALESCE(users.uuid,'')=''
+                            AND LOWER(users.email)=LOWER(excluded.email))
+                    ) THEN users.last_reminder_days
+                    ELSE -1
+                END
             """,
             (int(tg_id), stored_username, uuid_value, email, expiry, enable, sub_id, panel_comment, now_text, now_text),
         )
@@ -267,7 +275,35 @@ def recover_user_identity_sync(
             local["username"] = display_name
         return local
 
-    email = str(candidate.get("email") or "")
+    def safe_to_refresh(item: dict[str, Any]) -> bool:
+        # Compact clients/list may omit credentials. Leave partial rows to
+        # snapshot sync rather than erasing a known key or guessing a binding.
+        from services.xui_api import _client_field_present
+
+        owner = int(item.get("tg_id") or 0)
+        if owner > 0 and owner != tg_id:
+            return False
+        if not str(item.get("email") or "").strip() or int(item.get("expiry_time") or 0) < 0:
+            return False
+        old = local or {}
+        raw = item.get("raw") or {}
+        for field, column, source in (
+            ("uuid", "uuid", "uuid"),
+            ("sub_id", "sub_id", "subId"),
+            ("comment", "remote_comment", "comment"),
+        ):
+            if old.get(column) and not item.get(field) and not _client_field_present(raw, source):
+                return False
+        if owner != tg_id:
+            if old.get("uuid") and str(old["uuid"]).lower() != str(item.get("uuid") or "").lower():
+                return False
+            if not old.get("uuid") and old.get("sub_id") and old["sub_id"] != item.get("sub_id"):
+                return False
+        return True
+
+    if not safe_to_refresh(candidate):
+        return local
+    email = str(candidate["email"])
     if int(candidate.get("tg_id") or 0) != tg_id:
         try:
             candidate = bind_client_tg_id_sync(email, tg_id)
@@ -277,8 +313,9 @@ def recover_user_identity_sync(
             logger.warning("Не удалось записать tgId=%s в 3x-ui для %s: %s", tg_id, email, error)
             candidate = dict(candidate)
             candidate["tg_id"] = tg_id
-    _upsert_user(tg_id, display_name, candidate, db_path)
-    return get_user_by_tg_id(tg_id, db_path)
+        if not safe_to_refresh(candidate) or str(candidate["email"]).lower() != email.lower():
+            return local
+    return _upsert_user(tg_id, display_name, candidate, db_path)
 
 
 def _candidate_for_subscription(
@@ -673,6 +710,18 @@ def import_local_users_to_3xui_sync(db_path: str | Path | None = None) -> dict[s
             result["errors"].append({"tg_id": tg_id, "username": username, "error": str(error)[:500]})
     return result
 
+def release_stale_ocr_sync(payment_id: int, db_path: str | Path | None = None) -> bool:
+    """Explicitly recover an abandoned OCR job, without granting any access."""
+    with _connect(db_path) as connection:
+        result = connection.execute(
+            """UPDATE payments SET ocr_status='error', last_error=CONCAT_WS(' ', NULLIF(last_error,''), CAST(? AS TEXT))
+               WHERE id=? AND COALESCE(status,'pending')='pending' AND ocr_status='checking'
+                 AND CAST(created_at AS timestamptz) <= CURRENT_TIMESTAMP - INTERVAL '15 minutes'""",
+            ("Автопроверка не завершилась за 15 минут. Сверьте поступление вручную.", int(payment_id)),
+        )
+        return result.rowcount == 1
+
+
 def approve_payment_sync(
     payment_id: int,
     processed_by: str,
@@ -684,7 +733,7 @@ def approve_payment_sync(
     """Atomically claim a receipt and activate it exactly once per claim.
 
     PostgreSQL does not implement SQLite's ``BEGIN IMMEDIATE`` semantics.  The
-    conditional UPDATE is therefore the lock: only one process can move the
+    row lock stabilizes OCR evidence until the conditional UPDATE moves the
     row from ``pending`` to ``processing``.  An ambiguous 3x-ui failure leaves
     the payment in ``processing`` for explicit operator reconciliation instead
     of silently returning it to ``pending`` and risking a second extension.
@@ -692,9 +741,20 @@ def approve_payment_sync(
     payment_id = int(payment_id)
     claim_id = f"{str(processed_by)[:120]}:{secrets.token_hex(12)}"
     with _connect(db_path) as connection:
-        pending = connection.execute("SELECT * FROM payments WHERE id=?", (payment_id,)).fetchone()
-        if pending and str(dict(pending).get("status") or "pending") == "pending":
-            saved_quote = dict(pending)
+        pending = connection.execute("SELECT * FROM payments WHERE id=? FOR UPDATE", (payment_id,)).fetchone()
+        if not pending:
+            return PaymentApprovalResult(False, "Платёж не найден")
+        saved_quote = dict(pending)
+        if str(saved_quote.get("status") or "pending") == "pending":
+            ocr_status = str(saved_quote.get("ocr_status") or "not_checked")
+            if ocr_status == "checking":
+                return PaymentApprovalResult(False, "Проверка чека ещё идёт. Дождитесь результата.")
+            if ocr_status == "duplicate":
+                return PaymentApprovalResult(False, "Этот чек уже использован. Повторная активация запрещена.")
+            if ocr_status not in {"not_checked", "passed", "manual", "error"}:
+                return PaymentApprovalResult(False, "Неизвестный статус проверки. Подтверждение остановлено.")
+            if str(processed_by).startswith("ocr:") and (ocr_status != "passed" or not saved_quote.get("receipt_sha256")):
+                return PaymentApprovalResult(False, "Автопроверка не пройдена. Нужна ручная сверка.")
             quoted_owner = int(saved_quote["tg_id"])
             connection.execute("SELECT pg_advisory_xact_lock(495, hashtext(?))", (str(quoted_owner),))
             # Registered shells may join a family after submitting a receipt.
@@ -724,9 +784,21 @@ def approve_payment_sync(
                 return PaymentApprovalResult(False, message)
             from types import SimpleNamespace
             from services.receipt_ocr import find_duplicate_receipt, lock_receipt_fingerprints
-            saved = dict(pending)
-            if saved.get("ocr_status") == "duplicate":
-                return PaymentApprovalResult(False, "Этот чек уже использован; требуется другой чек или ручная сверка")
+            saved = saved_quote
+            # Even without OCR (disabled or failed download), never grant the
+            # same Telegram file twice, including submissions from different profiles.
+            file_id = str(saved.get("telegram_file_id") or "")
+            if file_id:
+                connection.execute("SELECT pg_advisory_xact_lock(497, hashtext(?))", (file_id,))
+                used = connection.execute(
+                    """SELECT id FROM payments WHERE id<>? AND telegram_file_id=?
+                       AND (status IN ('processing','approved') OR
+                            (id<? AND status='declined' AND COALESCE(ocr_status,'')<>'duplicate'))
+                       ORDER BY id LIMIT 1""",
+                    (payment_id, file_id, payment_id),
+                ).fetchone()
+                if used:
+                    return PaymentApprovalResult(False, f"Чек уже использован в платеже #{used[0]}. Повторная активация запрещена.")
             identity = SimpleNamespace(file_sha256=str(saved.get("receipt_sha256") or ""),
                                        text_sha256=str(saved.get("receipt_text_sha256") or ""),
                                        perceptual_hash=str(saved.get("receipt_phash") or ""),
@@ -742,6 +814,7 @@ def approve_payment_sync(
                SET status='processing',processed_at=CURRENT_TIMESTAMP,
                    processed_by=?,last_error=NULL,activation_claim_v2=1,activation_plan=NULL
              WHERE id=? AND (status='pending' OR status IS NULL)
+               AND COALESCE(ocr_status, 'not_checked') NOT IN ('checking', 'duplicate')
          RETURNING *
             """,
             (claim_id, payment_id),
@@ -764,7 +837,7 @@ def approve_payment_sync(
                 "Проверьте запись в разделе оплат веб-панели.",
             )
         elif status == "declined":
-            return PaymentApprovalResult(False, "Платёж уже отклонён; создайте новую заявку или верните статус в ожидание")
+            return PaymentApprovalResult(False, "Платёж уже отклонён. Если перевод поступил, сверьте чек и выданный срок вручную.")
         elif status == "pending":
             logger.error("Payment %s remains pending after conditional claim returned no row; check database triggers, row security and database connection", payment_id)
             return PaymentApprovalResult(False, "Не удалось захватить ожидающий платёж. Проверьте журналы PostgreSQL, триггеры и права на таблицу payments; повторная активация не выполнялась")
@@ -781,6 +854,7 @@ def approve_payment_sync(
             already_processed=True,
             referral=referral_result,
             purchased_days=int(payment.get("purchased_days") or days),
+            payer_tg_id=payment.get("payer_tg_id"),
         )
 
     def remember_activation(email: str, uuid_value: str, expiry: int, created: bool, inbounds: tuple[int, ...]) -> None:
@@ -836,7 +910,7 @@ def approve_payment_sync(
         if cursor.rowcount != 1:
             current = connection.execute("SELECT status FROM payments WHERE id=?", (payment_id,)).fetchone()
             if current and current[0] == "approved":
-                return PaymentApprovalResult(True, "Платёж уже был завершён при сверке", already_processed=True)
+                return PaymentApprovalResult(True, "Платёж уже был завершён при сверке", already_processed=True, payer_tg_id=payment.get("payer_tg_id"))
             raise RuntimeError("Платёж потерял атомарный claim до фиксации результата")
     action = "создана" if result.created else "продлена"
     referral_result = referral_rewards.apply_referral_reward(
@@ -855,7 +929,9 @@ def approve_payment_sync(
         )
     elif referral_result.get("status") == "failed":
         logger.warning("Реферальный бонус оставлен в pending для повторной обработки: %s", referral_result.get("message"))
-    return PaymentApprovalResult(True, f"Подписка {action}", subscription=result, referral=referral_result, purchased_days=int(payment.get("purchased_days") or days))
+    return PaymentApprovalResult(True, f"Подписка {action}", subscription=result, referral=referral_result,
+                                 purchased_days=int(payment.get("purchased_days") or days),
+                                 payer_tg_id=payment.get("payer_tg_id"))
 
 
 def decline_payment_sync(
@@ -886,7 +962,7 @@ def decline_payment_sync(
         if status == "processing":
             raise RuntimeError("Платёж уже обрабатывается другим администратором")
         if status == "declined":
-            return payment
+            return {**payment, "already_processed": True}
         raise RuntimeError(f"Платёж нельзя отклонить из статуса {status}")
 
 
@@ -925,9 +1001,11 @@ def finalize_payment_processing_sync(
             raise RuntimeError("Получатель платежа изменился. Обновите страницу и повторите сверку")
         payment = dict(row)
         if payment.get("status") == "approved":
-            return PaymentApprovalResult(True, "Платёж уже подтверждён", already_processed=True)
+            return PaymentApprovalResult(True, "Платёж уже подтверждён", already_processed=True, payer_tg_id=payment.get("payer_tg_id"))
         if payment.get("status") != "processing" or not _payment_ready_for_reconciliation(payment):
             raise RuntimeError("Обработка ещё выполняется. Обновите страницу через несколько минут")
+        if (payment.get("ocr_status") or "not_checked") not in {"not_checked", "passed", "manual", "error"}:
+            raise RuntimeError("Статус проверки чека не допускает подтверждения платежа")
         plan_raw = payment.get("activation_plan")
         legacy = plan_raw is None and not payment.get("activation_claim_v2")
         if legacy:
@@ -957,7 +1035,8 @@ def finalize_payment_processing_sync(
             result = connection.execute(
                 """UPDATE payments SET status='approved',processed_at=CURRENT_TIMESTAMP,
                    processed_by=?,last_error=NULL,auto_approved=0
-                   WHERE id=? AND tg_id=? AND status='processing' AND processed_by IS NOT DISTINCT FROM ? AND activation_plan IS NOT DISTINCT FROM ?""",
+                   WHERE id=? AND tg_id=? AND status='processing' AND processed_by IS NOT DISTINCT FROM ? AND activation_plan IS NOT DISTINCT FROM ?
+                     AND COALESCE(NULLIF(ocr_status,''),'not_checked') IN ('not_checked','passed','manual','error')""",
                 (str(processed_by), payment_id, owner, payment["processed_by"], plan_raw),
             )
             if result.rowcount != 1:
@@ -968,7 +1047,8 @@ def finalize_payment_processing_sync(
     )
     referral_result = referral_rewards.apply_referral_reward(owner, payment_id=payment_id, db_path=db_path)
     return PaymentApprovalResult(True, "Срок подтверждён по данным 3x-ui", subscription=subscription,
-                                 referral=referral_result, purchased_days=payment.get("purchased_days"))
+                                 referral=referral_result, purchased_days=payment.get("purchased_days"),
+                                 payer_tg_id=payment.get("payer_tg_id"))
 
 
 def close_unapplied_payment_sync(

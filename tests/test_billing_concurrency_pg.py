@@ -308,11 +308,11 @@ def test_persistent_purchase_quote_retains_changed_terms_and_receipt(app,sample,
     assert submission.open_purchase_quote_sync(payer, payer, 400, 31, "synthetic") == quote
 
     payment_id, created = submission.submit_quoted_receipt_sync(
-        payer, quote["purchase_token"], "synthetic", "test-receipt", True, "synthetic",
+        payer, quote["purchase_token"], "synthetic", "test-receipt", True, "synthetic", ocr_required=False,
     )
     assert created
     same_id, created = submission.submit_quoted_receipt_sync(
-        payer, quote["purchase_token"], "synthetic", "test-receipt", True, "synthetic",
+        payer, quote["purchase_token"], "synthetic", "test-receipt", True, "synthetic", ocr_required=False,
     )
     assert (same_id, created) == (payment_id, False)
     assert submission.get_purchase_quote_sync(payer, "synthetic", include_submitted=False) is None
@@ -329,7 +329,8 @@ def test_persistent_purchase_quote_retains_changed_terms_and_receipt(app,sample,
 
     monkeypatch.setattr(subscriptions, "ensure_subscription_sync", apply_to_original_profile)
     monkeypatch.setattr(app["referral_rewards"], "apply_referral_reward", lambda *a, **k: {"status": "not_eligible"})
-    assert subscriptions.approve_payment_sync(payment_id, "web", accept_original_quote=True).success
+    activated_result = subscriptions.approve_payment_sync(payment_id, "web", accept_original_quote=True)
+    assert activated_result.success and activated_result.payer_tg_id == payer
     assert activated == [owner]
 
     replacement = submission.open_purchase_quote_sync(payer, payer, 400, 31, "synthetic")
@@ -412,7 +413,7 @@ def test_distinct_family_receipts_and_retries(app, sample, monkeypatch):
     quotes = [submit.open_purchase_quote_sync(p, owner, 400, 30, 'test') for p in (owner, member)]
     def send(index):
         return submit.record_quoted_receipt_sync((owner, member)[index], quotes[index]['purchase_token'],
-                                                 '', f'family-file-{index}', False, 'test')
+                                                 '', f'family-file-{index}', False, 'test', ocr_required=False)
     with ThreadPoolExecutor(2) as pool:
         results = list(pool.map(send, [0, 1]))
     assert all(created for _, created, _ in results)
@@ -451,3 +452,132 @@ def test_payment_queue_keeps_old_open_cases_after_501_archive_entries(app, sampl
             archive.extend(r['id'] for r in rows[:50] if r['tg_id']==users[0])
         assert len(set(archive)) == len(archive) == 501
         assert archive == sorted(archive, reverse=True)
+
+@pytest.fixture
+def receipt_flow(app, sample, monkeypatch):
+    """Use the real quote, review and claim paths, replacing only the remote grant."""
+    ids, sql = sample
+    s, submit, ocr = (app[k] for k in ("subscriptions", "payment_submission", "receipt_ocr"))
+    grants = []
+
+    def grant(tg_id, username, days, db_path, *, before_write):
+        before_write("fixture", "uuid", 2000000000000, True, (1,))
+        grants.append((tg_id, days))
+        return s.SubscriptionResult(tg_id, username, "fixture", "uuid", "sub", 2000000000000, True)
+
+    monkeypatch.setattr(s, "ensure_subscription_sync", grant)
+    monkeypatch.setattr(app["referral_rewards"], "apply_referral_reward", lambda *a, **k: {"status": "not_eligible"})
+
+    def record(index, file_id=None, required=None):
+        uid = ids[index]
+        quote = submit.open_purchase_quote_sync(uid, uid, 200, 30, "test")
+        pid, created, reason = submit.record_quoted_receipt_sync(
+            uid, quote["purchase_token"], "demo", file_id or secrets.token_hex(16),
+            False, "test", ocr_required=required,
+        )
+        assert created and not reason
+        return pid
+
+    def analyze(pid):
+        return ocr.analyze_payment_receipt("test", pid, b"same-demo-receipt", receiver="Test Person",
+                                           phone="", minimum_amount=200, ocr_text="Получатель Test Person\nСумма перевода 200 ₽\nВыполнено")
+
+    return s, record, analyze, grants, sql
+
+
+def test_pending_ocr_blocks_admin_then_rejects_duplicate(receipt_flow):
+    s, record, analyze, grants, sql = receipt_flow
+    first, second = record(0), record(1)
+    assert analyze(first).passed
+    assert s.approve_payment_sync(first, "ocr:auto").success
+    for actor in ("web", "telegram", "ocr:auto"):
+        assert not s.approve_payment_sync(second, actor, accept_original_quote=True).success
+    assert analyze(second).status == "duplicate"
+    assert not s.approve_payment_sync(second, "web", accept_original_quote=True).success
+    assert tuple(sql("SELECT status,ocr_status FROM payments WHERE id=?", (second,))[0]) == ("pending", "duplicate")
+    assert len(grants) == 1
+
+
+def test_stale_ocr_explicit_release_and_late_result(receipt_flow):
+    s, record, analyze, grants, sql = receipt_flow
+    pid = record(0)
+    assert not s.release_stale_ocr_sync(pid, "test")
+    sql("UPDATE payments SET created_at=CAST(CURRENT_TIMESTAMP - INTERVAL '15 minutes' AS TEXT) WHERE id=?", (pid,))
+    assert not s.approve_payment_sync(pid, "web").success
+    with ThreadPoolExecutor(2) as pool:
+        assert sum(pool.map(lambda _: s.release_stale_ocr_sync(pid, "test"), range(2))) == 1
+    assert not s.approve_payment_sync(pid, "ocr:auto").success
+    assert not analyze(pid).passed
+    assert sql("SELECT ocr_status FROM payments WHERE id=?", (pid,))[0][0] == "error"
+    assert s.approve_payment_sync(pid, "web").success
+    assert not analyze(pid).passed
+    assert len(grants) == 1
+
+
+def test_same_file_without_ocr_cannot_grant_two_profiles(receipt_flow):
+    s, record, analyze, grants, sql = receipt_flow
+    same = secrets.token_hex(16)
+    pids = [record(i, same, False) for i in range(2)]
+    for pid in pids:
+        status, note = sql("SELECT ocr_status,last_error FROM payments WHERE id=?", (pid,))[0]
+        assert status == "manual" and "отключена" in note
+        assert not s.approve_payment_sync(pid, "ocr:auto").success
+    barrier = threading.Barrier(2)
+    def approve(pid):
+        barrier.wait(timeout=10)
+        return s.approve_payment_sync(pid, "web").success
+    with ThreadPoolExecutor(2) as pool:
+        assert sum(pool.map(approve, pids)) == 1
+    assert len(grants) == 1
+
+
+def test_decline_and_download_failure_do_not_override_completed_ocr(app, receipt_flow):
+    import ast
+    s, record, analyze, grants, sql = receipt_flow
+    module = ast.parse((app["root"] / "main.py").read_text(encoding="utf8"))
+    handler = next(node for node in module.body if isinstance(node, ast.FunctionDef) and node.name == "mark_receipt_error")
+    env = {"database_adapter": app["db"], "config": app["config"]}
+    exec(compile(ast.Module(body=[handler], type_ignores=[]), "mark_receipt_error", "exec"), env)
+    stale, declined = record(0), record(1)
+    env["mark_receipt_error"](stale)
+    assert not s.approve_payment_sync(stale, "ocr:auto").success
+    assert s.approve_payment_sync(stale, "web").success
+    assert not s.decline_payment_sync(declined, "web").get("already_processed")
+    assert s.decline_payment_sync(declined, "web")["already_processed"]
+    assert not analyze(declined).passed
+    passed = record(2)
+    assert analyze(passed).passed
+    env["mark_receipt_error"](passed)
+    assert sql("SELECT ocr_status FROM payments WHERE id=?", (passed,))[0][0] == "passed"
+    assert len(grants) == 1
+
+def test_declined_resubmission_never_reactivates_or_reveals_other_payer(app, sample, receipt_flow):
+    s, record, analyze, grants, sql = receipt_flow
+    ids, _ = sample
+    submit = app["payment_submission"]
+    file_id = secrets.token_hex(16)
+    first = record(0, file_id)
+    assert analyze(first).passed
+    s.decline_payment_sync(first, "web")
+    for payer in ids[:2]:
+        quote = submit.open_purchase_quote_sync(payer, ids[0], 200, 30, "test")
+        pid, created, note = submit.record_quoted_receipt_sync(payer, quote["purchase_token"], "", file_id, False, "test")
+        assert not created and first == pid and "поддержк" in note
+        assert ("отклонён" in note) == (payer == ids[0])
+    second = record(2)
+    assert analyze(second).status == "duplicate"
+    for pid in (first, second):
+        assert not s.approve_payment_sync(pid, "web", accept_original_quote=True).success
+    assert not grants
+
+
+@pytest.mark.parametrize("status", ["checking", "duplicate", "unknown"])
+def test_unresolved_ocr_never_enters_approval_or_reconciliation(receipt_flow, status):
+    s, record, analyze, grants, sql = receipt_flow
+    pid = record(0)
+    sql("UPDATE payments SET ocr_status=? WHERE id=?", (status, pid))
+    assert not s.approve_payment_sync(pid, "web", accept_original_quote=True).success
+    sql("UPDATE payments SET status='processing',last_error='manual review' WHERE id=?", (pid,))
+    with pytest.raises(RuntimeError, match="Статус проверки"):
+        s.finalize_payment_processing_sync(pid, "web")
+    assert not grants

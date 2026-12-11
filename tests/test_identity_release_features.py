@@ -456,7 +456,7 @@ def test_bot_crm_list_unpacks_comment_and_displays_comment_fallback():
         "config": SimpleNamespace(DB_PATH="unused"),
         "database_adapter": SimpleNamespace(connect=lambda *_args, **_kwargs: Connection()),
         "billing": SimpleNamespace(
-            family_profile_map=lambda *_args: {},
+            family_profile_map=lambda _path, *, telegram_ids: {},
             subscription_label=lambda _account: "Активна",
             subscription_status_emoji=lambda _state: "🟢",
             telegram_identity_label=billing_module.telegram_identity_label,

@@ -36,14 +36,21 @@
     const init = Object.assign({credentials: 'same-origin'}, options || {});
     const timeout = Math.max(1000, Number(init.timeout || 20000));
     delete init.timeout;
-    let timeoutController = null;
+    let timeoutController = null, timer;
     if (!init.signal && typeof AbortController !== 'undefined') {
       timeoutController = new AbortController(); init.signal = timeoutController.signal;
-      setTimeout(() => timeoutController.abort(), timeout);
+      timer = setTimeout(() => timeoutController.abort(), timeout);
     } else if (!init.signal && typeof AbortSignal !== 'undefined' && AbortSignal.timeout) {
       init.signal = AbortSignal.timeout(timeout);
     }
-    const response = await window.fetch(resource, init);
+    try {
+      const response = await window.fetch(resource, init);
+      return await readApiResponse(resource, response, timeoutController);
+    } finally {
+      clearTimeout(timer);
+    }
+  };
+  async function readApiResponse(resource, response, timeoutController) {
     if (timeoutController && timeoutController.signal.aborted) throw new FargoApiError('Превышен таймаут запроса', 0, null);
     const contentType = String(response.headers.get('content-type') || '').toLowerCase();
     const finalUrl = String(response.url || resource || '');
@@ -74,7 +81,7 @@
     }
     const normalized = payload && Object.prototype.hasOwnProperty.call(payload, 'data') ? payload.data : payload;
     return { response, data: normalized, text, payload };
-  };
+  }
   window.FargoApiError = FargoApiError;
 
   document.addEventListener('submit', async (event) => {
@@ -167,7 +174,6 @@
     } finally { delete form.dataset.submitting; if (submitter) { submitter.disabled = false; submitter.removeAttribute('aria-busy'); } }
   });
 
-  const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
   const publicScopeMeta = document.querySelector('meta[name=\"fargovpn-sw-scope\"]');
   const PUBLIC_PREFIX = publicScopeMeta ? String(publicScopeMeta.content || '').replace(/\/$/, '') : '';
   const panelPath = (path) => {
@@ -176,14 +182,55 @@
     return PUBLIC_PREFIX && !raw.startsWith(PUBLIC_PREFIX + '/') ? PUBLIC_PREFIX + raw : raw;
   };
 
-  async function pollPlatformUpdate() {
+  // One pending request or one scheduled refresh per feed. A page may be
+  // restored from the back/forward cache while its last request unwinds.
+  function pollVisible(task, interval, initialDelay = 0) {
+    let timer, current;
+    let suspended = false;
+    const stop = () => {
+      clearTimeout(timer);
+      current?.abort();
+      current = null;
+    };
+    async function refresh() {
+      if (suspended || document.hidden) return stop();
+      if (current) return;
+      clearTimeout(timer);
+      const request = new AbortController();
+      current = request;
+      timer = setTimeout(() => request.abort(new DOMException('Poll timeout', 'TimeoutError')), 10000);
+      try {
+        await task(request.signal);
+      } finally {
+        if (current === request) {
+          clearTimeout(timer);
+          current = null;
+          if (!suspended && !document.hidden) {
+            timer = setTimeout(refresh, typeof interval === 'function' ? interval() : interval);
+          }
+        }
+      }
+    }
+    document.addEventListener('visibilitychange', refresh);
+    window.addEventListener('pagehide', () => { suspended = true; stop(); });
+    window.addEventListener('pageshow', () => {
+      if (!suspended) return;
+      suspended = false;
+      refresh();
+    });
+    if (initialDelay && !document.hidden) timer = setTimeout(refresh, initialDelay);
+    else refresh();
+  }
+  window.panelPollVisible = pollVisible;
+
+  async function pollPlatformUpdate(signal) {
     const slot = document.getElementById('global-update-slot');
     if (!slot || document.getElementById('global-update-banner')) return;
     try {
-      const response = await fetch(panelPath('/api/panel/update-status'), {cache: 'no-store'});
+      const response = await fetch(panelPath('/api/panel/update-status'), {cache: 'no-store', signal});
       if (!response.ok) return;
       const data = await response.json();
-      if (!data.available) return;
+      if (signal.aborted || !data.available) return;
       const box = document.createElement('div');
       box.className = 'update-banner';
       box.id = 'global-update-banner';
@@ -466,12 +513,13 @@
         box.className = 'notice bad';
       }
     };
-    const poll = async () => {
+    const poll = async (signal) => {
       try {
-        const response = await fetch(panelPath('/api/users/subscription-refresh/status'), {cache:'no-store', credentials:'same-origin', headers:{Accept:'application/json'}});
-        if (response.ok) render(await response.json());
+        const response = await fetch(panelPath('/api/users/subscription-refresh/status'), {signal, cache:'no-store', credentials:'same-origin', headers:{Accept:'application/json'}});
+        if (!response.ok) return;
+        const data = await response.json();
+        if (!signal.aborted) render(data);
       } catch (_) {}
-      setTimeout(poll, active ? 900 : 5000);
     };
     form.addEventListener('submit', async (event) => {
       event.preventDefault();
@@ -487,7 +535,14 @@
         if (start) start.disabled = false;
       }
     });
-    poll();
+    pollVisible(poll, () => active ? 900 : 5000);
+  }
+
+  function updateCounter(node, total, hideZero = false) {
+    if (!node) return;
+    const text = hideZero && !total ? '' : String(total);
+    if (node.textContent !== text) node.textContent = text;
+    if (hideZero && node.hidden !== !total) node.hidden = !total;
   }
 
   function initUnreadMessages() {
@@ -498,8 +553,8 @@
     let previousItems = '';
     function renderOverview(overview, unread) {
       if (!overview || !Number.isInteger(overview.today) || !Array.isArray(overview.items)) return;
-      document.querySelector('[data-dashboard-messages-today]').textContent = String(overview.today);
-      document.querySelector('[data-dashboard-unread]').textContent = String(unread);
+      updateCounter(document.querySelector('[data-dashboard-messages-today]'), overview.today);
+      updateCounter(document.querySelector('[data-dashboard-unread]'), unread);
       const signature = JSON.stringify(overview.items);
       if (signature === previousItems) return;
       const focused = overviewList.contains(document.activeElement) ? document.activeElement.dataset.eventId : null;
@@ -530,57 +585,36 @@
       previousItems = signature;
       if (focused) Array.from(overviewList.children).find(link => link.dataset.eventId === focused)?.focus({preventScroll:true});
     }
-    let timer = 0;
-    let inFlight = false;
-    let suspended = false;
-    const refresh = async () => {
-      clearTimeout(timer);
-      if (inFlight || suspended || document.hidden) return;
-      inFlight = true;
+    const refresh = async (signal) => {
       try {
-        const response = await fetch(url, {credentials:'same-origin', cache:'no-store', headers:{Accept:'application/json'}});
-        if (!response.ok || suspended) return;
+        const response = await fetch(url, {signal, credentials:'same-origin', cache:'no-store', headers:{Accept:'application/json'}});
+        if (!response.ok) return;
         const data = await response.json();
-        if (!Number.isInteger(data.total) || data.total < 0) return;
-        document.querySelectorAll('[data-unread-total]').forEach(node => {
-          node.textContent = data.total ? String(data.total) : '';
-          node.hidden = !data.total;
-        });
+        if (signal.aborted || !Number.isInteger(data.total) || data.total < 0) return;
+        document.querySelectorAll('[data-unread-total]').forEach(node => updateCounter(node, data.total, true));
         if (overviewList) renderOverview(data.overview, data.total);
       } catch {
         // Keep the previous snapshot on screen and retry on the next poll.
-      } finally {
-        inFlight = false;
-        if (!document.hidden && !suspended) timer = setTimeout(refresh, 15000);
       }
     };
-    refresh();
-    document.addEventListener('visibilitychange', refresh);
-    window.addEventListener('pagehide', () => { suspended = true; clearTimeout(timer); });
-    window.addEventListener('pageshow', event => { if (event.persisted) { suspended = false; refresh(); } });
+    pollVisible(refresh, 15000);
   }
 
   function initPaymentRows() {
     const results = document.getElementById('payment-results');
     if (!results) return;
-    let timer;
-    let pending = false;
-    let active = true;
     const editing = row => row.contains(document.activeElement) ||
       row.querySelector('details[open], input[type=checkbox]:checked') ||
       Array.from(row.querySelectorAll('input[type=datetime-local]')).some(input => input.value);
 
-    async function refresh() {
-      if (!active || document.hidden || pending) return;
-      clearTimeout(timer);
-      pending = true;
+    async function refresh(signal) {
       try {
         const response = await fetch(location.href, {credentials: 'same-origin', cache: 'no-store',
-          headers: {'X-Fargo-Fragment': 'payments'}, signal: AbortSignal.timeout(10000)});
+          headers: {'X-Fargo-Fragment': 'payments'}, signal});
         if (!response.ok || response.redirected) return;
         const doc = new DOMParser().parseFromString(await response.text(), 'text/html');
         const next = doc.querySelector('#payment-results');
-        if (!next || !active) return;
+        if (!next || signal.aborted) return;
         const body = results.querySelector('tbody');
         const remaining = new Map(Array.from(body.rows, row => [row.dataset.paymentId, row]));
         let anchor = body.firstElementChild;
@@ -603,43 +637,29 @@
         if (!pages.isEqualNode(nextPages)) pages.replaceChildren(...nextPages.childNodes);
       } catch {
         // Keep the last complete page when offline or signed out.
-      } finally {
-        pending = false;
-        if (active && !document.hidden) timer = setTimeout(refresh, 15000);
       }
     }
-    const resume = () => {clearTimeout(timer); if (!document.hidden && active) refresh();};
-    document.addEventListener('visibilitychange', resume);
-    window.addEventListener('pagehide', () => { active = false; clearTimeout(timer); });
-    window.addEventListener('pageshow', event => { if (event.persisted) { active = true; resume(); } });
-    timer = setTimeout(refresh, 15000);
+    pollVisible(refresh, 15000, 15000);
   }
 
 
   function initPaymentAttention() {
-    const badges = () => Array.from(document.querySelectorAll('[data-payment-attention]'));
-    let timer = 0;
-    let inFlight = false;
-    const refresh = async () => {
-      if (inFlight || document.hidden) { timer = setTimeout(refresh, 15000); return; }
-      inFlight = true;
+    const refresh = async (signal) => {
       try {
         const response = await fetch(panelPath('/api/panel/payments/attention'), {
-          credentials: 'same-origin', cache: 'no-store', headers: {Accept:'application/json'}
+          signal, credentials: 'same-origin', cache: 'no-store', headers: {Accept:'application/json'}
         });
         if (!response.ok) return;
         const data = await response.json();
+        if (signal.aborted) return;
         const total = Math.max(0, Number(data.total) || 0);
-        badges().forEach((node) => { node.textContent = total ? String(total) : ''; node.hidden = !total; });
+        document.querySelectorAll('[data-payment-attention]').forEach(node => updateCounter(node, total, true));
       } catch (_) {}
-      finally { inFlight = false; timer = setTimeout(refresh, 15000); }
     };
-    refresh();
-    document.addEventListener('visibilitychange', () => { if (!document.hidden) { clearTimeout(timer); refresh(); } });
-    window.addEventListener('pagehide', () => clearTimeout(timer), {once:true});
+    pollVisible(refresh, 15000);
   }
 
-  const PANEL_BUILD_VERSION = '5.3.13';
+  const PANEL_BUILD_VERSION = '5.3.14';
 
   function enforceClientVersion() {
     const meta = document.querySelector('meta[name="fargovpn-app-version"]');
@@ -718,8 +738,7 @@
       safeInit('payment-attention', initPaymentAttention);
       safeInit('payment-rows', initPaymentRows);
     }
-    setTimeout(pollPlatformUpdate, 3000);
-    setInterval(pollPlatformUpdate, 60000);
+    if (document.getElementById('global-update-slot')) pollVisible(pollPlatformUpdate, 60000, 3000);
   }
 
   if (document.readyState === 'loading') {
@@ -729,21 +748,10 @@
   }
 })();
 
-/* FargoVPN 4.2.1 interaction layer. Keeps page-specific handlers intact. */
+/* Keyboard shortcuts and optional button feedback. */
 (function(){
-  const root=document.documentElement;
   const body=document.body;
   if(!body.classList.contains('panel-page')) return;
-
-  const nav=document.getElementById('panel-sidebar');
-  if(nav){
-    nav.addEventListener('mouseenter',()=>root.classList.add('fv42-nav-hover'),{passive:true});
-    nav.addEventListener('mouseleave',()=>root.classList.remove('fv42-nav-hover'),{passive:true});
-    nav.querySelectorAll('a').forEach(link=>{
-      link.addEventListener('focus',()=>root.classList.add('fv42-nav-hover'),{passive:true});
-      link.addEventListener('blur',()=>root.classList.remove('fv42-nav-hover'),{passive:true});
-    });
-  }
 
   const reduceMotion = window.matchMedia('(prefers-reduced-motion: reduce)');
   body.addEventListener('click', (event) => {

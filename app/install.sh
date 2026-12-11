@@ -1334,7 +1334,7 @@ except ValueError:
     raise SystemExit("ADMIN_IDS должен содержать только числовые Telegram ID через запятую")
 values = {
     "SERVICE_NAME": os.environ["SERVICE_NAME"], "BOT_TOKEN": os.environ["BOT_TOKEN"], "ADMIN_IDS": admin_ids,
-    "SUBSCRIPTION_DAYS": 30, "BOT_WELCOME_TEXT": "", "BOT_SUPPORT_PROMPT": "",
+    "SUBSCRIPTION_DAYS": 30, "BOT_WELCOME_TEXT": "", "BOT_SUPPORT_PROMPT": "", "BOT_NEW_YEAR_THEME": "auto",
     "FAQ_INCY_URL": "https://apps.apple.com/ru/app/incy/id6756943388", "BOT_IDENTITY_REFRESH_SECONDS": 600,
     "BOT_SYNC_INTERVAL_SECONDS": 3600, "TELEGRAM_UPDATE_LEASE_SECONDS": 600, "TELEGRAM_UPDATE_DEDUP_KEEP_DAYS": 7, "DB_PATH": str(target / "data/vpn_bot.db"),
      "DATABASE_URL": os.environ["DATABASE_URL"], "DATABASE_POOL_SIZE": 8, "DATABASE_MAX_OVERFLOW": 16,
@@ -1697,6 +1697,7 @@ set_value("BACKUP_DIR", os.environ["BACKUP"])
 ensure("SERVICE_NAME", "FargoVPN")
 ensure("SUBSCRIPTION_DAYS", 30)
 ensure("BOT_WELCOME_TEXT", "")
+ensure("BOT_NEW_YEAR_THEME", "auto")
 ensure("BOT_SUPPORT_PROMPT", "")
 ensure("FAQ_INCY_URL", "https://apps.apple.com/ru/app/incy/id6756943388")
 ensure("BOT_IDENTITY_REFRESH_SECONDS", 600)

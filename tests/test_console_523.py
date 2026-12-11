@@ -16,7 +16,7 @@ def _namespace(prefix):
                update_manager=SimpleNamespace(current_version=lambda: (ROOT / "app/VERSION").read_text().strip()),
                config=SimpleNamespace(SERVICE_NAME="FargoVPN"),
                public_path=lambda path: prefix + path, update_banner=lambda: "", pop_flash=lambda request: "",
-               navigation=lambda active: "", session_csrf_token=lambda request: "qa-csrf")
+               navigation=lambda active, *, unread_total=None: "", session_csrf_token=lambda request: "qa-csrf")
     exec(compile(ast.fix_missing_locations(module), "actual-panel-shell", "exec"), env)
     return env
 
