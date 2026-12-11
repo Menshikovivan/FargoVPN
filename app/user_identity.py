@@ -34,17 +34,9 @@ def normalize_username(value: Any, tg_id: Any = 0) -> str:
         return ""
     if not re.fullmatch(r"[A-Za-z0-9_]{1,100}", username):
         return ""
-    try:
-        user_id = int(tg_id or 0)
-    except (TypeError, ValueError, OverflowError):
-        user_id = 0
-    synthetic_id = bool(
-        user_id > 0
-        and re.fullmatch(rf"id_?{re.escape(str(user_id))}", username, flags=re.IGNORECASE)
-    )
-    if username.isdecimal() or synthetic_id:
-        return ""
-    return username
+    # id + optional underscore + any decimal suffix was rejected above.
+    # A per-ID regex would only recheck that subset and churn the regex cache.
+    return "" if username.isdecimal() else username
 
 
 def normalize_comment(value: Any) -> str:

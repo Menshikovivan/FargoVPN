@@ -43,6 +43,10 @@ from starlette.concurrency import run_in_threadpool
 import config
 import whitelist_help
 from services import billing, subscriptions, privacy
+from services.audit_log import (
+    AuditFilter, audit_action_label, audit_details_label, fmt_audit_timestamp,
+    format_audit_details, read_audit_entries,
+)
 import auth_security
 import cabinet_service
 import webauthn_service
@@ -75,6 +79,9 @@ from services.media import (
     prepare_telegram_photo,
     safe_media_filename,
 )
+from services.user_list import filter_status, sorted_rows, traffic_fields
+from services.payment_notifications import payer_notice
+from services.xui_refresh import refresh_warning
 from services.subscriptions import (
     approve_payment_sync,
     decline_payment_sync,
@@ -366,6 +373,15 @@ async def response_security_headers(request: Request, call_next):
             return PlainTextResponse("Межсайтовый запрос отклонён", status_code=403)
 
     response = await call_next(request)
+    # A fetch-followed GET would consume the one-time message before the browser
+    # actually navigates. Let the panel perform that GET once, after Set-Cookie.
+    if (request.method == "POST" and response.status_code == 303
+            and request.headers.get("x-fargo-navigate") == "1"):
+        destination = response.headers.get("location", "")
+        if destination.startswith("/") and not destination.startswith(("//", "/\\")):
+            response.status_code = 200
+            response.headers["X-Fargo-Location"] = destination
+            del response.headers["location"]
     duration_ms = int((time.monotonic() - request_started) * 1000)
     if duration_ms >= 1000:
         LOGGER.warning(
@@ -487,194 +503,7 @@ def audit(actor: str, action: str, details: str = "") -> None:
 
 
 def panel_timezone_name() -> str:
-    """Timezone used for human-facing timestamps in the administration panel.
-
-    SQLite CURRENT_TIMESTAMP is UTC. Older installations may not have
-    WEB_TIMEZONE, therefore Asia/Almaty (UTC+5) is the safe default for the
-    panel's configured locale while remaining fully configurable in config.py.
-    """
-    return str(getattr(config, "WEB_TIMEZONE", "Asia/Almaty") or "Asia/Almaty").strip() or "Asia/Almaty"
-
-
-AUDIT_ACTION_LABELS = {
-    "login_blocked": "Вход заблокирован",
-    "login_success": "Вход выполнен",
-    "login_failure": "Неудачная попытка входа",
-    "identity_import_preview": "Предпросмотр импорта привязок",
-    "identity_import_apply": "Импорт привязок выполнен",
-    "identity_manual_update": "Привязка Telegram ID изменена",
-    "create_user": "Пользователь создан",
-    "adjust_user_days": "Срок подписки изменён",
-    "bind_telegram_id": "Telegram ID привязан",
-    "toggle_user": "Статус пользователя изменён",
-    "delete_user": "Пользователь удалён",
-    "message_user": "Сообщение отправлено пользователю",
-    "web_broadcast_started": "Рассылка запущена",
-    "approve_payment": "Оплата подтверждена",
-    "decline_payment": "Оплата отклонена",
-    "backup_create": "Резервная копия создана",
-    "backup_delete": "Резервная копия удалена",
-    "backup_restore": "Резервная копия восстановлена",
-    "settings_update": "Настройки панели изменены",
-    "github_settings_saved": "Настройки GitHub сохранены",
-    "publish_update": "Обновление опубликовано",
-    "manual_update_uploaded": "Архив обновления загружен",
-    "apply_update": "Обновление установлено",
-    "force_downgrade": "Запущено принудительное понижение версии",
-    "rollback_update": "Выполнен откат версии",
-    "fix_duplicate_services": "Исправлены дубли служб",
-    "restart_service": "Служба перезапущена",
-    "reminder_sent": "Напоминание отправлено",
-    "reminders": "Напоминания",
-    "payment_received": "Получена оплата",
-    "payment_created": "Создан платёж",
-    "payment_pending": "Платёж ожидает проверки",
-    "payment_rejected": "Платёж отклонён",
-    "reminders_started": "Напоминания запущены",
-    "reminders_finished": "Напоминания завершены",
-    "backup": "Резервное копирование",
-    "update": "Обновление",
-    "telegram": "Telegram",
-    "web": "Веб-панель",
-    "backup_failed": "Ошибка резервного копирования",
-    "broadcast_completed": "Рассылка завершена",
-    "broadcast_cancelled": "Рассылка отменена",
-    "update_check": "Проверка обновлений выполнена",
-}
-
-AUDIT_DETAIL_LABELS = {
-    "ip": "IP-адрес",
-    "retry": "Повтор через, сек.",
-    "blocked": "Заблокирован",
-    "tg_id": "Telegram ID",
-    "username": "Пользователь",
-    "days": "Срок напоминания, дней",
-    "expiry_time": "Подписка до",
-    "job_id": "ID задачи",
-    "version": "Версия",
-    "sha256": "SHA-256",
-    "path": "Путь",
-    "name": "Имя",
-    "target": "Служба",
-    "selected_rows": "Выбрано записей",
-    "payment_id": "Платёж",
-    "amount": "Сумма",
-    "currency": "Валюта",
-    "status": "Статус",
-    "reason": "Причина",
-    "error": "Ошибка",
-    "service": "Сервис",
-    "detail": "Подробности",
-    "email": "Email",
-    "days_added": "Добавлено дней",
-    "days_removed": "Удалено дней",
-    "old_expiry": "Старый срок",
-    "new_expiry": "Новый срок",
-    "old_state": "Старый статус",
-    "new_state": "Новый статус",
-    "count": "Количество",
-    "total": "Всего",
-    "result": "Результат",
-    "mode": "Режим",
-    "type": "Тип",
-    "filename": "Файл",
-    "size": "Размер",
-    "message": "Сообщение",
-    "source": "Источник",
-    "operation": "Операция",
-}
-
-def _format_audit_detail_value(key: str, value: Any) -> str:
-    text = str(value if value is not None else "")
-    if key == "blocked":
-        return "да" if text.lower() in {"1", "true", "yes"} else "нет"
-    if key == "days":
-        try:
-            days = int(text)
-            if days == 0:
-                return "сегодня"
-            if days == 1:
-                return "1 день"
-            if 2 <= abs(days) % 100 <= 4 and not 12 <= abs(days) % 100 <= 14:
-                return f"{days} дня"
-            return f"{days} дней"
-        except ValueError:
-            return text
-    if key in {"status", "state", "old_state", "new_state"}:
-        return {
-            "active": "активен", "inactive": "неактивен", "enabled": "включено",
-            "disabled": "выключено", "pending": "ожидает", "approved": "подтверждено",
-            "declined": "отклонено", "completed": "завершено", "failed": "ошибка",
-            "cancelled": "отменено", "blocked": "заблокирован",
-        }.get(text.strip().lower(), text)
-    if key == "amount":
-        try:
-            amount = float(text.replace(",", "."))
-            return f"{amount:,.2f} ₽".replace(",", " ").replace(".00", "")
-        except ValueError:
-            return text
-    if key == "expiry_time":
-        try:
-            value_int = int(float(text))
-            if value_int > 10_000_000_000:
-                value_int //= 1000
-            return panel_from_timestamp(value_int).strftime("%d.%m.%Y %H:%M")
-        except (ValueError, OSError, OverflowError, ZoneInfoNotFoundError):
-            return text
-    return text
-
-def format_audit_details(details: Any) -> str:
-    """Backward-compatible audit detail formatter used by dashboard activity rows."""
-    return audit_details_label(details)
-
-
-def audit_details_label(details: Any, action: Any = "") -> str:
-    raw = str(details or "").strip()
-    if not raw:
-        return "—"
-    try:
-        parsed = json.loads(raw)
-        if isinstance(parsed, dict):
-            parts=[]
-            for key, value in parsed.items():
-                label = AUDIT_DETAIL_LABELS.get(str(key), str(key).replace("_", " ").capitalize())
-                parts.append(f"{label}: {_format_audit_detail_value(str(key), value)}")
-            return " · ".join(parts)
-    except Exception:
-        pass
-    # Common legacy key=value details are rendered without technical noise.
-    parts=[]
-    for chunk in raw.split("; "):
-        if "=" in chunk:
-            key, value = chunk.split("=", 1)
-            label = AUDIT_DETAIL_LABELS.get(key.strip(), key.strip().replace("_", " ").capitalize())
-            parts.append(f"{label}: {_format_audit_detail_value(key.strip(), value.strip())}")
-        else:
-            parts.append(chunk.replace("_", " ").replace("->", "→"))
-    return " · ".join(parts)
-
-def audit_action_label(action: Any) -> str:
-    key = str(action or "").strip()
-    return AUDIT_ACTION_LABELS.get(key, key.replace("_", " ").capitalize())
-
-
-def fmt_audit_timestamp(value: Any) -> str:
-    """Convert stored UTC audit timestamps to the panel's local timezone."""
-    raw = str(value or "").strip()
-    if not raw:
-        return "—"
-    try:
-        candidate = raw.replace("Z", "+00:00")
-        parsed = datetime.fromisoformat(candidate)
-        if parsed.tzinfo is None:
-            parsed = parsed.replace(tzinfo=timezone.utc)
-        try:
-            target = ZoneInfo(panel_timezone_name())
-        except ZoneInfoNotFoundError:
-            target = timezone(timedelta(hours=5))
-        return parsed.astimezone(target).strftime("%Y-%m-%d %H:%M:%S")
-    except (TypeError, ValueError, OverflowError):
-        return raw
+    return configured_timezone_name()
 
 
 def fmt_event_timestamp(value: Any, fmt: str = "%Y-%m-%d %H:%M:%S") -> str:
@@ -710,7 +539,7 @@ def pop_flash(request: Request) -> str:
     if not isinstance(data, dict) or not data.get("message"):
         return ""
     kind = str(data.get("kind") or "good")
-    cls = "toast bad-toast" if kind == "bad" else "toast"
+    cls = {"bad": "toast bad-toast", "warn": "toast warn-toast"}.get(kind, "toast")
     return f'<div class="{cls}">{html.escape(str(data["message"]))}</div>'
 
 
@@ -1176,7 +1005,10 @@ def _telegram_profile_link(
     )
 
 
-def _user_actions_html(tg_id: int, identity_conflict: bool, enabled: bool) -> str:
+def _user_actions_html(
+    tg_id: int, identity_conflict: bool, enabled: bool, *,
+    defer_menu: bool = False, menu_template: bool = False,
+) -> str:
     """Render actions only when a stable, positive Telegram identity is confirmed.
 
     3x-ui may contain clients not linked to Telegram. Giving these rows a
@@ -1199,8 +1031,14 @@ def _user_actions_html(tg_id: int, identity_conflict: bool, enabled: bool) -> st
         f'<a class="button small secondary" href="/users/id/{tg_id}" '
         f'data-chat-button data-base-label="{base_button_label}">{base_button_label}</a>'
     )
+    if defer_menu:
+        return message_button + f'<span hidden data-user-menu="{int(enabled)}"></span>'
+    # Keep one source of markup for server-rendered and deferred menus.
+    if menu_template:
+        message_button = ""
+    target = "__user__" if menu_template else str(tg_id)
     toggle_label = "Блокировать" if enabled else "Включить"
-    return message_button + f"""<details class="row-more"><summary aria-label="Дополнительные действия">•••</summary><div class="row-more-menu"><form class="inline" method="post" action="/users/{tg_id}/days"><input name="days" type="number" value="30" min="-3650" max="3650" step="1" aria-label="Изменение срока в днях" title="Изменить дни"><button class="small" title="Изменить дни">Срок</button></form><form method="post" action="/users/{tg_id}/toggle"><button class="small secondary">{toggle_label}</button></form><form method="post" action="/users/{tg_id}/delete" onsubmit="return confirm('Удалить пользователя из базы и 3x-ui?')"><button class="small danger">Удалить</button></form></div></details>"""
+    return message_button + f"""<details class="row-more"><summary aria-label="Дополнительные действия">•••</summary><div class="row-more-menu"><form class="inline" method="post" action="/users/{target}/days"><input name="days" type="number" value="30" min="-3650" max="3650" step="1" aria-label="Изменение срока в днях" title="Изменить дни"><button class="small" title="Изменить дни">Срок</button></form><form method="post" action="/users/{target}/toggle"><button class="small secondary">{toggle_label}</button></form><form method="post" action="/users/{target}/delete" onsubmit="return confirm('Удалить пользователя из базы и 3x-ui?')"><button class="small danger">Удалить</button></form></div></details>"""
 
 
 def _attach_user_metadata(users: list[dict[str, Any]], local: list[dict[str, Any]]) -> None:
@@ -1282,11 +1120,6 @@ def live_users(force: bool = False) -> tuple[list[dict[str, Any]], dict[str, Any
             except (TypeError, ValueError):
                 pass
         expiry = int(client.get("expiry_time") or 0)
-        up = int(client.get("up") or 0)
-        down = int(client.get("down") or 0)
-        total = int(client.get("total") or 0)
-        used = up + down
-        quota_remaining = max(0, total - used) if total > 0 else None
         # Never trust a TG ID carried by a detached 3x-ui client unless that
         # client was matched to the same local user's email/UUID. This prevents
         # a click from opening another Telegram user's card on conflicting data.
@@ -1303,11 +1136,7 @@ def live_users(force: bool = False) -> tuple[list[dict[str, Any]], dict[str, Any
             "comment": str(row.get("notes") or client.get("comment") or "")[:255],
             "expiry_known": client.get("expiry_time") not in (None, ""),
             "expiry_time": expiry,
-            "up": up,
-            "down": down,
-            "traffic_used": used,
-            "total": total,
-            "quota_remaining": quota_remaining,
+            **traffic_fields(client),
             "last_online_ts": int(client.get("last_online_ts") or row.get("last_online_ts") or 0),
             "online": bool(client.get("online")),
             "enable": bool(client.get("enable")),
@@ -1782,7 +1611,7 @@ def navigation(active: str, *, unread_total: int | None = None) -> str:
     links: dict[str, str] = {}
     if unread_total is None:
         try:
-            unread_total = int(user_events.unread_messages_summary(db_path=config.DB_PATH).get("total") or 0)
+            unread_total = int(user_events.unread_messages_summary(db_path=config.DB_PATH, totals_only=True).get("total") or 0)
         except Exception:
             unread_total = 0
     try:
@@ -2575,7 +2404,7 @@ def dashboard(request: Request):
         LOGGER.warning("Не удалось прочитать audit_log для обзора: %s", error)
 
     try:
-        unread_snapshot = user_events.unread_messages_summary(db_path=config.DB_PATH)
+        unread_snapshot = user_events.unread_messages_summary(db_path=config.DB_PATH, totals_only=True)
     except Exception as error:
         LOGGER.exception("Не удалось получить непрочитанные сообщения для обзора: %s", error)
         unread_snapshot = {"total": 0, "users": 0, "items": [], "last_event_id": 0}
@@ -2598,7 +2427,7 @@ def dashboard(request: Request):
     source_notice = ""
     if snapshot.get("stale"):
         title = "Показаны сохранённые данные о клиентах." if xui_status else "3x-ui API временно недоступна."
-        source_notice = f'<div class="notice"><strong>{title}</strong> Причина: {html.escape(str(snapshot.get("error") or "неизвестно"))}</div>'
+        source_notice = f'<div class="notice"><strong>{title}</strong> Обновите страницу позднее.</div>'
 
     configured_xui_url = str(getattr(config, "XUI_PANEL_URL", "") or "").strip().rstrip("/")
     quick_xui = f'<a class="quick-action xui" href="{html.escape(configured_xui_url, quote=True)}" target="_blank" rel="noopener noreferrer"><span class="quick-icon">◇</span><span><b>Открыть 3x-ui</b></span></a>' if configured_xui_url else ''
@@ -2843,14 +2672,18 @@ def online_metrics_api(request: Request):
         online = snapshot.get("online") if isinstance(snapshot, dict) else set()
         online_count = len(online) if isinstance(online, (set, list, tuple)) else 0
         online_count = max(0, int(online_count))
-        ONLINE_METRICS_CACHE = {"ts": now, "count": online_count, "error": str(snapshot.get("error") or ""), "stale": bool(snapshot.get("stale"))}
+        stale = bool(snapshot.get("stale") or snapshot.get("error"))
+        ONLINE_METRICS_CACHE = {
+            "ts": now, "count": online_count, "stale": stale,
+            "error": "Нет свежих данных 3x-ui" if stale else "",
+        }
         stamp = datetime.now(timezone.utc)
         with ONLINE_HISTORY_LOCK:
-            if not ONLINE_HISTORY or now - float(ONLINE_HISTORY[-1]["ts"]) >= 1.0:
+            if not stale and (not ONLINE_HISTORY or now - float(ONLINE_HISTORY[-1]["ts"]) >= 1.0):
                 ONLINE_HISTORY.append({"ts": now, "count": online_count, "time": stamp.astimezone().strftime("%H:%M:%S")})
             history = list(ONLINE_HISTORY)
-    except Exception as exc:
-        ONLINE_METRICS_CACHE = {"ts": now, "count": ONLINE_METRICS_CACHE["count"], "error": str(exc), "stale": True}
+    except Exception:
+        ONLINE_METRICS_CACHE = {"ts": now, "count": ONLINE_METRICS_CACHE["count"], "error": "Нет свежих данных 3x-ui", "stale": True}
         with ONLINE_HISTORY_LOCK:
             history = list(ONLINE_HISTORY)
     return {
@@ -3139,61 +2972,29 @@ def users_page(
         except Exception:
             users = []
         _attach_user_metadata(users, users)
+        now_ms = int(time.time() * 1000)
+        for row in users:
+            row.update(traffic_fields(row))
+            row["remaining_days"] = remaining_days(int(row.get("expiry_time") or 0), now_ms)
     # The browser needs the whole list so clearing a filter also works after reload.
     sort = sort if sort in {"remaining", "last_online", "traffic", "quota", "name", "registration"} else "remaining"
     order = order if order in ("asc", "desc") else "asc"
-    clean_q = str(q or "").strip().casefold()[:120]
-    clean_status = status if status in {"all", "active", "expired", "blocked", "family", "none", "unregistered", "online"} else "all"
-    def registration_day(value: Any) -> str:
-        raw = str(value or "").strip()
-        if not raw:
-            return ""
-        candidate = raw.replace("Z", "+00:00")
-        try:
-            return datetime.fromisoformat(candidate).date().isoformat()
-        except (TypeError, ValueError):
-            match = re.match(r"^(\d{4}-\d{2}-\d{2})", raw)
-            return match.group(1) if match else ""
-    # Keep every row available to the dynamic filter, including after reload.
-    # Filtering the initial HTML here made clearing URL filters impossible.
-    def sort_key(item: dict[str, Any]):
-        if sort == "registration":
-            return registration_day(item.get("registered_at")) or "9999-99-99"
-        if sort == "name":
-            return str(item.get("comment") or item.get("username") or item.get("email") or "").casefold()
-        if sort == "last_online":
-            return int(item.get("last_online_ts") or 0)
-        if sort == "traffic":
-            return int(item.get("traffic_used") or 0)
-        if sort == "quota":
-            value = item.get("quota_remaining")
-            return float(value) if value is not None else float("inf")
-        try:
-            return float(item.get("remaining_days"))
-        except (TypeError, ValueError):
-            return 0.0
-    users.sort(key=sort_key, reverse=order == "desc")
+    rows = sorted_rows(users, sort, order)
 
     now_ms = int(time.time() * 1000)
     try:
-        unread_snapshot = user_events.unread_messages_summary(db_path=config.DB_PATH)
-        unread_map = {
-            int(item.get("tg_id") or 0): item
-            for item in (unread_snapshot.get("items") or [])
-            if int(item.get("tg_id") or 0) > 0
-        }
+        unread_snapshot = user_events.unread_messages_summary(db_path=config.DB_PATH, totals_only=True)
     except Exception as error:
         LOGGER.warning("Не удалось получить непрочитанные сообщения для списка пользователей: %s", error)
         unread_snapshot = {}
-        unread_map = {}
     cards: list[str] = []
-    for item in users:
+    # Larger lists keep all links and searchable text, but instantiate the
+    # repeated dropdowns only when their page is first displayed.
+    page_size = 50
+    # Two templates plus the fallback link cost more than two ordinary menus.
+    defer_menus = len(rows) > page_size + 2 and request.query_params.get("all_actions") != "1"
+    for item, registered_day, quota_number, remaining_sort in rows:
         tg_id = int(item.get("tg_id") or 0)
-        registered_day = registration_day(item.get("registered_at"))
-        unread = unread_map.get(tg_id, {})
-        unread_count = max(0, int(unread.get("count") or 0))
-        unread_preview = " ".join(str(unread.get("preview") or "").split())[:180]
-        preview_hidden = "" if unread_count and unread_preview else "hidden"
         quota = "∞" if item.get("quota_remaining") is None else fmt_bytes(item["quota_remaining"])
         subscription_summary = _user_subscription_summary(item, now_ms)
         display_name = (
@@ -3210,29 +3011,9 @@ def users_page(
             tg_id,
             bool(item.get("identity_conflict")),
             bool(item.get("enable")),
+            defer_menu=defer_menus and len(cards) >= page_size,
         )
-        registration_status = str(item.get("registration_status") or "active").lower()
-        if registration_status in {"new", "awaiting_invite", "unregistered"}:
-            row_status = "unregistered"
-        elif item.get("family_subscription"):
-            family_statuses = ["family"]
-            if not billing.has_subscription(item):
-                family_statuses.append("none")
-            elif not item.get("enable"):
-                family_statuses.append("blocked")
-            elif int(item.get("expiry_time") or 0) > 0 and int(item["expiry_time"]) <= now_ms:
-                family_statuses.append("expired")
-            else:
-                family_statuses.append("active")
-            row_status = " ".join(family_statuses)
-        elif not billing.has_subscription(item):
-            row_status = "none"
-        elif not item.get("enable"):
-            row_status = "blocked"
-        elif int(item.get("expiry_time") or 0) > 0 and int(item["expiry_time"]) <= now_ms:
-            row_status = "expired"
-        else:
-            row_status = "active"
+        row_status = filter_status(item, billing.has_subscription(item), now_ms)
         referred_by_tg_id = int(item.get("referred_by_tg_id") or 0)
         referred_by_username = str(item.get("referred_by_username") or "").strip()
         referral_note = ""
@@ -3240,23 +3021,7 @@ def users_page(
             ref_label = _panel_user_label(referred_by_tg_id, referred_by_username, comment=item.get("referred_by_notes"))
             referral_note = " · пригласил: " + _panel_user_link(referred_by_tg_id, ref_label)
         search_blob = " ".join([str(display_name), str(item.get("email") or ""), str(item.get("username") or ""), "@" + str(item.get("username") or "").lstrip("@"), str(tg_id), referred_by_username, str(referred_by_tg_id)]).casefold()
-        quota_value = item.get("quota_remaining")
-        try:
-            quota_number = float(quota_value) if quota_value is not None else None
-        except (TypeError, ValueError, OverflowError):
-            quota_number = None
-        quota_sort = str(int(quota_number)) if quota_number is not None and math.isfinite(quota_number) else "Infinity"
-        remaining_value = item.get("remaining_days")
-        try:
-            remaining_number = float(remaining_value)
-        except (TypeError, ValueError, OverflowError):
-            remaining_number = 0.0
-        if math.isinf(remaining_number) and remaining_number > 0:
-            remaining_sort = 2147483647
-        elif math.isfinite(remaining_number):
-            remaining_sort = remaining_number
-        else:
-            remaining_sort = 0
+        quota_sort = "Infinity" if quota_number == math.inf else str(quota_number)
         telegram_available = bool(item.get("telegram_available", True))
         telegram_reason = str(item.get("telegram_unavailable_reason") or "").strip()
         telegram_badge = status_badge(telegram_available, "Telegram доступен", "Telegram недоступен")
@@ -3274,27 +3039,19 @@ def users_page(
         )
     source_notice = ""
     if snapshot.get("stale"):
-        source_notice = f'<div class="notice">Показан локальный кэш: {html.escape(str(snapshot.get("error") or "3x-ui API недоступна"))}</div>'
-    body = f'''<header><div><h1>Пользователи</h1><div class="subtitle">{api_source_badge(bool(snapshot.get("stale")))}</div></div><details class="user-tools" open><summary>Действия</summary><div class="actions"><a class="button secondary" href="/users/expiry-snapshots">Сверка сроков и снимки</a><form id="subscription-refresh-form" class="inline" method="post" action="/users/refresh-subscription-links"><input type="hidden" name="csrf_token" value="{html.escape(session_csrf_token(request), quote=True)}"><button id="subscription-refresh-start" class="secondary" type="submit">↻ Обновить ссылки</button></form><a class="button secondary" href="/broadcast">✉ Массовая рассылка</a><a class="button secondary" href="/users/import-identities">Импорт привязок</a><form class="inline" method="post" action="/users/import-to-3xui" onsubmit="return confirm('Синхронизировать зарегистрированных Telegram-пользователей с текущим 3x-ui?')"><button class="secondary" type="submit">⬆ Загрузить в 3x-ui</button></form><a class="button" href="/users/new">＋ Создать пользователя</a></div></details></header><section id="subscription-refresh-panel" class="card subscription-refresh-panel" style="display:none"><div class="section-title"><h2>Обновление ссылок подписки</h2><span id="subscription-refresh-badge" class="badge">Ожидание</span></div><div class="subscription-refresh-progress"><div class="progress large"><span id="subscription-refresh-progress-bar" style="width:0%"></span></div><div class="progress-meta"><span id="subscription-refresh-progress-text">Подготовка…</span><span id="subscription-refresh-progress-percent">0%</span></div></div><div class="subscription-refresh-stats"><span>Обработано <b id="subscription-refresh-processed">0</b></span><span>Отправлено <b id="subscription-refresh-delivered">0</b></span><span>Пропущено <b id="subscription-refresh-skipped">0</b></span><span>Ошибок <b id="subscription-refresh-failed">0</b></span></div><div class="subscription-refresh-current" id="subscription-refresh-current"></div><details class="subscription-refresh-log" open><summary>Журнал выполнения</summary><pre id="subscription-refresh-log-body">Ожидание запуска…</pre></details></section><div id="subscription-refresh-status" class="notice" style="display:none"></div>{source_notice}
+        source_notice = '<div class="notice">Показан локальный кэш. Не удалось получить свежие данные 3x-ui.</div>'
+    menu_fallback = ""
+    if defer_menus:
+        query = urlencode({"sort": sort, "order": order, "all_actions": 1})
+        menu_fallback = f'<a data-user-full-list href="?{html.escape(query)}">Показать все действия без JavaScript</a>'
+        menu_fallback += "".join(
+            f'<template id="user-menu-{int(enabled)}">{_user_actions_html(1, False, enabled, menu_template=True)}</template>'
+            for enabled in (False, True)
+        )
+    body = f'''<header><div><h1>Пользователи</h1><div class="subtitle">{api_source_badge(bool(snapshot.get("stale")))}</div></div><details class="user-tools" open><summary>Действия</summary><div class="actions"><a class="button secondary" href="/users/expiry-snapshots">Сверка сроков и снимки</a><a class="button secondary" href="/subscription-tools">↻ Ссылки подписок</a><a class="button secondary" href="/broadcast">✉ Массовая рассылка</a><a class="button secondary" href="/users/import-identities">Импорт привязок</a><form class="inline" method="post" action="/users/import-to-3xui" onsubmit="return confirm('Синхронизировать зарегистрированных Telegram-пользователей с текущим 3x-ui?')"><button class="secondary" type="submit">⬆ Загрузить в 3x-ui</button></form><a class="button" href="/users/new">＋ Создать пользователя</a></div></details></header>{source_notice}
 
-<div class="toolbar"><div class="toolbar-filter" role="search" data-user-filter-form data-initial-status="{html.escape(status, quote=True)}" data-initial-sort="{html.escape(sort, quote=True)}" data-initial-order="{html.escape(order, quote=True)}" data-initial-query="{html.escape(q, quote=True)}" autocomplete="off"><label class="sr-only" for="user-filter-search">Поиск пользователя</label><input id="user-filter-search" value="{html.escape(q)}" placeholder="Имя, ID, @ник или email" type="search" inputmode="search" autocomplete="off" autocapitalize="none" autocorrect="off" spellcheck="false" aria-autocomplete="none" enterkeyhint="search" data-1p-ignore="true" data-lpignore="true" data-bwignore="true" data-form-type="other" data-purpose="user-search" data-testid="user-search"><details class="user-tools user-filters" open><summary>Фильтры и сортировка</summary><div class="user-filter-options"><select name="status" aria-label="Статус подписки" data-filter-status><option value="all">Все</option><option value="active" {'selected' if status=='active' else ''}>Активные</option><option value="expired" {'selected' if status=='expired' else ''}>Истёкшие</option><option value="blocked" {'selected' if status=='blocked' else ''}>Заблокированные</option><option value="family" {'selected' if status=='family' else ''}>Семейные</option><option value="none" {'selected' if status=='none' else ''}>Без подписки</option><option value="unregistered" {'selected' if status=='unregistered' else ''}>Не зарегистрированные</option><option value="online" {'selected' if status=='online' else ''}>Сейчас онлайн</option></select><select name="sort" aria-label="Сортировать по" data-filter-sort><option value="remaining" {'selected' if sort=='remaining' else ''}>По остатку срока</option><option value="last_online" {'selected' if sort=='last_online' else ''}>По последнему онлайн</option><option value="traffic" {'selected' if sort=='traffic' else ''}>По объёму трафика</option><option value="quota" {'selected' if sort=='quota' else ''}>По остатку лимита</option><option value="name" {'selected' if sort=='name' else ''}>По имени</option><option value="registration" {'selected' if sort=='registration' else ''}>По дате регистрации</option></select><select name="order" aria-label="Порядок сортировки" data-filter-order><option value="asc" {'selected' if order=='asc' else ''}>По возрастанию</option><option value="desc" {'selected' if order=='desc' else ''}>По убыванию</option></select></div></details></div></div><div class="users-list-summary"><span id="users-visible-count">0</span> из <span id="users-total-count">{len(cards)}</span> пользователей</div><div class="actions" data-user-pagination data-initial-page="{max(1, page_number)}"><button type="button" class="secondary" data-page-prev>← Назад</button><span data-page-label></span><button type="button" class="secondary" data-page-next>Далее →</button></div><div class="user-list">{''.join(cards) or '<div class="card">Пользователи не найдены.</div>'}</div>'''
+<div class="toolbar"><div class="toolbar-filter" role="search" data-user-filter-form data-initial-status="{html.escape(status, quote=True)}" data-initial-sort="{html.escape(sort, quote=True)}" data-initial-order="{html.escape(order, quote=True)}" data-initial-query="{html.escape(q, quote=True)}" autocomplete="off"><label class="sr-only" for="user-filter-search">Поиск пользователя</label><input id="user-filter-search" value="{html.escape(q)}" placeholder="Имя, ID, @ник или email" type="search" inputmode="search" autocomplete="off" autocapitalize="none" autocorrect="off" spellcheck="false" aria-autocomplete="none" enterkeyhint="search" data-1p-ignore="true" data-lpignore="true" data-bwignore="true" data-form-type="other" data-purpose="user-search" data-testid="user-search"><details class="user-tools user-filters" open><summary>Фильтры и сортировка</summary><div class="user-filter-options"><select name="status" aria-label="Статус подписки" data-filter-status><option value="all">Все</option><option value="active" {'selected' if status=='active' else ''}>Активные</option><option value="expired" {'selected' if status=='expired' else ''}>Истёкшие</option><option value="blocked" {'selected' if status=='blocked' else ''}>Заблокированные</option><option value="family" {'selected' if status=='family' else ''}>Семейные</option><option value="none" {'selected' if status=='none' else ''}>Без подписки</option><option value="unregistered" {'selected' if status=='unregistered' else ''}>Не зарегистрированные</option><option value="online" {'selected' if status=='online' else ''}>Сейчас онлайн</option></select><select name="sort" aria-label="Сортировать по" data-filter-sort><option value="remaining" {'selected' if sort=='remaining' else ''}>По остатку срока</option><option value="last_online" {'selected' if sort=='last_online' else ''}>По последнему онлайн</option><option value="traffic" {'selected' if sort=='traffic' else ''}>По объёму трафика</option><option value="quota" {'selected' if sort=='quota' else ''}>По остатку лимита</option><option value="name" {'selected' if sort=='name' else ''}>По имени</option><option value="registration" {'selected' if sort=='registration' else ''}>По дате регистрации</option></select><select name="order" aria-label="Порядок сортировки" data-filter-order><option value="asc" {'selected' if order=='asc' else ''}>По возрастанию</option><option value="desc" {'selected' if order=='desc' else ''}>По убыванию</option></select></div></details></div></div><div class="users-list-summary"><span id="users-visible-count" aria-live="polite">{len(cards)}</span> из <span id="users-total-count">{len(cards)}</span> пользователей</div><div class="actions" data-user-pagination data-page-size="{page_size}" data-initial-page="{max(1, page_number)}"><button type="button" class="secondary" data-page-prev>← Назад</button><span data-page-label aria-live="polite"></span><button type="button" class="secondary" data-page-next>Далее →</button></div>{menu_fallback}<div class="user-list">{''.join(cards) or '<div class="card">Пользователи не найдены.</div>'}</div>'''
     scripts = f'<script src="{html.escape(public_path("/static/users.js"), quote=True)}?v={_panel_asset_version()}" defer></script>'
-    # This operation now has a dedicated navigation section.  Strip the old
-    # control and persistent completed-status card from the Users workspace.
-    body = re.sub(
-        r'<form id="subscription-refresh-form".*?</form>',
-        '<a class="button secondary" href="/subscription-tools">↻ Ссылки подписок</a>',
-        body,
-        count=1,
-        flags=re.S,
-    )
-    body = re.sub(
-        r'<section id="subscription-refresh-panel".*?</section><div id="subscription-refresh-status".*?</div>',
-        '',
-        body,
-        count=1,
-        flags=re.S,
-    )
     return page(request, "Пользователи", body, "users", scripts, unread_total=int(unread_snapshot.get("total") or 0))
 
 
@@ -3497,9 +3254,18 @@ def user_xui_clients_api(request: Request, tg_id: int, q: str = ""):
     needle = str(q or "").strip().lower()
     try:
         snapshot = fetch_snapshot_sync(force=True)
-    except Exception as error:
-        return JSONResponse({"ok": False, "detail": f"Не удалось получить список клиентов 3x-ui: {error}"}, status_code=502)
-    clients = snapshot.get("clients") if isinstance(snapshot, dict) else []
+    except Exception:
+        snapshot = None
+    if isinstance(snapshot, dict) and (snapshot.get("stale") or snapshot.get("error")):
+        warning = "Список 3x-ui устарел. Повторите поиск перед привязкой."
+        return JSONResponse({
+            "ok": False, "items": [], "stale": True, "detail": warning, "snapshot_error": warning,
+        }, status_code=503)
+    if not isinstance(snapshot, dict) or not isinstance(snapshot.get("clients"), list):
+        return JSONResponse({
+            "ok": False, "items": [], "detail": "Не удалось получить список клиентов 3x-ui. Повторите поиск позже.",
+        }, status_code=502)
+    clients = snapshot["clients"]
     with database() as connection:
         local_rows = connection.execute(
             "SELECT tg_id,email,uuid,username FROM users WHERE tg_id<>?", (int(tg_id),)
@@ -3507,7 +3273,7 @@ def user_xui_clients_api(request: Request, tg_id: int, q: str = ""):
     by_email = {str(row["email"] or "").strip().lower(): dict(row) for row in local_rows if str(row["email"] or "").strip()}
     by_uuid = {str(row["uuid"] or "").strip().lower(): dict(row) for row in local_rows if str(row["uuid"] or "").strip()}
     result = []
-    for item in clients if isinstance(clients, list) else []:
+    for item in clients:
         if not isinstance(item, dict):
             continue
         email = str(item.get("email") or "").strip()
@@ -3536,8 +3302,8 @@ def user_xui_clients_api(request: Request, tg_id: int, q: str = ""):
     return JSONResponse({
         "ok": True,
         "items": result,
-        "stale": bool(snapshot.get("stale")),
-        "snapshot_error": str(snapshot.get("error") or ""),
+        "stale": False,
+        "snapshot_error": "",
     })
 
 
@@ -3557,16 +3323,18 @@ def bind_3xui_user(
         result = identity_migration.assign_existing_panel_client(
             int(new_tg_id), email, username or None, db_path=config.DB_PATH,
         )
-    except Exception as error:
-        set_flash(request, f"Не удалось привязать клиента 3x-ui: {error}", "bad")
+    except Exception:
+        set_flash(request, "Не удалось подтвердить привязку клиента 3x-ui. Проверьте профиль перед повтором.", "bad")
         return RedirectResponse(public_path(f"/users/id/{tg_id}"), 303)
     actor = str(request.session.get("user", "web"))
     try:
         registration_access.authorize_admin_user_sync(
             int(new_tg_id), username or None, None, actor=actor
         )
-    except Exception as error:
-        set_flash(request, f"Клиент привязан, но статус Telegram не удалось обновить: {error}", "warn")
+    except Exception:
+        set_flash(request, "Клиент привязан, но статус Telegram не удалось обновить. Проверьте карточку пользователя.", "warn")
+    else:
+        set_flash(request, "Существующий клиент 3x-ui привязан. Подписка, UUID и история сохранены.", "good")
     audit(actor, "bind_3xui_client", f"{tg_id}->{new_tg_id}:{email}")
     user_events.safe_record_event(
         int(new_tg_id),
@@ -3578,7 +3346,6 @@ def bind_3xui_user(
         metadata={"old_tg_id": int(tg_id), "new_tg_id": int(new_tg_id), "email": email},
         db_path=config.DB_PATH,
     )
-    set_flash(request, "Существующий клиент 3x-ui привязан. Подписка, UUID и история сохранены.", "good")
     return RedirectResponse(public_path(f"/users/id/{new_tg_id}"), 303)
 
 
@@ -3830,6 +3597,11 @@ const bindTarget=document.getElementById('bind-xui-target');
 const bindUsername=document.getElementById('bind-xui-username');
 const bindConfirm=document.getElementById('bind-xui-confirm-text');
 const bindEndpoint={json.dumps(xui_clients_url)};
+function resetBindSelection(){{
+  bindForm.style.display='none';
+  bindEmail.value=bindTarget.value=bindUsername.value=bindConfirm.textContent='';
+}}
+bindTargetUser?.addEventListener('change',resetBindSelection);
 function renderBindItems(items){{
   bindResult.textContent='';
   if(!items.length){{bindResult.textContent='Клиенты не найдены.';return;}}
@@ -3854,8 +3626,16 @@ function renderBindItems(items){{
   }});
 }}
 if(bindSearchButton)bindSearchButton.addEventListener('click',async()=>{{
+  resetBindSelection();
   const q=String(bindSearch.value||'').trim();bindSearchButton.disabled=true;bindResult.textContent='Получаю актуальный список 3x-ui…';
-  try{{const response=await fetch(bindEndpoint+(q?'?q='+encodeURIComponent(q):''),{{cache:'no-store',credentials:'same-origin',headers:{{Accept:'application/json'}}}});const data=await response.json();if(!response.ok||!data.ok)throw new Error(data.detail||'Ошибка 3x-ui');renderBindItems(data.items||[]);if(data.stale&&data.snapshot_error)bindResult.insertAdjacentHTML('beforeend','<div class="muted" style="width:100%">Снимок помечен как устаревший: '+String(data.snapshot_error).replace(/[<>&]/g,'')+'</div>');}}catch(error){{bindResult.textContent=error.message||'Не удалось получить список клиентов';}}finally{{bindSearchButton.disabled=false;}}
+  try{{
+    const response=await fetch(bindEndpoint+(q?'?q='+encodeURIComponent(q):''),{{cache:'no-store',credentials:'same-origin',headers:{{Accept:'application/json'}}}});
+    const data=await response.json();
+    if(data.stale){{bindResult.textContent='Список 3x-ui устарел. Повторите поиск перед привязкой.';return;}}
+    if(!response.ok||!data.ok){{bindResult.textContent=data.detail||'Ошибка 3x-ui';return;}}
+    renderBindItems(data.items||[]);
+  }}catch{{bindResult.textContent='Не удалось получить список клиентов. Повторите поиск позже.';}}
+  finally{{bindSearchButton.disabled=false;}}
 }});
 }})();</script>'''
     body += f'<section class="card" style="margin-top:14px"><h2>Удаление персональных данных</h2><p>Отдельное действие удаляет текущие локальные данные и отзывает доступ VPN. Обычное удаление сохраняет историю.</p><a class="button danger" href="/users/id/{int(tg_id)}/privacy">Просмотреть условия и подтвердить ID</a></section>'
@@ -4771,15 +4551,11 @@ def create_user(request: Request, tg_id: str = Form(""), username: str = Form(),
         )
         email = result.email
     except Exception as error:
-        raise HTTPException(502, f"3x-ui не приняла создание пользователя: {error}") from error
-    sync_warning = ""
-    try:
-        fetch_and_sync(force=True, db_path=config.DB_PATH)
-    except Exception as error:
-        # 3x-ui creation already succeeded; a refresh failure must not turn a
-        # successful creation into HTTP 502. The next refresh can reconcile it.
-        sync_warning = f" Данные панели будут синхронизированы при следующем обновлении: {error}"
-        LOGGER.warning("Пользователь %s создан в 3x-ui, но fetch_and_sync не выполнен: %s", parsed, error)
+        raise HTTPException(502, "Не удалось подтвердить создание или продление в 3x-ui. Проверьте профиль перед повтором.") from error
+    sync_warning = refresh_warning(
+        lambda: fetch_and_sync(force=True, db_path=config.DB_PATH),
+        email=email, enabled=True, expiry_time=result.expiry_time,
+    )
     actor = str(request.session.get("user", "web"))
     auth_warning = ""
     if parsed > 0:
@@ -4787,14 +4563,13 @@ def create_user(request: Request, tg_id: str = Form(""), username: str = Form(),
             registration_access.authorize_admin_user_sync(
                 parsed, None if parsed > 0 else username, None, actor=actor
             )
-        except Exception as error:
-            # The 3x-ui account already exists. Report the secondary auth
-            # problem without converting the successful primary action to 500.
-            auth_warning = f" Telegram-привязка не зафиксирована автоматически: {error}"
-            LOGGER.exception("Доступ создан в 3x-ui, но Telegram-авторизация не зафиксирована tg_id=%s", parsed)
+        except Exception:
+            auth_warning = " Telegram-привязка не зафиксирована автоматически. Проверьте её в карточке."
+            LOGGER.warning("После изменения профиля не удалось зафиксировать Telegram-привязку")
     audit(actor, "create_user", email)
     user_events.safe_record_event(parsed, username=username, direction="system", event_type="subscription_created" if result.created else "subscription_extended", text=f"Доступ {'создан' if result.created else 'продлён'} на {days} дн.", actor=actor, metadata={"email": email, "days": days, "telegram_linked": parsed > 0}, db_path=config.DB_PATH)
-    set_flash(request, f"Пользователь {username} {'создан' if result.created else 'найден и продлён'}" + (" без Telegram-привязки" if parsed < 0 else "") + sync_warning + auth_warning, "warn" if (sync_warning or auth_warning) else "good")
+    success = f"Пользователь {username} {'создан' if result.created else 'найден и продлён'}" + (" без Telegram-привязки" if parsed < 0 else "")
+    set_flash(request, (sync_warning.strip() or success) + auth_warning, "warn" if (sync_warning or auth_warning) else "good")
     return RedirectResponse(public_path("/users"), 303)
 
 
@@ -4811,7 +4586,7 @@ def adjust_days(request: Request, tg_id: int, days: int = Form(), return_to: str
             str(row["email"]), days_delta=days, tg_id=tg_id if tg_id > 0 else None
         )
     except Exception as error:
-        raise HTTPException(502, f"3x-ui отклонила изменение срока: {error}") from error
+        raise HTTPException(502, "Не удалось подтвердить изменение срока в 3x-ui. Проверьте профиль перед повтором.") from error
     local_warning = ""
     try:
         with database() as connection:
@@ -4819,15 +4594,13 @@ def adjust_days(request: Request, tg_id: int, days: int = Form(), return_to: str
                 "UPDATE users SET expiry_time=?,enable=?,last_reminder_days=-1 WHERE tg_id=?",
                 (int(result.get("expiry_time") or 0), int(bool(result.get("enable"))), tg_id),
             )
-    except Exception as error:
-        local_warning = f" Локальная запись не обновлена автоматически: {error}"
-        LOGGER.exception("Срок пользователя %s изменён в 3x-ui, но локальная users запись не обновлена", tg_id)
-    sync_warning = ""
-    try:
-        fetch_and_sync(force=True, db_path=config.DB_PATH)
-    except Exception as error:
-        sync_warning = f" Синхронизация будет повторена автоматически: {error}"
-        LOGGER.warning("Срок пользователя %s изменён, но fetch_and_sync не выполнен: %s", tg_id, error)
+    except Exception:
+        local_warning = " Первичное обновление локальной записи не удалось."
+        LOGGER.warning("После изменения срока не удалось обновить локальную запись")
+    sync_warning = refresh_warning(
+        lambda: fetch_and_sync(force=True, db_path=config.DB_PATH),
+        email=str(row["email"]), enabled=bool(result.get("enable")), expiry_time=result.get("expiry_time"),
+    )
     audit(str(request.session.get("user", "web")), "adjust_user_days", f"{tg_id}: {days:+d}")
     user_events.safe_record_event(
         tg_id,
@@ -4841,7 +4614,8 @@ def adjust_days(request: Request, tg_id: int, days: int = Form(), return_to: str
     )
     verb = "Добавлено" if days > 0 else "Убавлено"
     warning_text = local_warning + sync_warning
-    set_flash(request, f"{verb} {abs(days)} дн. Новый срок: {fmt_date(int(result.get('expiry_time') or 0))}" + warning_text, "warn" if warning_text else "good")
+    success = f"{verb} {abs(days)} дн. Новый срок: {fmt_date(int(result.get('expiry_time') or 0))}"
+    set_flash(request, ("" if sync_warning else success) + warning_text, "warn" if warning_text else "good")
     return RedirectResponse(public_path(f"/users/id/{tg_id}" if return_to == "detail" else "/users"), 303)
 
 
@@ -4914,13 +4688,11 @@ def toggle_user(request: Request, tg_id: int):
     try:
         set_client_status_sync(str(row["email"]), new_state)
     except Exception as error:
-        raise HTTPException(502, f"3x-ui отклонила изменение статуса: {error}") from error
-    sync_warning = ""
-    try:
-        fetch_and_sync(force=True, db_path=config.DB_PATH)
-    except Exception as error:
-        sync_warning = f" Синхронизация будет повторена автоматически: {error}"
-        LOGGER.warning("Статус пользователя %s изменён, но fetch_and_sync не выполнен: %s", tg_id, error)
+        raise HTTPException(502, "Не удалось подтвердить изменение статуса в 3x-ui. Проверьте профиль перед повтором.") from error
+    sync_warning = refresh_warning(
+        lambda: fetch_and_sync(force=True, db_path=config.DB_PATH),
+        email=str(row["email"]), enabled=new_state,
+    )
     audit(str(request.session.get("user", "web")), "toggle_user", f"{tg_id}: {new_state}")
     user_events.safe_record_event(
         tg_id,
@@ -4931,7 +4703,8 @@ def toggle_user(request: Request, tg_id: int):
         actor=str(request.session.get("user", "web")),
         db_path=config.DB_PATH,
     )
-    set_flash(request, ("Пользователь включён" if new_state else "Пользователь заблокирован") + sync_warning, "warn" if sync_warning else "good")
+    success = "Пользователь включён" if new_state else "Пользователь заблокирован"
+    set_flash(request, sync_warning.strip() or success, "warn" if sync_warning else "good")
     return RedirectResponse(public_path("/users"), 303)
 
 
@@ -5443,11 +5216,11 @@ def release_payment_ocr(request: Request, payment_id: int, csrf_token: str = For
 
 
 def _notify_payment_payer(payer_id: int | None, owner_id: int, payment_id: int, approved: bool) -> None:
-    if not payer_id or int(payer_id) <= 0 or int(payer_id) == int(owner_id):
+    notice = payer_notice(payer_id, owner_id, payment_id, approved)
+    if notice is None:
         return
-    text = (f"✅ Ваш платёж №{payment_id} подтверждён." if approved else
-            f"❌ Чек №{payment_id} отклонён. Если перевод прошёл, обратитесь в поддержку.")
-    telegram_send(int(payer_id), text, message_kind="service", event_type="payment_notification" if approved else "payment_declined_notification")
+    recipient, text = notice
+    telegram_send(recipient, text, message_kind="service", event_type="payment_notification" if approved else "payment_declined_notification")
 
 
 def approve_payment_logic(payment_id: int, *, accept_original_quote: bool = False) -> tuple[bool, str]:
@@ -5899,29 +5672,11 @@ def _read_service_logs(service: str, lines: int, level: str = "", query: str = "
 @app.get("/audit", response_class=HTMLResponse)
 def audit_page(request: Request, actor: str = "", action: str = "", q: str = "", limit: int = 200):
     require_auth(request)
-    safe_limit = max(25, min(int(limit), 1000))
-    actor = str(actor or "").strip()[:128]
-    action = str(action or "").strip()[:128]
-    q = str(q or "").strip()[:300]
-    clauses: list[str] = []
-    params: list[Any] = []
-    if actor:
-        clauses.append("actor LIKE ?")
-        params.append(f"%{actor}%")
-    if action:
-        clauses.append("action LIKE ?")
-        params.append(f"%{action}%")
-    if q:
-        clauses.append("(details LIKE ? OR actor LIKE ? OR action LIKE ?)")
-        pattern = f"%{q}%"
-        params.extend([pattern, pattern, pattern])
-    where = (" WHERE " + " AND ".join(clauses)) if clauses else ""
+    filters = AuditFilter.from_request(actor, action, q, limit)
     with database() as connection:
-        rows = connection.execute(
-            f"SELECT id,created_at,actor,action,details FROM audit_log{where} ORDER BY id DESC LIMIT ?",
-            (*params, safe_limit),
-        ).fetchall()
+        rows = read_audit_entries(connection, filters)
         actions = [row[0] for row in connection.execute("SELECT DISTINCT action FROM audit_log WHERE action IS NOT NULL AND action<>'' ORDER BY action LIMIT 200").fetchall()]
+    actor, action, q, safe_limit = filters
     rows_html = []
     for row in rows:
         details = audit_details_label(row[4], row[3])
@@ -5941,28 +5696,9 @@ def audit_page(request: Request, actor: str = "", action: str = "", q: str = "",
 @app.get("/api/audit", response_class=JSONResponse)
 def audit_api(request: Request, actor: str = "", action: str = "", q: str = "", limit: int = 200):
     require_auth(request)
-    safe_limit = max(25, min(int(limit), 1000))
-    actor = str(actor or "").strip()[:128]
-    action = str(action or "").strip()[:128]
-    q = str(q or "").strip()[:300]
-    clauses: list[str] = []
-    params: list[Any] = []
-    if actor:
-        clauses.append("actor LIKE ?")
-        params.append(f"%{actor}%")
-    if action:
-        clauses.append("action LIKE ?")
-        params.append(f"%{action}%")
-    if q:
-        clauses.append("(details LIKE ? OR actor LIKE ? OR action LIKE ?)")
-        pattern = f"%{q}%"
-        params.extend([pattern, pattern, pattern])
-    where = (" WHERE " + " AND ".join(clauses)) if clauses else ""
+    filters = AuditFilter.from_request(actor, action, q, limit)
     with database() as connection:
-        rows = connection.execute(
-            f"SELECT id,created_at,actor,action,details FROM audit_log{where} ORDER BY id DESC LIMIT ?",
-            (*params, safe_limit),
-        ).fetchall()
+        rows = read_audit_entries(connection, filters)
     return {"items": [{**dict(row), "created_at": fmt_audit_timestamp(row[1]), "action_label": audit_action_label(row[3]), "details_label": audit_details_label(row[4], row[3])} for row in rows]}
 
 

@@ -1,80 +1,34 @@
-import ast
 from datetime import datetime, timedelta, timezone
-import html
-import re
-from pathlib import Path
+import sys
 from types import SimpleNamespace
+from unittest.mock import patch
+
+with patch.dict(sys.modules, {"config": sys.modules.get("config", SimpleNamespace())}):
+    from services import subscription_report as report_service
 
 
-ROOT = Path(__file__).resolve().parents[1]
 NOW_SECONDS = 1_800_000_000
 NOW_MS = NOW_SECONDS * 1000
 DAY_MS = 86_400_000
 YEKATERINBURG = timezone(timedelta(hours=5))
 
 
-def _subscription_datetime(stamp):
-    return datetime.fromtimestamp(stamp / 1000, tz=YEKATERINBURG)
-
-
-def _extract(name, *, async_function=False):
-    tree = ast.parse((ROOT / "app/main.py").read_text(encoding="utf-8"))
-    kind = ast.AsyncFunctionDef if async_function else ast.FunctionDef
-    node = next(n for n in tree.body if isinstance(n, kind) and n.name == name)
-    node.decorator_list = []
-    for arg in (*node.args.posonlyargs, *node.args.args, *node.args.kwonlyargs):
-        arg.annotation = None
-    node.args.vararg = node.args.kwarg = None
-    node.returns = None
-    return node
-
-
 def _report(rows, expected_price=None):
-    class Result:
-        def __init__(self, records):
-            self.records = records
-
-        def fetchall(self):
-            return self.records
-
     class Connection:
-        def __enter__(self):
-            return self
-
-        def __exit__(self, *_args):
-            return False
-
         def execute(self, sql, _params=()):
-            return Result(rows if "FROM users u" in sql else [])
+            return SimpleNamespace(fetchall=lambda: rows if "FROM users u" in sql else [])
 
-    ns = {
-        "database_adapter": SimpleNamespace(connect=lambda *_a, **_k: Connection()),
-        "config": SimpleNamespace(DB_PATH="unused", SUBSCRIPTION_DAYS=30),
-        "time": SimpleNamespace(time=lambda: NOW_SECONDS),
-        "html": html,
-        "billing": SimpleNamespace(
-            telegram_identity_label=lambda tg_id, username, display, notes: f"@{username}" if username else (notes or f"ID {tg_id}"),
-            expected_payment_amount=lambda *_a: expected_price,
-        ),
-        "latest_trusted_telegram_usernames": lambda _events: {},
-        "normalize_username": lambda value, _tg_id: str(value or "").lstrip("@"),
-        "logger": SimpleNamespace(warning=lambda *_a: None, debug=lambda *_a: None),
-        "SUBSCRIPTION_REPORT_PAGE_SIZE": 8,
-        "re": re,
-        "subscription_datetime": _subscription_datetime,
-        "format_subscription_expiry": lambda stamp: (
-            f"{_subscription_datetime(stamp):%d.%m.%Y %H:%M:%S} (Екатеринбург)"
-            if stamp > 0 else "Бессрочно"
-        ),
-    }
-    exec(compile(ast.Module(body=[_extract("subscription_report_text")], type_ignores=[]), "subscription_report_text", "exec"), ns)
-    return ns["subscription_report_text"]
+    def render(page_no=1, filter_key="all"):
+        prices = {row[2]: expected_price for row in rows}
+        with patch.object(report_service.billing, "expected_payment_amounts", return_value=prices):
+            return report_service.render(Connection(), page_no, filter_key, now_ms=NOW_MS)
+
+    return render
 
 
 def _row(tg_id, username="", notes="", expiry=0, *, has_sub=False, enabled=True, reminder=-1, family=False):
-    # Preserve the SELECT's positional column order in subscription_report_text.
-    return (username, "", tg_id, expiry, reminder, int(enabled), "uuid" if has_sub else "", "", "", "active",
-            tg_id, "", "uuid" if has_sub else "", "", 0, None, reminder, notes, int(family), None, None)
+    return (username, "", tg_id, expiry, reminder, int(enabled), "uuid" if has_sub else "", "", "",
+            tg_id, "", "uuid" if has_sub else "", "", 0, None, reminder, notes, tg_id if family else None)
 
 
 def test_admin_report_groups_soon_active_expired_and_unpaid_with_safe_identity_links():
@@ -143,10 +97,13 @@ def test_family_custom_renewal_amount_is_shown_without_claiming_purchase_period(
 
 
 def test_splitter_keeps_utf16_length_under_telegram_limit_at_boundary():
-    splitter = _extract("split_subscription_report")
-    ns = {"re": re}
-    exec(compile(ast.Module(body=[splitter], type_ignores=[]), "split_subscription_report", "exec"), ns)
     text = ("🙂&amp;" * 900) + "\n"
-    chunks = ns["split_subscription_report"](text, max_length=4096)
+    chunks = report_service.split_subscription_report(text, max_length=4096)
     assert "".join(chunks) == text
     assert all(len(chunk.encode("utf-16-le")) // 2 <= 4096 for chunk in chunks)
+
+def test_deferred_expiry_is_active_but_not_lifetime():
+    text = _report([_row(790, "deferred", expiry=-30 * DAY_MS, has_sub=True)])(1, "active")
+    assert "@deferred" in text
+    assert "Ожидает первого подключения" in text and "После первого подключения" in text
+    assert "Осталось: —" in text and "∞" not in text and "Активна · бессрочно" not in text

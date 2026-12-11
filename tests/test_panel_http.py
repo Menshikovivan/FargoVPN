@@ -184,6 +184,19 @@ assert overview.status_code == 200, (overview.status_code, overview.text[:1000])
 assert "Обзор" in overview.text and "Всего пользователей" in overview.text
 assert "Истёка" not in overview.text
 assert 'data-dashboard-messages' in overview.text
+with patch.object(web, "fetch_snapshot_sync", return_value={"stale": True, "error": "internal-detail", "online": set()}):
+    web.ONLINE_HISTORY.clear()
+    response = client.get("/api/online-metrics")
+    assert response.status_code == 200 and response.json()["stale"]
+    assert "internal-detail" not in response.text and not web.ONLINE_HISTORY
+with patch.object(web, "fetch_snapshot_sync", side_effect=RuntimeError("internal-detail")):
+    response = client.get("/api/online-metrics")
+    assert response.status_code == 200 and response.json()["stale"]
+    assert "internal-detail" not in response.text
+with patch.object(web, "fetch_snapshot_sync", return_value={"stale": False, "online": {"a", "b"}}):
+    response = client.get("/api/online-metrics")
+    assert response.json()["count"] == 2 and not response.json()["stale"]
+    assert len(web.ONLINE_HISTORY) == 1
 unread_only = client.get("/api/panel/messages/unread")
 assert unread_only.status_code == 200 and "overview" not in unread_only.json()
 live_overview = client.get("/api/panel/messages/unread?overview=true")
@@ -219,6 +232,24 @@ unauthorized_html = client.post("/users/123/message", follow_redirects=False)
 assert unauthorized_html.status_code == 303, (unauthorized_html.status_code, unauthorized_html.text[:300])
 for route in ("/settings", "/updates", "/diagnostics", "/api/diagnostics"):
     assert client.get(route, follow_redirects=False).status_code in (401, 303)
+# Same signed session, exactly one navigation after a fetch-based POST.
+client = TestClient(web.app, base_url="https://testserver")
+@web.app.post("/test-flash")
+def notice(request: web.Request):
+    web.set_flash(request, "<unverified>", "warn")
+    return web.RedirectResponse("/test-result?q=1", 303)
+
+@web.app.get("/test-result")
+def result_page(request: web.Request):
+    return web.HTMLResponse(web.pop_flash(request))
+
+r = client.post("/test-flash", follow_redirects=False)
+assert r.status_code == 303 and r.headers["location"] == "/test-result?q=1"
+r = client.post("/test-flash", headers={"X-Fargo-Navigate": "1"}, follow_redirects=False)
+assert r.status_code == 200 and "location" not in r.headers
+assert r.headers["x-fargo-location"] == "/test-result?q=1"
+assert client.get(r.headers["x-fargo-location"]).text == '<div class="toast warn-toast">&lt;unverified&gt;</div>'
+assert client.get("/test-result").text == ""
 print("HTTP routes, dashboard with a live user, diagnostics and publisher boundary passed")
 '''
     result = subprocess.run(

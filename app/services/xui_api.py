@@ -17,7 +17,7 @@ import re
 import sqlite3
 import threading
 import time
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import Future, ThreadPoolExecutor, as_completed
 from contextlib import closing
 from datetime import datetime
 from pathlib import Path
@@ -36,21 +36,9 @@ logger = logging.getLogger(__name__)
 
 _CACHE_LOCK = threading.Lock()
 _CACHE_REFRESH_LOCK = threading.Lock()
-_INBOUND_REFRESH_LOCK = threading.Lock()
 _INTERNAL_BASE_LOCK = threading.Lock()
 _INTERNAL_BASE_CACHE: dict[str, Any] = {"value": "", "ts": 0.0, "error": ""}
-_CACHE: dict[str, Any] = {
-    "ts": 0.0,
-    "clients": [],
-    "by_email": {},
-    "by_tg_id": {},
-    "online": set(),
-    "traffic_summary": {},
-    "server_traffic_summary": {},
-    "duplicate_records": 0,
-    "error": "Снимок 3x-ui ещё не загружен",
-    "stale": True,
-}
+_CACHE: dict[str, Any] = {}
 _LAST_SYNCED_LOCK = threading.Lock()
 _LAST_SYNCED: dict[str, float] = {}
 _HTTP_CLIENTS = threading.local()
@@ -59,14 +47,34 @@ _XUI_LAST_REQUEST_AT = 0.0
 _XUI_REQUEST_GATE = threading.BoundedSemaphore(4)
 
 
+def _panel_key() -> bytes:
+    """Identify a panel and its credentials without I/O or storing raw secrets."""
+    fields = ("BASE_URL", "XUI_PANEL_URL", "XUI_INTERNAL_BASE_URL", "XUI_INTERNAL_AUTO_DETECT",
+              "XUI_DB_PATH", "XUI_DB_ENV_FILE", "XUI_POSTGRES_DSN", "XUI_VERIFY_TLS",
+              "MASTER_API_TOKEN", "XUI_USERNAME", "XUI_PASSWORD")
+    values = tuple(str(getattr(config, name, "")) for name in fields)
+    return hashlib.sha256(repr(values).encode()).digest()
+
+
+def _panel_cache_locked() -> dict[str, Any]:
+    """The dictionary identity doubles as a generation for in-flight requests."""
+    global _CACHE
+    key = _panel_key()
+    if _CACHE.get("panel") != key:
+        _CACHE = {"panel": key, "stale": True, "error": "Снимок 3x-ui ещё не загружен"}
+    return _CACHE
+
+
 def _http_client() -> httpx.Client:
     verify = _verify_tls()
+    key = _panel_key()
     client = getattr(_HTTP_CLIENTS, "client", None)
-    if client is None or getattr(_HTTP_CLIENTS, "verify", None) != verify:
+    if client is None or getattr(_HTTP_CLIENTS, "panel", None) != key or _HTTP_CLIENTS.verify != verify:
         if client is not None:
             client.close()
         client = httpx.Client(verify=verify, trust_env=False)
         _HTTP_CLIENTS.client = client
+        _HTTP_CLIENTS.panel = key
         _HTTP_CLIENTS.verify = verify
         _HTTP_CLIENTS.session_signature = None
         _HTTP_CLIENTS.cookie_base = ""
@@ -170,16 +178,17 @@ def _base_url() -> str:
     configured = _configured_internal_base_url()
     if configured:
         return configured
+    key = _panel_key()
     with _INTERNAL_BASE_LOCK:
         cached = str(_INTERNAL_BASE_CACHE.get("value") or "")
         cached_ts = float(_INTERNAL_BASE_CACHE.get("ts") or 0.0)
-        if cached and now - cached_ts < 300:
+        if cached and _INTERNAL_BASE_CACHE.get("panel") == key and 0 <= now - cached_ts < 300:
             return cached
     if bool(getattr(config, "XUI_INTERNAL_AUTO_DETECT", True)):
         detected = _db_xui_internal_base_url()
         if detected:
             with _INTERNAL_BASE_LOCK:
-                _INTERNAL_BASE_CACHE.update({"value": detected, "ts": now, "error": ""})
+                _INTERNAL_BASE_CACHE.update({"panel": key, "value": detected, "ts": now, "error": ""})
             logger.info("3x-ui API uses local endpoint: %s", detected)
             return detected
     return str(config.BASE_URL).rstrip("/")
@@ -512,13 +521,18 @@ def fetch_subscription_settings_sync(force: bool = False) -> dict[str, Any]:
     """Read the live subscription settings from 3x-ui, with a short cache."""
     ttl = max(5, _int(getattr(config, "XUI_SUBSCRIPTION_SETTINGS_CACHE_SECONDS", 30), 30))
     now = time.time()
+    key = _panel_key()
     with _SUB_SETTINGS_LOCK:
         cached = _SUB_SETTINGS_CACHE.get("data")
-        if not force and isinstance(cached, dict) and now - float(_SUB_SETTINGS_CACHE.get("ts", 0.0)) < ttl:
+        if (not force and _SUB_SETTINGS_CACHE.get("panel") == key and isinstance(cached, dict)
+                and 0 <= now - float(_SUB_SETTINGS_CACHE.get("ts", 0.0)) < ttl):
             return dict(cached)
     payload = request_json_sync("POST", "panel/api/setting/defaultSettings", timeout=6.0)
     settings = _normalize_subscription_settings(payload.get("obj"))
     with _SUB_SETTINGS_LOCK:
+        if key != _panel_key():
+            raise RuntimeError("Настройки 3x-ui изменились во время запроса")
+        _SUB_SETTINGS_CACHE["panel"] = key
         _SUB_SETTINGS_CACHE["ts"] = now
         _SUB_SETTINGS_CACHE["data"] = dict(settings)
     return settings
@@ -1174,13 +1188,15 @@ def fetch_control_snapshot_sync(force: bool = False) -> dict[str, Any]:
     """
     ttl = max(15, _int(getattr(config, "XUI_CONTROL_CACHE_SECONDS", 30), 30))
     now = time.time()
+    panel_key = _panel_key()
     with _CONTROL_LOCK:
-        if not force and now - float(_CONTROL_CACHE.get("ts", 0)) < ttl:
+        if not force and _CONTROL_CACHE.get("panel") == panel_key and 0 <= now - _CONTROL_CACHE["ts"] < ttl:
             return _copy_control_snapshot(_CONTROL_CACHE)
     with _CONTROL_REFRESH_LOCK:
         now = time.time()
+        panel_key = _panel_key()
         with _CONTROL_LOCK:
-            if not force and now - float(_CONTROL_CACHE.get("ts", 0)) < ttl:
+            if not force and _CONTROL_CACHE.get("panel") == panel_key and 0 <= now - _CONTROL_CACHE["ts"] < ttl:
                 return _copy_control_snapshot(_CONTROL_CACHE)
         result = {"ts": now, "status": {}, "fail2ban": {}, "xray_metrics": {}, "observatory": {}, "nodes": [], "error": ""}
         errors: list[str] = []
@@ -1221,8 +1237,9 @@ def fetch_control_snapshot_sync(force: bool = False) -> dict[str, Any]:
                     logger.debug("3x-ui optional telemetry %s unavailable: %s", key, exc)
         result["error"] = "; ".join(errors[:3])
         with _CONTROL_LOCK:
-            _CONTROL_CACHE.clear()
-            _CONTROL_CACHE.update(result)
+            if panel_key != _panel_key():
+                return _copy_control_snapshot({"error": "Настройки 3x-ui изменились во время запроса"})
+            _CONTROL_CACHE.update(result, panel=panel_key)
             return _copy_control_snapshot(_CONTROL_CACHE)
 
 
@@ -1257,23 +1274,24 @@ def fetch_client_extra_sync(email: str) -> dict[str, Any]:
 def fetch_snapshot_sync(force: bool = False) -> dict[str, Any]:
     """Fetch and cache current clients, traffic, online status and last-seen data."""
     ttl = max(5, _int(getattr(config, "XUI_CACHE_SECONDS", 15), 15))
-    now = time.time()
     with _CACHE_LOCK:
-        if not force and now - float(_CACHE.get("ts", 0)) < ttl:
-            return _copy_snapshot(_CACHE)
+        cache = _panel_cache_locked()
+        attempt = cache.get("attempt_ts")
+        if not force and attempt is not None and 0 <= time.time() - attempt < ttl:
+            return _copy_snapshot(cache)
 
-    # Single-flight refresh: several panel requests arriving together must not
-    # all query 3x-ui concurrently. This is especially important on small CPUs.
+    # Ordinary dashboard polls never queue behind slow 3x-ui requests.
     if not _CACHE_REFRESH_LOCK.acquire(blocking=force):
         with _CACHE_LOCK:
-            cached = _copy_snapshot(_CACHE)
+            cached = _copy_snapshot(_panel_cache_locked())
         cached["stale"] = True
         return cached
     try:
-        now = time.time()
         with _CACHE_LOCK:
-            if not force and now - float(_CACHE.get("ts", 0)) < ttl:
-                return _copy_snapshot(_CACHE)
+            cache = _panel_cache_locked()
+            attempt = cache.get("attempt_ts")
+            if not force and attempt is not None and 0 <= time.time() - attempt < ttl:
+                return _copy_snapshot(cache)
 
         refresh_started = time.monotonic()
         try:
@@ -1292,8 +1310,7 @@ def fetch_snapshot_sync(force: bool = False) -> dict[str, Any]:
             inbound_rows = None
             expiry_resolved: set[str] = set()
             try:
-                inbound_probe = request_json_sync("GET", "panel/api/inbounds/list")
-                inbound_rows = inbound_probe.get("obj") if isinstance(inbound_probe.get("obj"), list) else []
+                inbound_rows = _inbounds_sync(force=force, snapshot_cache=cache)
                 stats_by_email: dict[str, dict[str, Any]] = {}
                 for inbound in inbound_rows:
                     if not isinstance(inbound, dict):
@@ -1346,8 +1363,7 @@ def fetch_snapshot_sync(force: bool = False) -> dict[str, Any]:
             traffic_summary: dict[str, Any] = {}
             try:
                 if inbound_rows is None:
-                    inbound_data = request_json_sync("GET", "panel/api/inbounds/list")
-                    inbound_rows = inbound_data.get("obj")
+                    inbound_rows = _inbounds_sync(force=force, snapshot_cache=cache)
                 traffic_summary = summarize_inbound_traffic(inbound_rows)
             except Exception as error:
                 logger.debug("3x-ui inbound traffic unavailable: %s", error)
@@ -1405,8 +1421,9 @@ def fetch_snapshot_sync(force: bool = False) -> dict[str, Any]:
                 "stale": False,
             }
             with _CACHE_LOCK:
-                _CACHE.clear()
-                _CACHE.update(snapshot)
+                if cache is not _panel_cache_locked():
+                    return _copy_snapshot({"stale": True, "error": "Кэш 3x-ui сброшен во время запроса"})
+                cache.update(snapshot, attempt_ts=snapshot["ts"])
             refresh_ms = int((time.monotonic() - refresh_started) * 1000)
             if refresh_ms >= 1000:
                 logger.warning(
@@ -1417,23 +1434,20 @@ def fetch_snapshot_sync(force: bool = False) -> dict[str, Any]:
         except Exception as error:
             logger.warning("Не удалось получить свежие данные 3x-ui: %s", error)
             with _CACHE_LOCK:
-                cached = _copy_snapshot(_CACHE)
-            cached["error"] = str(error)
-            cached["stale"] = True
-            # Cache failures too; queued browser polls must not serialize
-            # hundreds of full network timeouts during a 3x-ui outage.
-            cached["ts"] = time.time()
-            with _CACHE_LOCK:
-                _CACHE.update(cached)
-            return cached
+                if cache is not _panel_cache_locked():
+                    return _copy_snapshot({"stale": True, "error": "Кэш 3x-ui сброшен во время запроса"})
+                # Throttle retries without advancing the last successful timestamp.
+                cache.update(error=str(error), stale=True, attempt_ts=time.time())
+                return _copy_snapshot(cache)
 
     finally:
         _CACHE_REFRESH_LOCK.release()
 
 
 def invalidate_snapshot_cache() -> None:
+    global _CACHE
     with _CACHE_LOCK:
-        _CACHE["ts"] = 0.0
+        _CACHE = {}
 
 
 def snapshot_cache_status() -> dict[str, Any]:
@@ -1444,15 +1458,14 @@ def snapshot_cache_status() -> dict[str, Any]:
     plus a SQLite write transaction every time the cache expires.
     """
     with _CACHE_LOCK:
-        snapshot = _copy_snapshot(_CACHE)
+        cache = _panel_cache_locked()
+        snapshot = _copy_snapshot(cache)
+        snapshot["last_attempt_ts"] = cache.get("attempt_ts")
     ttl = max(5, _int(getattr(config, "XUI_CACHE_SECONDS", 15), 15))
     age = time.time() - float(snapshot.get("ts") or 0) if snapshot.get("ts") else float("inf")
     snapshot["cache_age_seconds"] = max(0.0, age) if age != float("inf") else None
-    snapshot["cache_fresh"] = bool(snapshot.get("ts")) and age < ttl
-    if not snapshot.get("ts"):
-        snapshot["stale"] = True
-    elif age >= ttl:
-        snapshot["stale"] = True
+    snapshot["cache_fresh"] = bool(snapshot["ts"] and not snapshot["stale"] and 0 <= age < ttl)
+    snapshot["stale"] = not snapshot["cache_fresh"]
     return snapshot
 
 
@@ -1907,34 +1920,15 @@ def fetch_and_sync(force: bool = False, db_path: str | Path | None = None) -> di
     return snapshot
 
 
-def fetch_inbounds_sync(force: bool = False) -> list[dict[str, Any]]:
-    """Return enabled 3x-ui inbounds with a small process-local cache."""
-    ttl = max(5, int(getattr(config, "XUI_INBOUND_CACHE_SECONDS", 60)))
-    now = time.time()
-    with _CACHE_LOCK:
-        cache = _CACHE.get("inbounds_cache")
-        if isinstance(cache, dict) and not force and now - float(cache.get("ts", 0)) < ttl:
-            return [dict(item) for item in cache.get("items", []) if isinstance(item, dict)]
-    if not _INBOUND_REFRESH_LOCK.acquire(blocking=False):
-        with _CACHE_LOCK:
-            cache = _CACHE.get("inbounds_cache")
-            if isinstance(cache, dict):
-                return [dict(item) for item in cache.get("items", []) if isinstance(item, dict)]
-        raise RuntimeError("Список inbound 3x-ui уже обновляется другим запросом")
-    try:
-        now = time.time()
-        with _CACHE_LOCK:
-            cache = _CACHE.get("inbounds_cache")
-            if isinstance(cache, dict) and not force and now - float(cache.get("ts", 0)) < ttl:
-                return [dict(item) for item in cache.get("items", []) if isinstance(item, dict)]
-        data = request_json_sync("GET", "panel/api/inbounds/list")
-        rows: list[dict[str, Any]] = []
-        for item in data.get("obj", []) if isinstance(data.get("obj"), list) else []:
-            if not isinstance(item, dict):
-                continue
-            inbound_id = _int(item.get("id"))
-            if inbound_id <= 0 or not _bool(item.get("enable"), True):
-                continue
+def _enabled_inbounds(items: list) -> list[dict[str, Any]] | None:
+    rows = []
+    for item in items:
+        if not isinstance(item, dict):
+            return None
+        inbound_id = _int(item.get("id"))
+        if inbound_id <= 0:
+            return None
+        if _bool(item.get("enable"), True):
             rows.append({
                 "id": inbound_id,
                 "remark": str(item.get("remark") or item.get("tag") or f"Inbound {inbound_id}").strip()[:200],
@@ -1942,12 +1936,61 @@ def fetch_inbounds_sync(force: bool = False) -> list[dict[str, Any]]:
                 "port": _int(item.get("port")),
                 "enable": True,
             })
-        rows.sort(key=lambda x: (str(x.get("remark") or "").lower(), int(x.get("id") or 0)))
+    rows.sort(key=lambda x: (x["remark"].lower(), x["id"]))
+    return rows
+
+
+def fetch_inbounds_sync(force: bool = False) -> list[dict[str, Any]]:
+    """Return a detached list of enabled 3x-ui inbounds."""
+    return _inbounds_sync(force=force)
+
+
+def _inbounds_sync(*, force: bool, snapshot_cache: dict[str, Any] | None = None) -> list[dict[str, Any]]:
+    """Share live reads, but cache only selection fields, never client stats or keys."""
+    ttl = max(5, _int(getattr(config, "XUI_INBOUND_CACHE_SECONDS", 60), 60))
+    with _CACHE_LOCK:
+        cache = _panel_cache_locked()
+        if snapshot_cache is not None and snapshot_cache is not cache:
+            raise RuntimeError("Кэш 3x-ui сброшен во время запроса")
+        entry = cache.get("inbounds_cache")
+        # Snapshot counters and expiry require live data even with a warm selection.
+        if snapshot_cache is None and not force and entry and 0 <= time.time() - entry["ts"] < ttl:
+            return [dict(item) for item in entry["items"]]
+        if force:
+            cache.pop("inbounds_cache", None)
+        flight = cache.get("inbound_flight")
+        owner = flight is None
+        if owner:
+            flight = cache["inbound_flight"] = Future()
+    if owner:
+        try:
+            raw = request_json_sync("GET", "panel/api/inbounds/list").get("obj")
+            if not isinstance(raw, list):
+                raise ValueError("3x-ui вернула некорректный список inbound")
+            rows = _enabled_inbounds(raw)
+            with _CACHE_LOCK:
+                if cache is not _panel_cache_locked():
+                    raise RuntimeError("Кэш 3x-ui сброшен во время запроса")
+                if rows is not None:
+                    cache["inbounds_cache"] = {"ts": time.time(), "items": rows}
+                cache.pop("inbound_flight")
+            flight.set_result((raw, rows))
+        except Exception as error:
+            with _CACHE_LOCK:
+                cache.pop("inbound_flight", None)
+            flight.set_exception(error)
+            raise
+    else:
+        timeout = max(3, min(60, _int(getattr(config, "XUI_REQUEST_TIMEOUT_SECONDS", 12), 12)))
+        raw, rows = flight.result(timeout=timeout)
         with _CACHE_LOCK:
-            _CACHE["inbounds_cache"] = {"ts": now, "items": [dict(item) for item in rows]}
-        return rows
-    finally:
-        _INBOUND_REFRESH_LOCK.release()
+            if cache is not _panel_cache_locked():
+                raise RuntimeError("Кэш 3x-ui сброшен во время запроса")
+    if snapshot_cache is not None:
+        return raw
+    if rows is None:
+        raise ValueError("3x-ui вернула неполный список inbound")
+    return [dict(item) for item in rows]
 
 
 def inbound_selection_status_sync(force: bool = False) -> dict[str, Any]:

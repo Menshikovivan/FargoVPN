@@ -22,7 +22,7 @@
   const visibleCount = document.getElementById('users-visible-count');
   const totalCount = document.getElementById('users-total-count');
   const rows = Array.from(list.querySelectorAll('.user-row'));
-  const pageSize = 50;
+  const pageSize = Number(pager.dataset.pageSize) || 50;
   const keys = {
     remaining: 'userRemaining', last_online: 'userLastOnline', traffic: 'userTraffic',
     quota: 'userQuota', name: 'userName', registration: 'userRegistered'
@@ -51,6 +51,24 @@
     history.replaceState(null, '', location.pathname + (query ? '?' + query : ''));
   }
 
+  // Clone the server's own menu only once per row. Use the original decimal
+  // ID verbatim, keeping the prefix already applied by the panel middleware.
+  const fullList = document.querySelector('[data-user-full-list]');
+  function attachMenu(row) {
+    const marker = row.querySelector('[data-user-menu]');
+    if (!marker) return;
+    const template = document.getElementById('user-menu-' + marker.dataset.userMenu);
+    const id = row.dataset.userTgId;
+    if (!template || !template.content || !/^[1-9][0-9]*$/.test(id)) return;
+    const menu = template.content.cloneNode(true);
+    for (const action of menu.querySelectorAll('form')) {
+      const url = action.getAttribute('action') || '';
+      if (!/\/users\/__user__\/(days|toggle|delete)$/.test(url)) return;
+      action.setAttribute('action', url.replace(/__user__(?=\/[^/]+$)/, id));
+    }
+    marker.replaceWith(menu);
+  }
+
   function showPage(page) {
     const pages = Math.max(1, Math.ceil(filtered.length / pageSize));
     currentPage = Math.min(Math.max(1, page), pages);
@@ -58,13 +76,16 @@
     // Keep the original row nodes (including unsaved inputs and listeners).
     // Only the visible slice belongs in the live DOM.
     if (filtered.length) {
-      list.replaceChildren(...filtered.slice(offset, offset + pageSize));
+      const visible = filtered.slice(offset, offset + pageSize);
+      if (fullList) visible.forEach(attachMenu);
+      list.replaceChildren(...visible);
     } else {
       const empty = document.createElement('div');
       empty.className = 'card';
       empty.textContent = 'Пользователи не найдены';
       list.replaceChildren(empty);
     }
+    if (fullList) fullList.hidden = !list.querySelector('[data-user-menu]');
     pageLabel.textContent = 'Страница ' + currentPage + ' из ' + pages;
     previous.disabled = currentPage <= 1;
     next.disabled = currentPage >= pages;

@@ -106,7 +106,7 @@
       messageStatus.className = 'notice ' + (ok ? 'good' : 'bad');
     };
     try {
-      const headers = noNavigation ? {'Accept':'application/json', 'X-Requested-With':'XMLHttpRequest'} : undefined;
+      const headers = noNavigation ? {'Accept':'application/json', 'X-Requested-With':'XMLHttpRequest'} : {'X-Fargo-Navigate':'1'};
       const response = await window.fetch(target, {
         method: 'POST', body: data, credentials: 'same-origin', headers,
         redirect: noNavigation ? 'manual' : 'follow', signal: AbortSignal.timeout(30000)
@@ -156,7 +156,12 @@
         }
         return;
       }
-      if (response.redirected || response.ok) location.assign(response.url || location.href);
+      const destination = response.ok && response.headers.get('X-Fargo-Location');
+      if (destination) {
+        const next = new URL(destination, location.href);
+        if (next.origin !== location.origin) throw new Error('Некорректный адрес перехода');
+        location.assign(next.href);
+      } else if (response.redirected || response.ok) location.assign(response.url || location.href);
       else {
         const error = await response.json().catch(() => ({}));
         throw new Error(error.detail || ('HTTP ' + response.status));
@@ -659,7 +664,7 @@
     pollVisible(refresh, 15000);
   }
 
-  const PANEL_BUILD_VERSION = '5.3.14';
+  const PANEL_BUILD_VERSION = '5.3.15';
 
   function enforceClientVersion() {
     const meta = document.querySelector('meta[name="fargovpn-app-version"]');

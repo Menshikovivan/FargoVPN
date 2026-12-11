@@ -881,8 +881,9 @@ def unread_messages_summary(
     *,
     limit: int = 2_000,
     db_path: str | Path | None = None,
+    totals_only: bool = False,
 ) -> dict[str, Any]:
-    """Return the compact list used by the panel's notification poller."""
+    """Return unread counts, omitting preview fields for totals-only callers."""
     ensure_schema(db_path)
     try:
         reconcile_unread_state(db_path)
@@ -891,7 +892,7 @@ def unread_messages_summary(
         logger.warning("Не удалось сверить счётчики непрочитанных: %s", error)
     limit = max(1, min(int(limit), 10_000))
     with _connect(db_path) as connection:
-        users_exists = _table_exists(connection, "users")
+        users_exists = not totals_only and _table_exists(connection, "users")
         join = "LEFT JOIN users ON users.tg_id=state.tg_id" if users_exists else ""
         username = "COALESCE(users.username,'')" if users_exists else "''"
         notes = "COALESCE(users.notes,'')" if users_exists else "''"
@@ -911,6 +912,9 @@ def unread_messages_summary(
             """,
             admin_params,
         ).fetchone()
+        counts = {"total": max(0, int(totals[0] or 0)), "users": max(0, int(totals[1] or 0))}
+        if totals_only:
+            return counts
         rows = connection.execute(
             f"""
             SELECT
@@ -944,8 +948,7 @@ def unread_messages_summary(
         for row in rows
     ]
     return {
-        "total": max(0, int(totals[0] or 0)),
-        "users": max(0, int(totals[1] or 0)),
+        **counts,
         "items": items,
         "last_event_id": max((int(item["last_event_id"]) for item in items), default=0),
     }
@@ -983,7 +986,7 @@ def unread_states(
 
 
 def unread_summary(*, db_path: str | Path | None = None) -> dict[str, int]:
-    snapshot = unread_messages_summary(db_path=db_path)
+    snapshot = unread_messages_summary(db_path=db_path, totals_only=True)
     return {"messages": int(snapshot["total"]), "users": int(snapshot["users"])}
 
 

@@ -282,13 +282,9 @@ def test_identity_migration_handles_old_schema_without_notes_or_event_table(tmp_
 
 
 @pytest.mark.parametrize("family_size", [2, 3, 4])
-def test_subscription_report_pages_500_records_and_never_exceeds_telegram_limit(family_size):
-    from time_utils import format_subscription_expiry, subscription_datetime
+def test_subscription_report_pages_500_records_and_never_exceeds_telegram_limit(family_size, monkeypatch):
+    from services import subscription_report
 
-    source = (APP / "main.py").read_text(encoding="utf-8")
-    tree = ast.parse(source)
-    fn = next(item for item in tree.body if isinstance(item, ast.FunctionDef) and item.name == "subscription_report_text")
-    fn.decorator_list = []
     now_seconds = 1_700_000_000
     connection = sqlite3.connect(":memory:")
     connection.row_factory = sqlite3.Row
@@ -310,37 +306,17 @@ def test_subscription_report_pages_500_records_and_never_exceeds_telegram_limit(
     connection.commit()
     from services import billing
     connection.executemany("INSERT INTO telegram_profile_links VALUES(?,1)", [(i,) for i in range(2, family_size + 1)])
-    def family_price(profile_id, db_path=None):
-        members = connection.execute("SELECT COUNT(*) FROM telegram_profile_links WHERE profile_tg_id=? AND telegram_id<>?", (profile_id, profile_id)).fetchone()[0]
-        return 200 * (1 + members)
-    namespace = {
-        "database_adapter": SimpleNamespace(connect=lambda _path, timeout: connection),
-        "config": SimpleNamespace(DB_PATH="unused", PAYMENT_PRICE=150, SUBSCRIPTION_DAYS=30),
-        "time": SimpleNamespace(time=lambda: now_seconds),
-        "html": html,
-        "billing": SimpleNamespace(expected_payment_amount=family_price, telegram_identity_label=billing.telegram_identity_label),
-        "logger": SimpleNamespace(warning=Mock(), debug=Mock()),
-        "normalize_username": __import__("user_identity").normalize_username,
-        "latest_trusted_telegram_usernames": __import__("user_identity").latest_trusted_telegram_usernames,
-        "SUBSCRIPTION_REPORT_PAGE_SIZE": 8,
-        "subscription_datetime": subscription_datetime,
-        "format_subscription_expiry": format_subscription_expiry,
-    }
-    exec(compile(ast.Module(body=[fn], type_ignores=[]), "subscription_report_text", "exec"), namespace)
-    first = namespace["subscription_report_text"](1)
-    last = namespace["subscription_report_text"](63)
+    monkeypatch.setattr(billing.config, "PAYMENT_PRICE", 200, raising=False)
+    first = subscription_report.render(connection, 1, now_ms=now_seconds * 1000)
+    last = subscription_report.render(connection, 63, now_ms=now_seconds * 1000)
     assert "Страница 1/63" in first
     owner_card = first.split("\n\n", 1)[1].split("\n\n", 1)[0]
     assert f" · {family_size * 200} ₽" in owner_card
     assert first.count('<a href="tg://user?id=') == 8
     assert "Страница 63/63" in last
     assert last.count('<a href="tg://user?id=') == 4
-    split_node = next(item for item in tree.body if isinstance(item, ast.FunctionDef) and item.name == "split_subscription_report")
-    split_node.decorator_list = []
-    split_ns = {"re": re}
-    exec(compile(ast.Module(body=[split_node], type_ignores=[]), "split_subscription_report", "exec"), split_ns)
     for page in (first, last):
-        assert all(len(chunk.encode("utf-16-le")) // 2 <= 3900 for chunk in split_ns["split_subscription_report"](page))
+        assert all(len(chunk.encode("utf-16-le")) // 2 <= 3900 for chunk in subscription_report.split_subscription_report(page))
     connection.close()
 
 

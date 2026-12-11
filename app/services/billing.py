@@ -18,7 +18,7 @@ def subscription_label(user: dict | None, now_ms: int | None = None) -> str:
     if not user:
         return "Нет профиля"
     registration = str(user.get('registration_status') or 'active').strip().lower()
-    if registration in {'new', 'awaiting_invite'}:
+    if registration in {'new', 'awaiting_invite', 'unregistered'}:
         return "Не зарегистрирован"
     if registration == 'banned':
         return "Заблокирован"
@@ -138,10 +138,43 @@ def expected_payment_amount(tg_id: int, db_path: str | None = None) -> int:
             "SELECT custom_payment_price FROM users WHERE tg_id=?", (owner,)
         ).fetchone()
     override = row[0] if row else None
+    return _renewal_amount(override, 1 if override is not None else linked_count(owner, db_path))
+
+
+def _renewal_amount(override: int | None, accounts: int) -> int:
     if override is not None:
         return max(0, int(override))
     base = max(0, int(round(float(getattr(config, 'PAYMENT_PRICE', 0) or 0))))
-    return base * linked_count(owner, db_path)
+    return base * accounts
+
+
+def expected_payment_amounts(connection: Any, profile_ids: Iterable[int]) -> dict[int, int]:
+    """Batch the scalar price lookup for a page of profiles, using the same connection."""
+    ids = tuple(dict.fromkeys(int(value) for value in profile_ids))
+    if not ids:
+        return {}
+    values = ",".join("(CAST(? AS BIGINT))" for _ in ids)
+    # Mirror profile_owner(id) for the override and linked_count(owner) for
+    # the number of participants. Ignore self-links when counting relatives.
+    rows = connection.execute(
+        f"""WITH requested(id) AS (VALUES {values}),
+                 owners AS (
+                     SELECT r.id, COALESCE(l.profile_tg_id, r.id) AS owner_id
+                       FROM requested r
+                       LEFT JOIN telegram_profile_links l ON l.telegram_id=r.id AND l.profile_tg_id>0
+                 )
+            SELECT o.id, u.custom_payment_price, 1 + COUNT(m.telegram_id)
+              FROM owners o
+              LEFT JOIN users u ON u.tg_id=o.owner_id
+              LEFT JOIN telegram_profile_links parent
+                     ON parent.telegram_id=o.owner_id AND parent.profile_tg_id>0
+              LEFT JOIN telegram_profile_links m
+                     ON m.profile_tg_id=COALESCE(parent.profile_tg_id, o.owner_id)
+                    AND m.telegram_id<>m.profile_tg_id
+             GROUP BY o.id, u.custom_payment_price""",
+        ids,
+    ).fetchall()
+    return {int(row[0]): _renewal_amount(row[1], int(row[2])) for row in rows}
 
 
 def payment_profile_id(tg_id: int, db_path: str | None = None) -> int:

@@ -6,14 +6,14 @@ import re
 import sqlite3
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, Mock
+from unittest.mock import AsyncMock, Mock, patch
+import sys
 
 import pytest
 
 from db import CompatRow
-from services import billing
-from time_utils import format_subscription_expiry, subscription_datetime
-from user_identity import latest_trusted_telegram_usernames, normalize_username
+with patch.dict(sys.modules, {"config": sys.modules.get("config", SimpleNamespace())}):
+    from services import subscription_report as report_service
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -22,38 +22,12 @@ NOW_MS = NOW_SECONDS * 1000
 
 
 def _report_function(connection, logger=None):
-    source = (ROOT / "app/main.py").read_text(encoding="utf-8")
-    tree = ast.parse(source)
-    node = next(
-        item for item in tree.body
-        if isinstance(item, ast.FunctionDef) and item.name == "subscription_report_text"
-    )
-    node.decorator_list = []
-    def fixture_price(profile_id, db_path=None):
-        # This renderer test owns its storage boundary; never use runtime PG.
-        if not isinstance(connection, sqlite3.Connection):
-            return 150
-        custom = connection.execute("SELECT custom_payment_price FROM users WHERE tg_id=?", (profile_id,)).fetchone()
-        if custom and custom[0] is not None:
-            return int(custom[0])
-        count = connection.execute("SELECT COUNT(*) FROM telegram_profile_links WHERE profile_tg_id=? AND telegram_id<>?", (profile_id, profile_id)).fetchone()[0]
-        return 150 * (1 + int(count))
-    namespace = {
-        "database_adapter": SimpleNamespace(connect=lambda _path, timeout: connection),
-        "config": SimpleNamespace(DB_PATH="unused", PAYMENT_PRICE=150),
-        "time": SimpleNamespace(time=lambda: NOW_SECONDS),
-        "html": html,
-        "billing": SimpleNamespace(telegram_identity_label=billing.telegram_identity_label, expected_payment_amount=fixture_price),
-        "logger": logger or SimpleNamespace(warning=Mock(), debug=Mock()),
-        "normalize_username": normalize_username,
-        "latest_trusted_telegram_usernames": latest_trusted_telegram_usernames,
-        "SUBSCRIPTION_REPORT_PAGE_SIZE": 8,
-        "re": re,
-        "subscription_datetime": subscription_datetime,
-        "format_subscription_expiry": format_subscription_expiry,
-    }
-    exec(compile(ast.Module(body=[node], type_ignores=[]), "subscription_report_text", "exec"), namespace)
-    return namespace["subscription_report_text"]
+    def render():
+        with patch.object(report_service, "logger", logger or report_service.logger), \
+             patch.object(report_service.billing.config, "PAYMENT_PRICE", 150, create=True):
+            return report_service.render(connection, now_ms=NOW_MS)
+
+    return render
 
 
 def test_family_report_tracks_owner_expiry_extension_expiration_and_unlink():
@@ -125,7 +99,7 @@ def test_family_report_tracks_owner_expiry_extension_expiration_and_unlink():
 def test_subscription_report_skips_null_rows_and_handles_compat_row_slices():
     row = (
         "alice", "Alice", 123, NOW_MS + 86_400_000, -1, 1, "alice-uuid", "", "",
-        "active", None, None, None, None, None, None, None, "", 0, None, None,
+        None, None, None, None, None, None, None, "", None,
     )
 
     class Result:
@@ -144,8 +118,8 @@ def test_subscription_report_skips_null_rows_and_handles_compat_row_slices():
         def __exit__(self, *_args):
             return False
 
-        def execute(self, *_args):
-            return Result()
+        def execute(self, sql, *_args):
+            return Result() if "FROM users u" in sql else SimpleNamespace(fetchall=lambda: [])
 
     logger = SimpleNamespace(warning=Mock(), debug=Mock())
     report = _report_function(Connection(), logger)()
@@ -166,8 +140,8 @@ def test_subscription_report_fails_explicitly_when_all_rows_are_null():
         def __exit__(self, *_args):
             return False
 
-        def execute(self, *_args):
-            return Result()
+        def execute(self, sql, *_args):
+            return Result() if "FROM users u" in sql else SimpleNamespace(fetchall=lambda: [])
 
     logger = SimpleNamespace(warning=Mock(), debug=Mock())
 
@@ -180,19 +154,13 @@ def test_subscription_report_fails_explicitly_when_all_rows_are_null():
 def test_subscription_report_chunks_preserve_lines_and_html_entities():
     source = (ROOT / "app/main.py").read_text(encoding="utf-8")
     tree = ast.parse(source)
-    node = next(
-        item for item in tree.body
-        if isinstance(item, ast.FunctionDef) and item.name == "split_subscription_report"
-    )
-    namespace = {"list": list, "re": re}
-    exec(compile(ast.Module(body=[node], type_ignores=[]), "split_subscription_report", "exec"), namespace)
     text = "<b>Подписки</b>\n" + "".join(
         f"• {html.escape(f'Пользователь & <{index}>')} — активна\n"
         for index in range(500)
     )
     text += "• " + html.escape("Имя &<" * 1000) + " — активна"
 
-    chunks = namespace["split_subscription_report"](text)
+    chunks = report_service.split_subscription_report(text)
 
     assert len(chunks) > 1
     assert "".join(chunks) == text
@@ -219,7 +187,7 @@ def test_subscription_report_chunks_preserve_lines_and_html_entities():
     sender_namespace = {
         "asyncio": asyncio,
         "subscription_report_text": lambda _page_no=1, _filter_key="all": text,
-        "split_subscription_report": namespace["split_subscription_report"],
+        "split_subscription_report": report_service.split_subscription_report,
         "get_admin_menu": lambda: menu,
         "subscription_report_keyboard": lambda *_args: menu,
         "re": re,
@@ -390,4 +358,44 @@ def test_subscription_report_recovers_same_id_telegram_handles_and_links_by_user
     assert 'href="tg://user?id=422172767"' in report
     assert 'href="tg://user?id=693845923"' in report
     assert 'href="https://t.me/' not in report
+    connection.close()
+
+def test_report_queries_only_visible_names_and_prices_and_respects_cleared_username():
+    connection = sqlite3.connect(":memory:")
+    connection.executescript(
+        """
+        CREATE TABLE users (
+            tg_id INTEGER PRIMARY KEY, username TEXT, display_name TEXT, expiry_time INTEGER,
+            last_reminder_days INTEGER, enable INTEGER, uuid TEXT, email TEXT, sub_id TEXT,
+            registration_status TEXT, notes TEXT, custom_payment_price INTEGER
+        );
+        CREATE TABLE telegram_profile_links (telegram_id INTEGER PRIMARY KEY, profile_tg_id INTEGER);
+        CREATE TABLE user_events (
+            id INTEGER PRIMARY KEY, tg_id INTEGER, username TEXT, direction TEXT, actor TEXT
+        );
+        INSERT INTO user_events VALUES(1,1,'original','in','telegram:sample');
+        INSERT INTO user_events VALUES(2,1,'','in','telegram_user');
+        INSERT INTO user_events VALUES(3,1,'outgoing','out','telegram_user');
+        INSERT INTO user_events VALUES(4,1,'operator','in','web');
+        INSERT INTO user_events VALUES(5,2,'verified','in','telegram:sample');
+        INSERT INTO telegram_profile_links VALUES(1,1),(2,1),(3,3),(4,3);
+        """
+    )
+    connection.executemany(
+        "INSERT INTO users(tg_id,username,uuid,enable,expiry_time) VALUES(?,?,?,1,0)",
+        [(i, f"account{i}", f"uid{i}") for i in range(1, 101)],
+    )
+    connection.execute("UPDATE users SET custom_payment_price=0 WHERE tg_id=3")
+    connection.execute("UPDATE users SET custom_payment_price=999 WHERE tg_id=2")
+    calls = []
+    connection.set_trace_callback(calls.append)
+    report = _report_function(connection)()
+    statements = [sql for sql in calls if sql.lstrip().startswith(("SELECT", "WITH"))]
+    assert len(statements) == 3
+    assert "IN (1,2,3,4,5,6,7,8)" in statements[-1]
+    assert "<b>ID 1</b>" in report and "<b>@verified</b>" in report
+    assert all(f"@{name}" not in report for name in ("account1", "original", "outgoing", "operator"))
+    assert report.count(" · 300 ₽ к продлению") == 2
+    assert report.count(" · 0 ₽ к продлению") == 2
+    assert report.count(" · 150 ₽ к продлению") == 4
     connection.close()

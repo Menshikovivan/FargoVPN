@@ -10,11 +10,10 @@ import sqlite3
 import time
 import json
 import secrets
-from contextlib import closing
 from pathlib import Path
 from urllib.parse import quote
 from datetime import datetime
-from time_utils import format_subscription_expiry, now_local, subscription_datetime
+from time_utils import format_subscription_expiry, now_local
 from typing import Any, Awaitable, Callable
 
 from aiogram import BaseMiddleware, Bot, Dispatcher, F
@@ -59,6 +58,7 @@ from services.xui_api import (
     inbound_ids_sync,
     current_subscription_url_sync,
 )
+from services.payment_notifications import payer_notice
 from services.subscriptions import (
     approve_payment_sync,
     decline_payment_sync,
@@ -80,11 +80,12 @@ from services.payment_submission import (
     open_purchase_quote_sync,
     record_quoted_receipt_sync,
 )
-from services import billing, subscriptions
+from services import billing, subscription_report, subscriptions
+from services.subscription_report import split_subscription_report
 from services.subscription_status import has_subscription, has_active_subscription
 from telegram_registration_middleware import InvitationAccessMiddleware, PendingInviteCodeFilter, send_registration_prompt
 import registration_access
-from user_identity import get_display_name, latest_trusted_telegram_usernames, normalize_username
+from user_identity import get_display_name, normalize_username
 logging.basicConfig(level=logging.INFO, format="%(asctime)s - %(levelname)s - %(name)s - %(message)s",
                     handlers=[logging.StreamHandler(sys.stdout)])
 logger = logging.getLogger(__name__)
@@ -2260,13 +2261,13 @@ def mark_receipt_error(payment_id: int) -> None:
 
 
 async def notify_payment_payer(payer_id: int | None, owner_id: int, payment_id: int, approved: bool) -> None:
-    if not payer_id or int(payer_id) <= 0 or int(payer_id) == int(owner_id):
+    notice = payer_notice(payer_id, owner_id, payment_id, approved)
+    if notice is None:
         return
-    text = (f"✅ Ваш платёж №{payment_id} подтверждён." if approved else
-            f"❌ Чек №{payment_id} отклонён. Если перевод прошёл, обратитесь в поддержку.")
+    recipient, text = notice
     try:
         with message_journal.service_message():
-            await bot.send_message(chat_id=int(payer_id), text=text)
+            await bot.send_message(chat_id=recipient, text=text)
     except Exception as error:
         logger.warning("Не доставлено уведомление плательщику по чеку %s (%s)", payment_id, type(error).__name__)
 
@@ -2697,8 +2698,7 @@ def admin_summary_text() -> str:
         pending = connection.execute("SELECT COUNT(*) FROM payments WHERE status='pending'").fetchone()[0]
     unread = 0
     try:
-        with closing(database_adapter.connect(config.DB_PATH, timeout=20)) as connection:
-            unread = connection.execute("SELECT COALESCE(SUM(unread_count),0) FROM user_message_state").fetchone()[0]
+        unread = user_events.unread_summary(db_path=config.DB_PATH)["messages"]
     except DBAPIError:
         logger.warning("Не удалось прочитать счётчик непрочитанных сообщений для сводки")
     return (
@@ -2717,182 +2717,9 @@ def admin_summary_text() -> str:
     )
 
 
-SUBSCRIPTION_REPORT_PAGE_SIZE = 8
-
-
-def subscription_report_text(page_no: int = 1, filter_key: str = 'all') -> str:
-    """Render a safe, readable page of the current subscriber list."""
+def subscription_report_text(page_no: int = 1, filter_key: str = "all") -> str:
     with database_adapter.connect(config.DB_PATH, timeout=20) as connection:
-        users = connection.execute(
-            """SELECT COALESCE(u.username,'') AS username,
-                      u.display_name,u.tg_id,u.expiry_time,u.last_reminder_days,
-                      u.enable,u.uuid,u.email,u.sub_id,u.registration_status,
-                      l.profile_tg_id,p.uuid,p.email,p.sub_id,p.expiry_time,p.enable,
-                      p.last_reminder_days,COALESCE(u.notes,'') AS notes,
-                      CASE WHEN EXISTS (
-                          SELECT 1 FROM telegram_profile_links family_link
-                           WHERE (family_link.profile_tg_id=u.tg_id AND family_link.telegram_id<>u.tg_id)
-                              OR (family_link.telegram_id=u.tg_id AND family_link.profile_tg_id<>u.tg_id)
-                      ) THEN 1 ELSE 0 END AS has_family,
-                      u.custom_payment_price AS custom_payment_price,
-                      p.custom_payment_price AS profile_custom_payment_price
-                 FROM users u
-                 LEFT JOIN telegram_profile_links l ON l.telegram_id=u.tg_id
-                 LEFT JOIN users p ON p.tg_id=l.profile_tg_id
-                ORDER BY COALESCE(p.expiry_time,u.expiry_time),u.tg_id"""
-        ).fetchall()
-        # Resolve handles while the database connection is still open. A handle
-        # observed in a direct incoming Telegram update for the same numeric ID
-        # is authoritative over polluted usernames copied from 3x-ui or CRM.
-        # Web/system/outgoing events are deliberately excluded.
-        trusted_username_by_id: dict[int, str] = {}
-        try:
-            report_tg_ids = sorted({int(row[2] or 0) for row in users if row is not None and int(row[2] or 0) > 0})
-            if report_tg_ids:
-                placeholders = ",".join("?" for _ in report_tg_ids)
-                event_rows = connection.execute(
-                    f"""SELECT id,tg_id,username,direction,actor FROM user_events
-                       WHERE tg_id IN ({placeholders}) AND direction='in'
-                         AND (LOWER(COALESCE(actor,'')) LIKE 'telegram:%'
-                              OR LOWER(COALESCE(actor,''))='telegram_user')
-                       ORDER BY id ASC""",
-                    tuple(report_tg_ids),
-                ).fetchall()
-            else:
-                event_rows = []
-            event_snapshots = []
-            for event in event_rows:
-                if event is None:
-                    continue
-                try:
-                    event_snapshots.append({
-                        "id": event[0], "tg_id": event[1], "username": event[2],
-                        "direction": event[3], "actor": event[4],
-                    })
-                except (IndexError, KeyError, TypeError):
-                    continue
-            trusted_username_by_id = latest_trusted_telegram_usernames(event_snapshots)
-        except Exception as error:
-            logger.debug("Не удалось разрешить Telegram username из журнала: %s", error)
-    if not users:
-        return "📭 Пользователи не найдены. · Страница 1/1"
-    invalid_rows = sum(row is None for row in users)
-    if invalid_rows:
-        logger.warning(
-            "Subscription report query returned %d null rows; skipping invalid entries",
-            invalid_rows,
-        )
-        users = [row for row in users if row is not None]
-        if not users:
-            raise RuntimeError("Запрос списка подписок вернул только пустые строки")
-
-    now_ms = int(time.time() * 1000)
-
-    report_date = subscription_datetime(now_ms).date()
-
-    def report_group(row):
-        tg_id = int(row[2] or 0)
-        profile_tg_id = int(row[10] or 0)
-        family_member = profile_tg_id > 0 and profile_tg_id != tg_id
-        expiry = int(row[14] or 0) if family_member else int(row[3] or 0)
-        enabled = bool(row[15]) if family_member and row[15] is not None else bool(row[5])
-        ids = (11, 12, 13) if family_member else (6, 7, 8)
-        has_subscription = any(str(row[index] or "").strip() for index in ids)
-        if not has_subscription:
-            return (4, expiry, tg_id)  # unpaid / no subscription
-        if not enabled:
-            return (3, expiry, tg_id)  # explicitly disabled
-        if expiry <= 0:
-            return (1, 0, tg_id)  # lifetime, shown with active subscriptions
-        if expiry <= now_ms:
-            return (2, expiry, tg_id)  # expired
-        expiry_date = subscription_datetime(expiry).date()
-        days_left = max(0, (expiry_date - report_date).days)
-        return (0 if days_left <= 7 else 1, expiry, tg_id)
-
-    users.sort(key=report_group)
-    counts = [0, 0, 0, 0, 0]
-    for user in users:
-        counts[report_group(user)[0]] += 1
-    filter_names = {'all':'Все', 'soon':'Скоро истекают', 'active':'Активные', 'expired':'Истекшие', 'disabled':'Отключены', 'unpaid':'Без подписки'}
-    filter_groups = {'soon':{0}, 'active':{0, 1}, 'expired':{2}, 'disabled':{3}, 'unpaid':{4}}
-    filter_key = filter_key if filter_key in filter_names else 'all'
-    if filter_key != 'all':
-        users = [user for user in users if report_group(user)[0] in filter_groups[filter_key]]
-    page_size = SUBSCRIPTION_REPORT_PAGE_SIZE
-    total_pages = max(1, (len(users) + page_size - 1) // page_size)
-    page_no = max(1, min(int(page_no or 1), total_pages))
-    selected = users[(page_no - 1) * page_size:page_no * page_size]
-    lines = [
-        f"📋 <b>Подписки</b> · Страница {page_no}/{total_pages} · всего: {len(users)}",
-        f"Фильтр: <b>{filter_names[filter_key]}</b>",
-        f"🟡 Скоро: {counts[0]} · 🟢 Активные/бессрочные: {counts[1]} · 🔴 Истекшие: {counts[2]}",
-        f"⚫ Отключены: {counts[3]} · ⚪ Без подписки: {counts[4]}",
-        "",
-    ]
-    for row in selected:
-        username, display_name, tg_id = row[:3]
-        tg_id = int(tg_id or 0)
-        profile_tg_id = int(row[10] or 0)
-        family_member = profile_tg_id > 0 and profile_tg_id != tg_id
-        is_family = family_member or bool(row[18])
-        effective_expiry = int(row[14] or 0) if family_member else int(row[3] or 0)
-        effective_enabled = bool(row[15]) if family_member and row[15] is not None else bool(row[5])
-        uuid_value = str(row[11] or "") if family_member else str(row[6] or "")
-        email_value = str(row[12] or "") if family_member else str(row[7] or "")
-        sub_value = str(row[13] or "") if family_member else str(row[8] or "")
-        has_subscription = any(value.strip() for value in (uuid_value, email_value, sub_value))
-        report_username = normalize_username(username, tg_id)
-        if tg_id in trusted_username_by_id:
-            # Presence in this map matters even when the value is empty: the
-            # latest direct Telegram update may indicate the account has no
-            # public username, in which case an older/polluted handle is stale.
-            report_username = trusted_username_by_id[tg_id]
-        label = billing.telegram_identity_label(
-            tg_id, report_username, str(display_name or ""), str(row[17] or "")
-        )
-        # Username/comment can be user-controlled; escape every dynamic field before HTML parsing.
-        label = html.escape(str(label)[:100])
-        expiry_text = format_subscription_expiry(effective_expiry) if has_subscription else "—"
-        if not has_subscription:
-            status_text, status_icon = "Без подписки", "⚪"
-            remaining_text = "—"
-        elif not effective_enabled:
-            status_text, status_icon = "Отключена", "🔴"
-            remaining_text = "—"
-        elif effective_expiry <= 0:
-            status_text, status_icon = "Активна · бессрочно", "🟢"
-            remaining_text = "∞"
-        elif effective_expiry <= now_ms:
-            status_text, status_icon = "Истекла", "🔴"
-            remaining_text = "0 дн."
-        else:
-            expiry_date = subscription_datetime(effective_expiry).date()
-            days_left = max(0, (expiry_date - report_date).days)
-            remaining_text = f"{days_left} дн."
-            if days_left <= 7:
-                status_text, status_icon = "Скоро закончится", "🟡"
-            else:
-                status_text, status_icon = "Активна", "🟢"
-        reminder_value = row[16] if family_member else row[4]
-        reminder_text = "не отправлялось" if reminder_value is None or int(reminder_value) == -1 else f"за {int(reminder_value)} дн."
-        family_type = "Семейная" if is_family else "Обычная"
-        custom_price = billing.expected_payment_amount(profile_tg_id if family_member else tg_id, config.DB_PATH)
-        try:
-            price_text = f" · {int(custom_price)} ₽ к продлению" if custom_price is not None else ""
-        except (TypeError, ValueError, OverflowError):
-            price_text = ""
-        if tg_id > 0:
-            label_markup = f'<a href="tg://user?id={tg_id}"><b>{label}</b></a>'
-        else:
-            label_markup = f"<b>{label}</b>"
-        lines.extend([
-            f"👤 {label_markup} · TG <code>{tg_id}</code>",
-            f"📊 Статус: {status_icon} {html.escape(status_text)} · 📅 Окончание: {html.escape(expiry_text)} · ⏳ Осталось: {html.escape(remaining_text)}",
-            f"👨‍👩‍👧 Тип: {family_type}{price_text} · 🔔 Уведомление: {html.escape(reminder_text)}",
-            "",
-        ])
-    return "\n".join(lines).rstrip()
+        return subscription_report.render(connection, page_no, filter_key)
 
 
 def subscription_report_keyboard(page_no: int, total_pages: int, filter_key: str = 'all'):
@@ -2913,47 +2740,6 @@ def subscription_report_keyboard(page_no: int, total_pages: int, filter_key: str
     builder.button(text="← Админ-меню", callback_data="menu:admin")
     builder.adjust(*([3, 3] + ([nav_count] if nav_count else []) + [1]))
     return builder.as_markup()
-
-def split_subscription_report(text: str, max_length: int = 3900) -> list[str]:
-    chunks: list[str] = []
-    current: list[str] = []
-    current_length = 0
-    for line in text.splitlines(keepends=True):
-        if len(line.encode("utf-16-le")) // 2 > max_length:
-            parts: list[str] = []
-            part: list[str] = []
-            part_length = 0
-            tokens = re.findall(
-                r"<[^>]*>|&(?:#[0-9]+|#x[0-9a-fA-F]+|[A-Za-z][A-Za-z0-9]*);|.",
-                line,
-                re.DOTALL,
-            )
-            for token in tokens:
-                token_length = len(token.encode("utf-16-le")) // 2
-                if token_length > max_length:
-                    raise ValueError("Элемент отчёта о подписках превышает допустимый размер сообщения Telegram")
-                if part and part_length + token_length > max_length:
-                    parts.append("".join(part))
-                    part = []
-                    part_length = 0
-                part.append(token)
-                part_length += token_length
-            if part:
-                parts.append("".join(part))
-        else:
-            parts = [line]
-        for piece in parts:
-            piece_length = len(piece.encode("utf-16-le")) // 2
-            if current and current_length + piece_length > max_length:
-                chunks.append("".join(current))
-                current = []
-                current_length = 0
-            current.append(piece)
-            current_length += piece_length
-    if current:
-        chunks.append("".join(current))
-    return chunks or [text]
-
 
 async def send_subscription_report(message: Message, page_no: int = 1, edit: bool = False, filter_key: str = 'all') -> None:
     # Keep the synchronous PostgreSQL query off the Telegram event loop.
