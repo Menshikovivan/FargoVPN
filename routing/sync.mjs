@@ -7,6 +7,16 @@ const upstream = 'https://raw.githubusercontent.com/SpeedeMiner/RU-Speede-VPN/ma
 const sourceBase = 'https://cdn.jsdelivr.net/gh/SpeedeMiner/Geosite-ru-light@release/geosite_RU.dat';
 const publicBase = 'https://raw.githubusercontent.com/Menshikovivan/FargoVPN/main/routing/public';
 const exception = 'proxy.mob.maps.yandex.net';
+// Match only Discord and its subdomains. Shared CDN ranges also host unrelated sites.
+const discordDomains = [
+  'discord.com', 'discord.gg', 'discordapp.com', 'discordapp.net',
+  'discord.media', 'discordcdn.com', 'discordstatus.com', 'dis.gd',
+  'discord.co', 'discord.gift', 'discord.gifts', 'discord.new',
+  'discord-activities.com', 'discordactivities.com', 'discordsays.com', 'discordpartygames.com',
+];
+const discordUploadHost = 'discord-attachments-uploads-prd.storage.googleapis.com';
+// Voice can connect by IP alone. RIPE allocation US-DISCORD1-20000919 (Discord Inc.).
+const discordNetwork = '66.22.192.0/18';
 const output = fileURLToPath(new URL('./public/', import.meta.url));
 const upstreamName = 'RU-Speede-VPN';
 const productionName = 'FargoVPN';
@@ -144,6 +154,8 @@ const geoIpUrl = new URL(profile.Geoipurl);
 if (geoUrl.origin + geoUrl.pathname !== sourceBase
     || geoIpUrl.origin + geoIpUrl.pathname !== 'https://cdn.jsdelivr.net/gh/SpeedeMiner/Geoip-ru-server@cdn/geoip_RU.dat'
     || profile.Name !== upstreamName
+    || String(profile.GlobalProxy) !== 'true'
+    || !Array.isArray(profile.ProxySites) || !Array.isArray(profile.ProxyIp)
     || profile.RouteOrder !== 'block-proxy-direct'
     || !profile.DirectSites?.includes('geosite:ru')
     || !profile.BlockSites?.includes('geosite:block')) {
@@ -151,6 +163,10 @@ if (geoUrl.origin + geoUrl.pathname !== sourceBase
 }
 const geosite = await download(geoUrl, 8 * 1024 * 1024);
 const patched = patchGeosite(geosite);
+const discordSites = [...discordDomains.map(domain => 'domain:' + domain), 'full:' + discordUploadHost];
+const discordRules = discordSites.map(explicitDomainRule);
+profile.ProxySites = [...new Set([...discordSites, ...profile.ProxySites.filter(rule => rule !== discordUploadHost)])];
+profile.ProxyIp = [...new Set([...profile.ProxyIp, discordNetwork])];
 for (const key of ['BlockSites', 'ProxySites', 'DirectSites']) {
   for (const rule of profile[key]) {
     const entries = rule.startsWith('geosite:')
@@ -159,6 +175,13 @@ for (const key of ['BlockSites', 'ProxySites', 'DirectSites']) {
     if (!entries?.length) throw new Error('GeoSite category missing: ' + rule);
     if (key !== 'DirectSites' && entries.some(entry => matchesDomain(exception, entry))) {
       throw new Error(key + ' rule overrides MapKit direct routing: ' + rule);
+    }
+    // Block precedes proxy, so a newly blocked subdomain must stop publication.
+    if (key === 'BlockSites' && entries.some(entry => discordRules.some(proxy =>
+      matchesDomain(proxy.value, entry)
+      || (entry.type >= 2 && matchesDomain(entry.value, proxy))
+    ))) {
+      throw new Error('BlockSites rule overrides Discord proxy routing: ' + rule);
     }
   }
 }
@@ -183,4 +206,4 @@ await writeOutput('profile.json', asJson(primary));
 await writeOutput('navigator-test.json', asJson(trial));
 await writeOutput('navigator-test-happ.txt', 'happ://routing/onadd/' + Buffer.from(JSON.stringify(trial)).toString('base64') + '\n');
 await writeOutput('sync.json', asJson({ input, timestamp, upstreamProfile: upstream, upstreamGeoSite: geoUrl.href, patchedGeoSiteSHA256: digest, removedBlockEntries: patched.removed }));
-console.log('Verified upstream routing and MapKit patch; profile timestamp ' + timestamp);
+console.log('Verified MapKit direct and Discord proxy routing; profile timestamp ' + timestamp);
