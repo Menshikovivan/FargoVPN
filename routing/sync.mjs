@@ -5,6 +5,7 @@ import { fileURLToPath } from 'node:url';
 
 const upstream = 'https://raw.githubusercontent.com/SpeedeMiner/RU-Speede-VPN/main/happ/ru-speede-vpn.json';
 const sourceBase = 'https://cdn.jsdelivr.net/gh/SpeedeMiner/Geosite-ru-light@release/geosite_RU.dat';
+const geoIpBase = 'https://cdn.jsdelivr.net/gh/SpeedeMiner/Geoip-ru-server@cdn/geoip_RU.dat';
 const publicBase = 'https://raw.githubusercontent.com/Menshikovivan/FargoVPN/main/routing/public';
 const exception = 'proxy.mob.maps.yandex.net';
 // Match only Discord and its subdomains. Shared CDN ranges also host unrelated sites.
@@ -132,6 +133,29 @@ function patchGeosite(data) {
   return { data: Buffer.concat(outputFields), categories, removed };
 }
 
+function verifyGeoIp(bytes) {
+  const categories = new Set();
+  for (const entry of protobufFields(bytes)) {
+    if (entry.field !== 1 || !Buffer.isBuffer(entry.value)) throw new Error('Invalid GeoIP entry');
+    let name, count = 0;
+    for (const { field, value } of protobufFields(entry.value)) {
+      if (field === 1 && Buffer.isBuffer(value)) name = value.toString().toUpperCase();
+      if (field === 2) {
+        const cidr = new Map([...protobufFields(value)].map(f => [f.field, f.value]));
+        const size = cidr.get(1)?.length;
+        const prefix = cidr.get(2);
+        if (![4, 16].includes(size) || !Number.isInteger(prefix) || prefix < 1 || prefix > size * 8) {
+          throw new Error('Invalid GeoIP CIDR');
+        }
+        count++;
+      }
+    }
+    if (!name || !count || categories.has(name)) throw new Error('Invalid GeoIP category');
+    categories.add(name);
+  }
+  if (!categories.has('RU') || !categories.has('PRIVATE')) throw new Error('GeoIP category missing');
+}
+
 async function existingState() {
   try { return JSON.parse(await readFile(join(output, 'sync.json'), 'utf8')); }
   catch (error) {
@@ -150,9 +174,9 @@ async function writeOutput(name, value) {
 const raw = await download(upstream, 64 * 1024);
 const profile = JSON.parse(raw);
 const geoUrl = new URL(profile.Geositeurl);
-const geoIpUrl = new URL(profile.Geoipurl);
 if (geoUrl.origin + geoUrl.pathname !== sourceBase
-    || geoIpUrl.origin + geoIpUrl.pathname !== 'https://cdn.jsdelivr.net/gh/SpeedeMiner/Geoip-ru-server@cdn/geoip_RU.dat'
+    || !/^\d{10}$/.test(String(profile.LastUpdated))
+    || profile.Geoipurl !== geoIpBase + '?v=' + profile.LastUpdated
     || profile.Name !== upstreamName
     || String(profile.GlobalProxy) !== 'true'
     || !Array.isArray(profile.ProxySites) || !Array.isArray(profile.ProxyIp)
@@ -200,10 +224,22 @@ const datName = 'geosite-' + digest.slice(0, 32) + '.dat';
 const primary = { ...profile, Name: productionName, Geositeurl: publicBase + '/' + datName, LastUpdated: timestamp, lastUpdatedDate: timestamp };
 const trial = { ...primary, Name: testName };
 const asJson = value => JSON.stringify(value, null, 2) + '\n';
+const profileJson = asJson(primary);
+const geoIp = await download(profile.Geoipurl, 8 * 1024 * 1024);
+verifyGeoIp(geoIp);
+const ipDigest = sha256(geoIp);
+const ipName = 'geoip-' + ipDigest.slice(0, 32) + '.dat';
 await mkdir(output, { recursive: true });
 await writeOutput(datName, patched.data);
-await writeOutput('profile.json', asJson(primary));
+await writeOutput(ipName, geoIp);
+await writeOutput('profile.json', profileJson);
 await writeOutput('navigator-test.json', asJson(trial));
 await writeOutput('navigator-test-happ.txt', 'happ://routing/onadd/' + Buffer.from(JSON.stringify(trial)).toString('base64') + '\n');
 await writeOutput('sync.json', asJson({ input, timestamp, upstreamProfile: upstream, upstreamGeoSite: geoUrl.href, patchedGeoSiteSHA256: digest, removedBlockEntries: patched.removed }));
+await writeOutput('server.json', asJson({
+  version: 1, timestamp,
+  profile: { file: 'profile.json', sha256: sha256(profileJson) },
+  geosite: { file: datName, sha256: digest },
+  geoip: { file: ipName, sha256: ipDigest },
+}));
 console.log('Verified MapKit direct and Discord proxy routing; profile timestamp ' + timestamp);
