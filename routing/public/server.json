@@ -10,7 +10,7 @@
     "sha256": "f1cfbf91464c06d426624d82223efcb497a549f1dd9575cccfdd0bd5579d951a"
   },
   "geoip": {
-    "file": "geoip-e07b7a25f6015426a35c9e304a74fc6a.dat",
-    "sha256": "e07b7a25f6015426a35c9e304a74fc6a64d67dd66816fc8331a49d35fb4617f0"
+    "file": "geoip-e466c42e36ee25e7b59a654d2bb71cd1.dat",
+    "sha256": "e466c42e36ee25e7b59a654d2bb71cd1748ff41d26cc54a01020b657ae87bb29"
   }
 }
