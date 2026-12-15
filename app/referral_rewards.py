@@ -391,6 +391,8 @@ def _apply_referral_reward_unlocked(
                 raise RuntimeError(f"3x-ui не подтвердила целевой срок {target_expiry}; получено {final_expiry}")
 
         with _connect(db_path) as connection:
+            from services.xui_api import mark_panel_change
+            mark_panel_change(connection)
             connection.execute(
                 "UPDATE users SET expiry_time=?,enable=1,last_reminder_days=-1 WHERE tg_id=?",
                 (final_expiry, referrer_tg_id),

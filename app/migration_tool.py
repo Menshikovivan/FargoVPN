@@ -275,10 +275,12 @@ def _write_json(path: Path, payload: dict[str, Any]):
 
 def _safe_error(exc: BaseException) -> dict[str, Any]:
     import traceback
+    # Driver errors can contain the connection string, SQL or row values.
+    # Record only function names and line numbers. No source or local variables.
     return {
         "type": type(exc).__name__,
-        "message": str(exc),
-        "traceback": traceback.format_exc(),
+        "message": "Сбой миграции. Сверьте этап и таблицу в отчёте.",
+        "traceback": [f"{frame.f_code.co_name}:{line}" for frame, line in traceback.walk_tb(exc.__traceback__)],
     }
 
 
@@ -292,13 +294,13 @@ def migrate(sqlite_path:Path, dsn:str, manifest_path:Path, report_path:Path, res
     """
     sconn=None
     pg=None
-    old_url=os.environ.get("FARGOVPN_DATABASE_URL") or os.environ.get("DATABASE_URL")
+    old_urls = {name: os.environ.get(name) for name in ("FARGOVPN_DATABASE_URL", "DATABASE_URL")}
     stage="open_sqlite"
     current_table=None
     report={
         "generated_at":dt.datetime.now(dt.timezone.utc).isoformat(),
         "source":str(sqlite_path),
-        "target":dsn.split("@")[ -1 ],
+        "target":"PostgreSQL",
         "status":"RUNNING",
         "stage":stage,
         "current_table":None,
@@ -461,7 +463,7 @@ def migrate(sqlite_path:Path, dsn:str, manifest_path:Path, report_path:Path, res
         if pg is not None:
             try: pg.rollback()
             except Exception: pass
-        raise
+        raise RuntimeError(f"Ошибка миграции на этапе {stage} ({type(exc).__name__})") from None
     finally:
         try:
             if pg is not None: pg.close()
@@ -469,13 +471,18 @@ def migrate(sqlite_path:Path, dsn:str, manifest_path:Path, report_path:Path, res
         try:
             if sconn is not None: sconn.close()
         except Exception: pass
-        if old_url: os.environ["FARGOVPN_DATABASE_URL"]=old_url
-        else: os.environ.pop("FARGOVPN_DATABASE_URL",None)
+        for name, old_url in old_urls.items():
+            if old_url is not None:
+                os.environ[name] = old_url
+            else:
+                os.environ.pop(name, None)
 
 def main():
     ap=argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--sqlite",required=True)
-    ap.add_argument("--dsn",required=False)
+    target = ap.add_mutually_exclusive_group()
+    target.add_argument("--dsn", help="Legacy connection URL. Prefer --dsn-stdin to keep passwords out of process arguments.")
+    target.add_argument("--dsn-stdin", action="store_true", help="Read one PostgreSQL URL from standard input.")
     ap.add_argument("--manifest",default="migration_manifest.json")
     ap.add_argument("--report",default="migration_report.json")
     ap.add_argument("--reset-target",action="store_true")
@@ -495,9 +502,14 @@ def main():
     print(f"TABLES: {len(snap['tables'])}")
     print("ROWS: "+str(sum(x["fingerprint"]["rows"] for x in snap["tables"].values())))
     if args.manifest_only: return 0
-    if not args.dsn: raise SystemExit("--dsn is required unless --manifest-only is used")
+    dsn = sys.stdin.read().removesuffix("\n").removesuffix("\r") if args.dsn_stdin else args.dsn
+    if not dsn or not dsn.strip() or any(ch in dsn for ch in "\r\n\0"):
+        raise SystemExit("Specify --dsn-stdin or --dsn unless --manifest-only is used")
     failure_report=Path(args.failure_report) if args.failure_report else None
-    report=migrate(path,args.dsn,Path(args.manifest),Path(args.report),args.reset_target,failure_report)
+    try:
+        report=migrate(path,dsn,Path(args.manifest),Path(args.report),args.reset_target,failure_report)
+    except Exception as error:
+        raise SystemExit(f"Ошибка миграции ({type(error).__name__}). Проверьте отчёт.") from None
     print(json.dumps({"status":report["status"],"report":args.report},ensure_ascii=False))
     return 0 if report["status"]=="PASS" else 2
 

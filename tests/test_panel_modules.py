@@ -79,7 +79,8 @@ def test_user_list_cache_and_filters(monkeypatch):
 def test_bot_and_panel_use_same_payer_notice(approved):
     notice = load("services/payment_notifications").payer_notice
     api, send = AsyncMock(), Mock()
-    scope = dict(payer_notice=notice, bot=api, telegram_send=send,
+    help_markup = Mock(return_value=object())
+    scope = dict(payer_notice=notice, bot=api, telegram_send=send, payment_help_markup=help_markup,
                  message_journal=SimpleNamespace(service_message=nullcontext))
     for file, name in (("main.py", "notify_payment_payer"), ("webapp.py", "_notify_payment_payer")):
         tree = ast.parse((APP / file).read_text(encoding="utf-8"))
@@ -89,6 +90,10 @@ def test_bot_and_panel_use_same_payer_notice(approved):
         asyncio.run(scope["notify_payment_payer"](payer, 12345, 17, approved))
         scope["_notify_payment_payer"](payer, 12345, 17, approved)
     send.assert_called_once()
-    api.send_message.assert_awaited_once_with(chat_id=99, text=send.call_args.args[1])
+    api.send_message.assert_awaited_once_with(
+        chat_id=99, text=send.call_args.args[1],
+        reply_markup=None if approved else help_markup.return_value,
+    )
+    assert help_markup.call_count == int(not approved)
     assert send.call_args.args[0] == 99 and "12345" not in send.call_args.args[1]
     assert ("подтверждён" if approved else "отклонён") in send.call_args.args[1]

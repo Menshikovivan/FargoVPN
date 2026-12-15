@@ -20,7 +20,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Callable, Iterator
+from typing import Any, Iterator, Protocol
 
 import config
 import referral_rewards
@@ -28,7 +28,6 @@ from user_identity import build_unique_identity_index, is_generated_identity_com
 from services.xui_api import (
     add_client_sync,
     bind_client_tg_id_sync,
-    ensure_client_inbounds_sync,
     extend_client_sync,
     fetch_snapshot_sync,
     find_client_by_telegram_id_sync,
@@ -62,7 +61,9 @@ class PaymentApprovalResult:
     payer_tg_id: int | None = None
 
 
-PaymentPanelCheckpoint = Callable[[str, str, int, bool, tuple[int, ...]], None]
+class PaymentPanelCheckpoint(Protocol):
+    def __call__(self, email: str, uuid_value: str, expiry: int, created: bool,
+                 inbounds: tuple[int, ...], sub_id: str = "") -> None: ...
 
 
 def clean_username(username: str | None, tg_id: int) -> str:
@@ -91,21 +92,9 @@ def _db_path(db_path: str | Path | None = None) -> str:
     return str(db_path or config.DB_PATH)
 
 
-@contextmanager
-def _connect(db_path: str | Path | None = None) -> Iterator[sqlite3.Connection]:
-    path = Path(_db_path(db_path))
-    path.parent.mkdir(parents=True, exist_ok=True)
-    connection = database_adapter.connect(str(path), timeout=30)
-    connection.row_factory = sqlite3.Row
-    connection.execute("PRAGMA busy_timeout=30000")
-    try:
-        yield connection
-        connection.commit()
-    except Exception:
-        connection.rollback()
-        raise
-    finally:
-        connection.close()
+def _connect(db_path: str | Path | None = None):
+    from db_transaction import transaction
+    return transaction(database_adapter, _db_path(db_path), timeout=30)
 
 
 def ensure_telegram_user_shell_sync(
@@ -169,6 +158,7 @@ def _upsert_user(
     db_path: str | Path | None = None,
     *,
     allow_seed_username: bool = True,
+    observed_generation: int | None = None,
 ) -> dict[str, Any]:
     email = str(panel_client.get("email") or "").strip()
     if not email:
@@ -191,6 +181,19 @@ def _upsert_user(
 
     with _connect(db_path) as connection:
         connection.execute("BEGIN IMMEDIATE")
+        if observed_generation is None:
+            from services.xui_api import mark_panel_change
+            mark_panel_change(connection)
+        else:
+            # A background identity refresh is a panel read, never a new grant.
+            # Do not let a delayed response revive an erased account or old term.
+            current_query = connection.execute(
+                """UPDATE xui_sync_state SET applied=? WHERE source='users'
+                   AND applied<=? AND issued>=? RETURNING applied""", (observed_generation,) * 3,
+            )
+            if not current_query.fetchone():
+                saved = connection.execute("SELECT * FROM users WHERE tg_id=?", (tg_id,)).fetchone()
+                return dict(saved) if saved else {}
         current = connection.execute("SELECT username FROM users WHERE tg_id=?", (int(tg_id),)).fetchone()
         current_username = normalize_username(current[0], tg_id) if current and tg_id > 0 else (str(current[0] or "") if current else "")
         # For an existing Telegram-linked row, a subscription mutation is not a
@@ -242,11 +245,17 @@ def _upsert_user(
     return result
 
 
-def _client_from_snapshot_by_email(email: str, force: bool = True) -> dict[str, Any] | None:
+def _client_from_snapshot_by_email(
+    email: str, force: bool = True, *, sync_target: str | None = None,
+) -> dict[str, Any] | None:
     if not email:
         return None
-    snapshot = fetch_snapshot_sync(force=force)
+    snapshot = fetch_snapshot_sync(force=force, sync_target=sync_target)
+    if sync_target is not None and snapshot.get("stale"):
+        return None
     value = snapshot.get("by_email", {}).get(email.strip().lower())
+    if value and sync_target is not None:
+        return dict(value, _generation=snapshot["generation"])
     return dict(value) if value else None
 
 
@@ -263,10 +272,11 @@ def recover_user_identity_sync(
     display_name = normalize_username(username, tg_id) or None
     local = get_user_by_tg_id(tg_id, db_path)
     candidate: dict[str, Any] | None = None
+    target = str(Path(db_path or config.DB_PATH).resolve())
     if local and local.get("email"):
-        candidate = _client_from_snapshot_by_email(str(local["email"]), force=force)
+        candidate = _client_from_snapshot_by_email(str(local["email"]), force=force, sync_target=target)
     if not candidate:
-        candidate = find_client_by_telegram_id_sync(tg_id, force=force)
+        candidate = find_client_by_telegram_id_sync(tg_id, force=force, sync_target=target)
 
     if not candidate or int(candidate.get("expiry_time") or 0) < 0:
         if local and username is not None and display_name != str(local.get("username") or ""):
@@ -303,6 +313,7 @@ def recover_user_identity_sync(
 
     if not safe_to_refresh(candidate):
         return local
+    observed_generation = candidate.get("_generation")
     email = str(candidate["email"])
     if int(candidate.get("tg_id") or 0) != tg_id:
         try:
@@ -315,7 +326,8 @@ def recover_user_identity_sync(
             candidate["tg_id"] = tg_id
         if not safe_to_refresh(candidate) or str(candidate["email"]).lower() != email.lower():
             return local
-    return _upsert_user(tg_id, display_name, candidate, db_path)
+    return _upsert_user(tg_id, display_name, candidate, db_path,
+                        observed_generation=observed_generation) or None
 
 
 def _candidate_for_subscription(
@@ -487,49 +499,10 @@ def _ensure_subscription_sync_unlocked(
     }
     target_inbounds = inbound_ids_sync()
     if before_write is not None:
-        before_write(email, client_uuid, expiry, True, tuple(target_inbounds))
-    try:
-        add_client_sync(client, target_inbounds)
-        panel_client = {
-            "email": email,
-            "uuid": client_uuid,
-            "sub_id": sub_id,
-            "expiry_time": expiry,
-            "enable": True,
-            "tg_id": tg_id,
-            "comment": display_name,
-        }
-        created = True
-        recovered = False
-    except Exception as error:
-        if before_write is not None:
-            # A timed-out create may already have succeeded. Never resolve it
-            # by adding paid days to a record that might be the same creation.
-            raise
-        # The common upgrade failure is an existing 3x-ui client whose local row
-        # was lost. Resolve the duplicate and extend it rather than approving a
-        # payment without access.
-        duplicate_hint = "already" in str(error).lower() or "use" in str(error).lower()
-        recovered_client = _client_from_snapshot_by_email(email, force=True)
-        if not recovered_client:
-            try:
-                recovered_client = get_client_record_sync(email)["normalized"]
-            except Exception:
-                recovered_client = find_client_by_telegram_id_sync(tg_id, force=True)
-        if not recovered_client:
-            raise RuntimeError(f"3x-ui не создала и не нашла клиента {email}: {error}") from error
-        if not duplicate_hint:
-            logger.warning("Создание клиента завершилось ошибкой, но существующий клиент найден: %s", error)
-        email = str(recovered_client.get("email") or email)
-        try:
-            ensure_client_inbounds_sync(email, inbound_ids_sync())
-        except Exception as inbound_error:
-            raise RuntimeError(f"Не удалось восстановить привязку клиента ко всем inbound 3x-ui: {inbound_error}") from inbound_error
-        if int(recovered_client.get("expiry_time") or 0) <= 0:
-            raise ValueError("Существующая бессрочная подписка не переводится на конечный срок обычным продлением")
-        panel_client = extend_client_sync(email, days, tg_id=tg_id)
-        created = False
-        recovered = True
+        before_write(email, client_uuid, expiry, True, tuple(target_inbounds), sub_id)
+    # A lost response must never turn a creation into an additional renewal.
+    # Reconciliation reads the same saved plan and does not repeat the write.
+    panel_client = add_client_sync(client, target_inbounds)
 
     user = _upsert_user(tg_id, display_name, panel_client, db_path, allow_seed_username=trust_username)
     return SubscriptionResult(
@@ -539,8 +512,8 @@ def _ensure_subscription_sync_unlocked(
         uuid=str(user.get("uuid") or client_uuid),
         sub_id=str(user.get("sub_id") or sub_id),
         expiry_time=int(user.get("expiry_time") or expiry),
-        created=created,
-        recovered=recovered,
+        created=True,
+        recovered=False,
     )
 
 
@@ -697,11 +670,7 @@ def import_local_users_to_3xui_sync(db_path: str | Path | None = None) -> dict[s
                     "flow": "",
                     "security": "auto",
                 }
-                add_client_sync(client, inbounds)
-                panel_client = {
-                    "email": email, "uuid": uid, "sub_id": sub_id,
-                    "expiry_time": expiry, "enable": bool(row.get("enable", 1)), "tg_id": tg_id,
-                }
+                panel_client = add_client_sync(client, inbounds)
                 _upsert_user(tg_id, username, panel_client, db_path)
                 result["created"] += 1
                 action = "создан"
@@ -857,12 +826,14 @@ def approve_payment_sync(
             payer_tg_id=payment.get("payer_tg_id"),
         )
 
-    def remember_activation(email: str, uuid_value: str, expiry: int, created: bool, inbounds: tuple[int, ...]) -> None:
+    def remember_activation(email: str, uuid_value: str, expiry: int, created: bool,
+                            inbounds: tuple[int, ...], sub_id: str = "") -> None:
         if not email or not uuid_value or expiry <= 0:
             raise RuntimeError("Не удалось зафиксировать ожидаемый срок и личность клиента")
         plan = json.dumps({
             "email": email, "uuid": uuid_value, "expiry": expiry,
-            "created": created, "inbounds": list(inbounds),
+            "created": created, "inbounds": list(inbounds), "sub_id": sub_id,
+            "tg_id": int(payment["tg_id"]),
         })
         with _connect(db_path) as connection:
             result = connection.execute(
@@ -1020,6 +991,11 @@ def finalize_payment_processing_sync(
             raise RuntimeError("Изменение срока в 3x-ui ещё не начиналось. Верните платёж в очередь")
         record = get_client_record_sync(plan["email"])
         client = record["normalized"]
+        if plan.get("created"):
+            from services.xui_api import verify_created_client
+            if plan.get("tg_id") != owner or not plan.get("sub_id"):
+                raise RuntimeError("Не подтверждены владелец или subId в плане первой выдачи. Нужна ручная сверка")
+            client = verify_created_client(record, plan)
         actual_expiry = int(client.get("expiry_time") or 0)
         expiry_matches = actual_expiry == plan["expiry"]
         if legacy:

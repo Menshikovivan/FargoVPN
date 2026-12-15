@@ -3,3 +3,5 @@ playwright>=1.57
 httpx>=0.28
 psycopg[binary]>=3.3
 SQLAlchemy>=2.1
+
+httpx2>=2,<3

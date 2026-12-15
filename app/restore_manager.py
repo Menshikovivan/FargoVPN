@@ -29,6 +29,7 @@ from pathlib import Path
 from typing import Any
 
 from maintenance_lock import MaintenanceBusyError, ensure_maintenance_idle, maintenance_lock
+from pg_cli import connection_options, connection_url, pg_environment, pg_integer, run_pg_cli
 
 APP_DIR = Path(__file__).resolve().parent
 SERVICE_DIR = Path("/var/lib/vpn-service")
@@ -536,57 +537,43 @@ def prepare(source_dir: Path, work_dir: Path) -> dict[str, Any]:
     return {"archive": str(archive), "root": str(root), "manifest": manifest}
 
 
-def dsn_password_and_cli(dsn: str) -> tuple[str, dict[str, str]]:
-    from sqlalchemy.engine import make_url
-    value = str(dsn or "").strip().replace("postgresql+psycopg://", "postgresql://", 1)
-    parsed = make_url(value)
-    env = os.environ.copy()
-    if parsed.password is not None:
-        env["PGPASSWORD"] = parsed.password
-        value = parsed.set(password=None).render_as_string(hide_password=False)
-    return value, env
-
-
 def raw_dsn(dsn: str) -> str:
-    return str(dsn or "").strip().replace("postgresql+psycopg://", "postgresql://", 1)
+    return connection_url(connection_options(dsn), with_password=True)
 
 
 def _pg_identifier(value: str, label: str) -> str:
     value = str(value or "")
     if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", value):
-        raise RuntimeError(f"Недопустимое имя PostgreSQL для {label}: {value!r}")
+        raise RuntimeError(f"Недопустимое имя PostgreSQL для {label}")
     return value
 
 
 def pg_parts(dsn: str) -> tuple[str, str, str | None]:
-    from sqlalchemy.engine import make_url
-    parsed = make_url(raw_dsn(dsn))
-    if not parsed.database:
-        raise RuntimeError("DSN PostgreSQL не содержит имени базы")
-    user = str(parsed.username or "")
+    parsed = connection_options(dsn)
+    user = parsed.get("user", "")
     if not user:
         raise RuntimeError("DSN PostgreSQL не содержит пользователя")
-    return _pg_identifier(str(parsed.database), "базы"), _pg_identifier(user, "пользователя"), parsed.host
+    return _pg_identifier(parsed["dbname"], "базы"), _pg_identifier(user, "пользователя"), parsed.get("host")
 
 
 def run_postgres_sql(sql_text: str, database: str = "postgres") -> None:
     if not (shutil.which("runuser") and shutil.which("psql")):
         raise RuntimeError("Для безопасного переключения PostgreSQL нужны локальные runuser и psql")
     completed = subprocess.run(
-        ["runuser", "-u", "postgres", "--", "psql", "-v", "ON_ERROR_STOP=1", "-d", _pg_identifier(database, "служебной базы"), "-c", sql_text],
-        capture_output=True, text=True, timeout=120,
+        ["runuser", "-u", "postgres", "--", "psql", "--no-psqlrc", "--no-password", "-v",
+         "ON_ERROR_STOP=1", "-d", _pg_identifier(database, "служебной базы"), "-c", sql_text],
+        capture_output=True, text=True, timeout=120, env=pg_environment(),
     )
     if completed.returncode != 0:
-        detail = (completed.stderr or completed.stdout or "").strip()
-        raise RuntimeError(f"PostgreSQL admin-команда завершилась ошибкой: {detail[-2500:]}")
+        raise RuntimeError(f"Ошибка служебной команды PostgreSQL, код {completed.returncode}")
 
 
 def make_staging_db(target_dsn: str, suffix: str) -> tuple[str, str]:
     target_db, target_user, _host = pg_parts(target_dsn)
     staging = _pg_identifier(f"{target_db}_restore_{suffix}"[:60], "staging-базы")
+    staging_dsn = connection_url(dict(connection_options(target_dsn), dbname=staging), with_password=True)
     run_postgres_sql(f'CREATE DATABASE "{staging}" OWNER "{target_user}"')
-    from sqlalchemy.engine import make_url
-    return make_url(raw_dsn(target_dsn)).set(database=staging).render_as_string(hide_password=False), staging
+    return staging_dsn, staging
 
 
 def drop_database(name: str) -> None:
@@ -632,21 +619,9 @@ def compatible_plain_dump(dump: Path, server_version: int):
 def _restore_trusted_schema(dump: Path, dsn: str) -> None:
     if shutil.which("psql") is None:
         raise RuntimeError("Команда psql не установлена")
-    command_dsn, env = dsn_password_and_cli(dsn)
-    try:
-        probe = subprocess.run(
-            ["psql", "--no-psqlrc", "--dbname", command_dsn, "--tuples-only", "--no-align", "--command", "SHOW server_version_num"],
-            check=True, env=env, timeout=30, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
-        )
-        server_version = int(probe.stdout.strip())
-        with compatible_plain_dump(dump, server_version) as compatible:
-            subprocess.run(
-                ["psql", "--no-psqlrc", "--dbname", command_dsn, "--set", "ON_ERROR_STOP=1", "--file", str(compatible)],
-                check=True, env=env, timeout=1800, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
-            )
-    except subprocess.CalledProcessError as exc:
-        detail = (exc.stderr or exc.stdout or "неизвестная ошибка").strip()
-        raise RuntimeError(f"Восстановление PostgreSQL dump не прошло: {detail[-3000:]}") from exc
+    server_version = pg_integer(dsn, "SHOW server_version_num", timeout=30)
+    with compatible_plain_dump(dump, server_version) as compatible:
+        run_pg_cli(dsn, "psql", "--set", "ON_ERROR_STOP=1", "--file", str(compatible), timeout=1800)
 
 
 
@@ -750,12 +725,10 @@ def _clone_live_schema(schema_dsn: str, staging_dsn: str, *, section: str = "pre
             if conn.execute("SELECT count(*) FROM information_schema.tables WHERE table_schema='public'").fetchone()[0]:
                 raise RuntimeError("Staging база должна быть пустой")
             conn.execute('DROP SCHEMA IF EXISTS public CASCADE')
-    command_dsn, env = dsn_password_and_cli(schema_dsn)
     with tempfile.TemporaryDirectory(prefix='fargovpn_trusted_schema_') as directory:
         schema = Path(directory) / 'schema.sql'
-        subprocess.run(['pg_dump', '--schema-only', '--section=' + section, '--no-owner', '--no-privileges',
-                        '--schema=public', '--dbname', command_dsn, '--file', str(schema)],
-                       env=env, check=True, timeout=180, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        run_pg_cli(schema_dsn, "pg_dump", "--schema-only", "--section=" + section, "--no-owner",
+                   "--no-privileges", "--schema=public", "--file", str(schema), timeout=180)
         schema.chmod(0o600)
         _restore_trusted_schema(schema, staging_dsn)
 
@@ -1427,12 +1400,9 @@ def _xui_pg_swap(root: Path, manifest: dict[str, Any], target_dsn: str, suffix: 
     try:
         restore_dump(Path(manifest["_xui_artifact"]), staging_dsn, schema_dsn=target_dsn, preserve_tables=("settings", "setting"))
         # At least one public table is required for a real 3x-ui dump.
-        command_dsn, env = dsn_password_and_cli(staging_dsn)
-        probe = subprocess.run(
-            ["psql", "--dbname", command_dsn, "--tuples-only", "--no-align", "--command", "SELECT count(*) FROM information_schema.tables WHERE table_schema='public'"],
-            check=True, env=env, capture_output=True, text=True, timeout=120,
-        )
-        if int((probe.stdout or "0").strip() or "0") <= 0:
+        count = pg_integer(staging_dsn, "SELECT count(*) FROM information_schema.tables WHERE table_schema='public'",
+                           timeout=120)
+        if count <= 0:
             raise RuntimeError("В восстановленной базе 3x-ui PostgreSQL отсутствуют таблицы")
         target, rollback = _db_swap_begin(target_dsn, staging_name)
         staging_name = ""

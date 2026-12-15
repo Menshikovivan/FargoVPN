@@ -85,7 +85,8 @@ def test_progress_contract():
     assert "serverProgress" in source and ".progress span.active" in css and "update-progress-flow" in css
 
 
-@pytest.mark.parametrize("failure", [None, "blob-sha", "main-moved", "truncated", "tree-mode"])
+@pytest.mark.parametrize("failure", [None, "blob-sha", "main-moved", "truncated", "tree-mode",
+                                     "502-applied", "502-base", "502-other", "502-unknown"])
 def test_main_sync_builds_exact_tree_without_base_tree(monkeypatch, failure):
     m = load_update_module()
     class Resp:
@@ -122,6 +123,11 @@ def test_main_sync_builds_exact_tree_without_base_tree(monkeypatch, failure):
     def fake_request(method, path, **kwargs):
         calls.append((method, path, kwargs))
         if method == 'GET' and path.endswith('/git/ref/heads/main'):
+            if any(op == 'PATCH' for op, _, _ in calls):
+                if failure == "502-unknown":
+                    return Resp(500, {})
+                sha = {"502-other": "f" * 40, "502-base": base_sha}.get(failure, commit_sha)
+                return Resp(200, {"object": {"sha": sha}})
             moved = failure == "main-moved" and any(method == 'POST' for method, _, _ in calls)
             return Resp(200, {'object': {'sha': ('e' * 40 if moved else base_sha)}})
         if method == 'GET' and f'/git/commits/{base_sha}' in path:
@@ -155,6 +161,8 @@ def test_main_sync_builds_exact_tree_without_base_tree(monkeypatch, failure):
         if method == 'POST' and path.endswith('/git/commits'):
             return Resp(201, {'sha': commit_sha, 'html_url': 'https://github.com/Menshikovivan/FargoVPN/commit/' + commit_sha})
         if method == 'PATCH' and path.endswith('/git/refs/heads/main'):
+            if (failure or "").startswith("502-"):
+                return Resp(502, {"message": "gateway failure"})
             return Resp(200, {'object': {'sha': commit_sha}})
         if method == 'DELETE' and path.endswith('/git/refs/heads/' + backup_ref):
             return Resp(204, {})
@@ -186,9 +194,9 @@ def test_main_sync_builds_exact_tree_without_base_tree(monkeypatch, failure):
             assert result['stale_count'] == 1
             assert result['stale_paths_removed'] == ['obsolete.md']
     assert sum(method == 'POST' and path.endswith('/git/blobs') for method, path, _ in calls) == (0 if failure == "truncated" else 1)
-    assert any(method == 'PATCH' for method, _, _ in calls) == (failure in (None, "tree-mode"))
-    assert restored == ([(base_sha, commit_sha)] if failure == "tree-mode" else [])
-    assert bool(deleted) == bool(failure and failure != "truncated")
+    assert any(method == 'PATCH' for method, _, _ in calls) == (failure in (None, "tree-mode") or failure.startswith("502-"))
+    assert restored == ([(base_sha, commit_sha)] if failure in ("tree-mode", "502-applied") else [])
+    assert bool(deleted) == bool(failure and failure not in ("truncated", "502-other", "502-unknown"))
 
 
 def test_repository_root_is_minimal():

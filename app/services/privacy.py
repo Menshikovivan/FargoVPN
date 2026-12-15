@@ -55,6 +55,8 @@ def erase_user_data(tg_id: int, *, confirmed_tg_id: int, actor: str,
     counts = {}
     with db.connect() as conn:
         conn.execute("SELECT pg_advisory_xact_lock(?)", (target,))
+        from services.xui_api import mark_panel_change
+        mark_panel_change(conn)
         row = conn.execute("SELECT uuid,email,sub_id FROM users WHERE tg_id=? FOR UPDATE", (target,)).fetchone()
         if row and any(row) and not allow_current_credentials:
             raise ValueError("Сначала удалите VPN-профиль обычной операцией")

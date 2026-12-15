@@ -14,6 +14,13 @@ import db as database_adapter
 # PostgreSQL DDL mirrors the production SQLite schema that was supplied for
 # migration. New optional columns are added idempotently for older installs.
 DDL = r"""
+CREATE TABLE IF NOT EXISTS xui_sync_state (
+    source TEXT PRIMARY KEY,
+    issued BIGINT NOT NULL,
+    applied BIGINT NOT NULL,
+    full_applied BIGINT NOT NULL DEFAULT 0,
+    CHECK (applied >= 0 AND applied <= issued)
+);
 CREATE TABLE IF NOT EXISTS users (
     tg_id BIGINT PRIMARY KEY,
     username TEXT, display_name TEXT, uuid TEXT, email TEXT,
@@ -456,6 +463,7 @@ def migrate() -> None:
         # installation can be repaired without requiring a blank database.
         for statement in [x.strip() for x in DDL.split(";") if x.strip()]:
             conn.execute(statement)
+        _ensure_columns(conn, "xui_sync_state", {"full_applied": "BIGINT NOT NULL DEFAULT 0"})
         # add columns that appeared in later 4.x releases
         _migrate_registration_access(conn)
         _migrate_telegram_delivery(conn)
@@ -522,3 +530,13 @@ def migrate() -> None:
         for statement in [x.strip() for x in INDEXES.split(";") if x.strip()]:
             conn.execute(statement)
         _unread_trigger(conn)
+
+
+if __name__ == "__main__":
+    # install.sh invokes this file before enabling any application writers.
+    # Resolve the same configured database as the services, never a fallback DB.
+    try:
+        database_adapter.database_url()
+        migrate()
+    except Exception as exc:
+        raise SystemExit(f"Ошибка миграции PostgreSQL ({type(exc).__name__})") from None

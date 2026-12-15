@@ -56,21 +56,9 @@ def _db_path(db_path: str | Path | None = None) -> str:
     return str(db_path or config.DB_PATH)
 
 
-@contextmanager
-def _connect(db_path: str | Path | None = None) -> Iterator[sqlite3.Connection]:
-    path = Path(_db_path(db_path))
-    path.parent.mkdir(parents=True, exist_ok=True)
-    connection = database_adapter.connect(str(path), timeout=20)
-    connection.row_factory = sqlite3.Row
-    connection.execute("PRAGMA busy_timeout=20000")
-    try:
-        yield connection
-        connection.commit()
-    except Exception:
-        connection.rollback()
-        raise
-    finally:
-        connection.close()
+def _connect(db_path: str | Path | None = None):
+    from db_transaction import transaction
+    return transaction(database_adapter, _db_path(db_path), timeout=20)
 
 
 def _table_exists(connection: sqlite3.Connection, table: str) -> bool:

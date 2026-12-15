@@ -240,4 +240,4 @@ def test_seasonal_menus_preserve_routes_and_permissions(bot_nav, uid, active):
     assert nav.new_year_garland() in nav.home_text() and nav.new_year_garland() in nav.admin_menu_text()
     assert "<code>0000</code>" in nav.invitation_text(uid)
     nav.config.BOT_WELCOME_TEXT = "<Мой текст> · {service}"
-    assert nav.home_text(summary=summary) == "&lt;Мой текст&gt; · A&amp;B"
+    assert nav.home_text(summary=summary) == "&lt;Мой текст&gt; · A&amp;B\n\n" + summary

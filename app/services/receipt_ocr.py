@@ -30,7 +30,12 @@ _UNSETTLED = re.compile(
     r"\b(?:отклонен[аоы]?|отменен[аоы]?|не\s*успешн[аоы]?|не\s+(?:выполнен|проведен|"
     r"завершен|исполнен|зачислен)[аоы]?|не\s+прош(?:ел|ла|ло)|ошибка перевода|недостаточно средств|"
     r"в обработке|в процессе|на проверке|обрабатывается|ожидает|ожидани[еи]|запланирован[аоы]?|"
+    r"отказ(?:ано)?|не\s+удал(?:ся|ась|ось)|черновик|возвращен[аоы]?|возврат|на уточнении|"
     r"pending|processing|failed|declined|rejected|cancelled|canceled)\b"
+)
+_STATUS_FIELD = re.compile(r"статус\b(?: (?:платежа|перевода|операции))?\s*[:\-—]?\s*")
+_SUCCESS = re.compile(
+    r"(?:(?:перевод|платеж|операция) )?(?:(?:успешно )?(?:выполнен|исполнен|проведен|завершен)[оа]?|успешно)"
 )
 _PAYEE = re.compile(r"\b(?:получатель(?!\s+получил)|(?:имя|фио)\s+получателя|кому|recipient)\b")
 _SENDER = re.compile(r"\b(?:отправитель|плательщик|(?:имя|фио)\s+отправителя|от кого|sender)\b")
@@ -52,6 +57,19 @@ _RUSSIAN_MONTHS = {
     "ноября": 11,
     "декабря": 12,
 }
+
+
+def payment_amounts(expected_amount, receipt_amount, ocr_status: str | None) -> tuple[str, str]:
+    """Keep the original quote distinct from the amount read in rubles."""
+    def rubles(value) -> str:
+        return f"{float(value):.2f}".rstrip("0").rstrip(".").replace(".", ",") + " ₽"
+
+    price = rubles(expected_amount) if expected_amount is not None else "—"
+    if ocr_status == "checking":
+        return price, "Сумма уточняется"
+    if receipt_amount is None:
+        return price, "Не распознано"
+    return price, rubles(receipt_amount)
 
 
 @dataclass(frozen=True)
@@ -115,7 +133,6 @@ class ReceiptAnalysis:
         return json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
 
     def compact_summary(self) -> str:
-        amount = "не найдена" if self.amount is None else f"{self.amount:g} ₽"
         date = self.receipt_datetime.strftime("%d.%m.%Y %H:%M") if self.receipt_datetime else "не найдена"
 
         def mark(enabled: bool, matched: bool) -> str:
@@ -124,11 +141,13 @@ class ReceiptAnalysis:
         rows = [
             f"{mark(self.check_name, self.name_match)} Имя получателя" + (" (фильтр выкл.)" if not self.check_name else ""),
             f"{mark(self.check_phone, self.phone_match)} Номер получателя" + (" (фильтр выкл.)" if not self.check_phone else ""),
-            f"{mark(self.check_amount, self.amount_match)} Сумма: {amount}" + (" (фильтр выкл.)" if not self.check_amount else ""),
+            f"{mark(self.check_amount, self.amount_match)} " + ("Сумма по тарифу или выше" if self.amount is not None
+             else "Не удалось определить сумму в рублях") + (" (фильтр выкл.)" if not self.check_amount else ""),
             f"{mark(self.check_date, self.date_match)} Дата: {date}" + (" (фильтр выкл.)" if not self.check_date else ""),
         ]
         if self.check_status:
-            rows.append("✗ Платёж не завершён или отклонён" if self.explicit_failure else "✓ Нет признаков отказа или ожидания")
+            rows.append("✗ Платёж не завершён или отклонён" if self.explicit_failure else
+                        "✓ Успешный статус на чеке" if _successful_status(self.text) else "✗ Неясный статус на чеке")
         else:
             rows.append("○ Фильтр статуса отключён")
         if self.check_duplicate:
@@ -146,6 +165,22 @@ class ReceiptAnalysis:
 def _normalize_space(value: str) -> str:
     value = unicodedata.normalize("NFKC", str(value or "")).lower().replace("ё", "е")
     return re.sub(r"\s+", " ", value).strip()
+
+
+def _successful_status(text: str) -> bool:
+    """Require one unambiguous success, including a status on the following line."""
+    lines = iter(filter(None, map(_normalize_space, text.splitlines())))
+    seen = False
+    for line in lines:
+        field = _STATUS_FIELD.match(line)
+        if field:
+            line = line[field.end():] or next(lines, "")
+        elif not _SUCCESS.fullmatch(line):
+            continue
+        if seen or not _SUCCESS.fullmatch(line):
+            return False
+        seen = True
+    return seen
 
 
 def _word_text(value: str) -> str:
@@ -299,7 +334,9 @@ def _parse_decimal(raw: str) -> float | None:
 
 # Grouping separators require a full group, so 1200 cannot match just "120".
 _MONEY = r"(?<!\d)(\d{1,3}(?: \d{3})+|\d+)(?:[.,](\d{1,2}))?(?!\d|[.,:/-]\d)"
-_CURRENCY = re.compile(_MONEY + r"\s*(?:₽|[рp](?:уб(?:лей|ля|ль)?)?\b)")
+_RUBLE = r"(?:₽|rub\b|[рp](?:уб(?:лей|ля|ль)?)?\b\.?)"
+_CURRENCY = re.compile(_MONEY + r"\s*" + _RUBLE)
+_RUBLE_SUFFIX = re.compile(r"\s*" + _RUBLE + r"\s*$")
 _TRANSFER = re.compile(
     r"\b(?:сумма(?:\s+(?:перевода|платежа|операции|к зачислению))?|к зачислению|"
     r"зачислено|получено|получатель получил)\b"
@@ -325,6 +362,8 @@ def extract_amount(text: str) -> float | None:
             if pending_label:
                 if _LABELLED_MONEY.match(line):
                     line = pending_label + " " + line
+                elif not _EXTRA.match(pending_label):
+                    return None
                 pending_label = ""
             extra = _EXTRA.match(line)
             total = _TOTAL.match(line)
@@ -342,15 +381,20 @@ def extract_amount(text: str) -> float | None:
                     if line.startswith("комисси"):
                         fee |= not amount or _parse_decimal(amount.group()) != 0
                     continue
-                if amount:
-                    value = _parse_decimal(amount.group())
-                    if value is not None:
-                        (totals if total else transfers).add(value)
-                    line = tail[amount.end():]
+                # Never borrow the currency from the fee, total or next OCR pass.
+                if not amount or not _RUBLE_SUFFIX.fullmatch(tail[amount.end():]):
+                    return None
+                value = _parse_decimal(amount.group())
+                if value is None:
+                    return None
+                (totals if total else transfers).add(value)
+                line = tail[amount.end():]
             for match in _CURRENCY.finditer(line):
                 value = _parse_decimal(match.group(1) + "." + (match.group(2) or "0"))
                 if value is not None:
                     standalone.add(value)
+    if pending_label and not _EXTRA.match(pending_label):
+        return None
     if transfers:
         if len(transfers) != 1 or standalone - transfers - totals:
             return None
@@ -621,6 +665,7 @@ def analyze_receipt(
         date_match = False
     amount_match = amount is not None and amount >= float(minimum_amount)
     explicit_failure = bool(_UNSETTLED.search(normalized_text))
+    status_ok = not explicit_failure and _successful_status(text)
 
     reasons: list[str] = []
     enabled_checks = [
@@ -635,6 +680,10 @@ def analyze_receipt(
             reasons.append(reason)
     if check_status and explicit_failure:
         reasons.append("платёж не завершён, отменён или отклонён")
+    elif check_status and not status_ok:
+        reasons.append("нет однозначного статуса успешного перевода")
+    if check_amount and amount is None:
+        reasons.append("сверьте сумму и валюту перевода в рублях")
     if error:
         reasons.append("OCR не смог надёжно прочитать изображение")
 
@@ -642,7 +691,7 @@ def analyze_receipt(
         bool(text)
         and not error
         and all((not enabled) or matched for enabled, matched, _reason in enabled_checks)
-        and (not check_status or not explicit_failure)
+        and (not check_status or status_ok)
     )
     return ReceiptAnalysis(
         passed=passed,

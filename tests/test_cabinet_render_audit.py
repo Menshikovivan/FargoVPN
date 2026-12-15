@@ -82,6 +82,14 @@ def test_cabinet_stylesheet_and_telegram_script_are_separate_elements():
     assert ('script', {'src': 'https://telegram.org/js/telegram-web-app.js'}) in tags
 
 
+def test_cabinet_support_menu_and_renewal_are_separate():
+    markup = cabinet_functions()['_cabinet_markup']('tester', {'tg_id': 1}, 'https://example.test/sub')
+    links = [attrs['href'] for tag, attrs in Tags(markup).tags if tag == 'a' and 'href' in attrs]
+    for suffix in ('', '?start=support', '?start=renew'):
+        assert links.count('https://t.me/testbot' + suffix) == 1
+    assert len([href for href in links if '/cabinet/connection' in href]) == 1
+
+
 def test_cabinet_uses_comment_when_telegram_username_is_missing():
     ns = cabinet_functions()
     markup = ns['_cabinet_markup']('не должен подменять имя', {'tg_id': 2, 'display_name': 'Telegram Full Name', 'notes': 'Иван Петров'}, '')

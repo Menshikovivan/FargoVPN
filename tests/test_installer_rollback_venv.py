@@ -88,6 +88,7 @@ def test_self_update_retains_rollback_helper_outside_replaced_source(tmp_path):
     local_source = tmp_path / "app"
     local_source.mkdir()
     shutil.copyfile(app / "postgresql_rollback.py", local_source / "postgresql_rollback.py")
+    shutil.copyfile(app / "pg_cli.py", local_source / "pg_cli.py")
     (tmp_path / "safe").mkdir()
     (tmp_path / "snapshot.json").write_text('{"postgresql": false}')
     (tmp_path / "snapshot.json").chmod(0o600)

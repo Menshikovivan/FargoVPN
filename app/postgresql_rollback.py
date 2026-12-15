@@ -11,41 +11,50 @@ import hashlib
 import json
 import os
 from pathlib import Path
-import subprocess
 import stat
 import tempfile
-from urllib.parse import urlsplit, urlunsplit
+from pg_cli import run_pg_cli
+
+
+def configured_dsn_from_text(text: str) -> str:
+    """Resolve the same target as db.database_url without executing config.py."""
+    override = os.getenv("FARGOVPN_DATABASE_URL") or os.getenv("DATABASE_URL")
+    if override:
+        if not override.strip():
+            raise ValueError("Empty PostgreSQL environment override")
+        return override.strip()
+    try:
+        tree = ast.parse(text)
+    except (SyntaxError, UnicodeError) as error:
+        raise ValueError(f"Invalid config.py at line {getattr(error, 'lineno', '?')}") from None
+    # Last assignment wins. An unsupported mutation after it must stop the
+    # update rather than selecting an earlier database or skipping its backup.
+    for node in reversed(tree.body):
+        targets = node.targets if isinstance(node, ast.Assign) else [node.target] if isinstance(node, ast.AnnAssign) else []
+        if any(isinstance(target, ast.Name) and target.id == "DATABASE_URL" for target in targets):
+            if node.value is None:  # annotation without a value
+                continue
+            if isinstance(node.value, ast.Constant) and isinstance(node.value.value, (str, type(None))):
+                return (node.value.value or "").strip()
+            raise ValueError(f"Dynamic DATABASE_URL at line {node.lineno}, cannot verify the rollback target")
+        for item in ast.walk(node):
+            if ((isinstance(item, ast.Name) and item.id == "DATABASE_URL" and not isinstance(item.ctx, ast.Load))
+                    or (isinstance(item, ast.alias) and (item.asname or item.name) in {"DATABASE_URL", "*"})
+                    or (isinstance(item, ast.Subscript) and not isinstance(item.ctx, ast.Load)
+                        and isinstance(item.slice, ast.Constant) and item.slice.value == "DATABASE_URL")
+                    or (isinstance(item, ast.keyword) and item.arg == "DATABASE_URL")
+                    or (isinstance(item, ast.Call) and isinstance(item.func, ast.Name) and item.func.id == "exec")):
+                raise ValueError(f"Ambiguous DATABASE_URL at line {node.lineno}, cannot verify the rollback target")
+    return ""
 
 
 def configured_dsn(app: Path) -> str:
     config = app / "config.py"
-    if not config.exists():
-        return ""
-    tree = ast.parse(config.read_text(encoding="utf-8"))
-    for node in tree.body:
-        if isinstance(node, ast.Assign) and any(isinstance(t, ast.Name) and t.id == "DATABASE_URL" for t in node.targets):
-            value = ast.literal_eval(node.value)
-            return str(value or "").strip()
-    return ""
-
-
-def connection(dsn: str) -> tuple[str, dict[str, str]]:
-    from urllib.parse import unquote
-    parsed = urlsplit(dsn.replace("postgresql+psycopg://", "postgresql://", 1).replace("postgresql+psycopg2://", "postgresql://", 1))
-    if parsed.scheme != "postgresql" or not parsed.hostname or not parsed.path.strip("/"):
-        raise ValueError("Rollback requires an explicit PostgreSQL URL with host/database")
-    env = os.environ.copy()
-    env["PGCONNECT_TIMEOUT"] = "10"
-    if parsed.password is not None:
-        env["PGPASSWORD"] = unquote(parsed.password)
-    # Keep connection options (SSL etc.), but never place passwords in argv.
-    authority = parsed.netloc.rsplit("@", 1)[-1]
-    if parsed.username is not None:
-        authority = parsed.username + "@" + authority
-    safe = urlunsplit((parsed.scheme, authority, parsed.path, parsed.query, parsed.fragment))
-    if "password" in parsed.query.lower():
-        raise ValueError("Password query parameters are unsupported; use URL credentials")
-    return safe, env
+    try:
+        text = config.read_text(encoding="utf-8") if config.exists() else ""
+    except UnicodeError:
+        raise ValueError("Invalid config.py encoding") from None
+    return configured_dsn_from_text(text)
 
 
 def private_write(path: Path, text: str) -> None:
@@ -76,14 +85,13 @@ def snapshot(app: Path, prefix: Path) -> None:
     if not dsn:
         private_write(metadata, json.dumps({"postgresql": False}))
         return
-    safe, env = connection(dsn)
     dump = prefix.with_suffix(".sql")
     part = dump.with_suffix(".sql.part")
     try:
         fd = os.open(part, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
         with os.fdopen(fd, "wb") as output:
-            subprocess.run(["pg_dump", "--dbname", safe, "--schema=public", "--format=plain", "--no-owner"],
-                           env=env, stdout=output, check=True, timeout=600)
+            run_pg_cli(dsn, "pg_dump", "--schema=public", "--format=plain", "--no-owner",
+                       stdout=output, timeout=600)
         if part.stat().st_size < 100:
             raise RuntimeError("PostgreSQL rollback dump is incomplete")
         part.replace(dump)
@@ -98,7 +106,6 @@ def restore(prefix: Path) -> None:
     metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
     if not metadata["postgresql"]:
         return
-    safe, env = connection(metadata["dsn"])
     # The metadata cannot redirect the privileged restore to another file.
     dump = prefix.with_suffix(".sql")
     require_private(dump)
@@ -112,8 +119,8 @@ def restore(prefix: Path) -> None:
             output.write(b"DROP SCHEMA IF EXISTS public CASCADE;\n")
             import shutil
             shutil.copyfileobj(original, output)
-        subprocess.run(["psql", "--no-psqlrc", "--dbname", safe, "--single-transaction", "--set", "ON_ERROR_STOP=1", "--file", filename],
-                       env=env, check=True, timeout=600)
+        run_pg_cli(metadata["dsn"], "psql", "--single-transaction", "--set", "ON_ERROR_STOP=1",
+                   "--file", filename, timeout=600)
     finally:
         Path(filename).unlink(missing_ok=True)
 

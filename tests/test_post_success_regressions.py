@@ -1,7 +1,13 @@
 from __future__ import annotations
 
 import ast
+from contextlib import nullcontext
 from pathlib import Path
+import sys
+from types import SimpleNamespace
+from unittest.mock import Mock
+
+import pytest
 
 ROOT = Path(__file__).resolve().parents[1] / "app"
 WEB = (ROOT / "webapp.py").read_text(encoding="utf-8")
@@ -73,10 +79,72 @@ def test_toggle_user_distinguishes_remote_success_from_refresh_failure():
     assert "sync_warning =" in src
 
 
-def test_delete_user_logs_deletion_only_after_primary_operation():
+@pytest.mark.parametrize("failure", [None, "remote", "fence", "local"])
+def test_delete_user_logs_deletion_only_after_primary_operation(monkeypatch, failure):
     src = func("delete_user")
     assert src.index("delete_client_sync(") < src.index('event_type="user_deleted"')
-    assert "3x-ui уже удалён" in src
+    calls = []
+    events = []
+    flashes = []
+    logger = Mock()
+    private = "private-error-do-not-echo"
+
+    def operation(name):
+        calls.append(name)
+        if failure == name:
+            raise OSError(private)
+
+    def execute(sql, params):
+        assert sql == "DELETE FROM users WHERE tg_id=?" and params == (42,)
+        operation("local")
+
+    db = SimpleNamespace(execute=execute)
+
+    def mark(connection):
+        assert connection is db
+        operation("fence")
+
+    def record(tg_id, **kwargs):
+        assert tg_id == 42
+        operation("event")
+        events.append(kwargs)
+
+    monkeypatch.setitem(sys.modules, "services.xui_api", SimpleNamespace(mark_panel_change=mark))
+    scope = dict(
+        Request=object, HTTPException=RuntimeError, config=SimpleNamespace(DB_PATH="unused"),
+        require_auth=lambda req: None, public_path=str, RedirectResponse=lambda path, code: (path, code),
+        subscriptions=SimpleNamespace(_subscription_identity_lock_sync=lambda *a: nullcontext()),
+        database=lambda: nullcontext(db), _privacy_family_guard=lambda *a: None,
+        get_user=lambda tg_id: {"email": "demo@example.test", "username": "demo"},
+        delete_client_sync=lambda *a, **k: operation("remote"), LOGGER=logger,
+        audit=lambda *a: operation("audit"), user_events=SimpleNamespace(safe_record_event=record),
+        set_flash=lambda req, text, kind: flashes.append((text, kind)),
+    )
+    exec(compile(src, "actual-delete-user", "exec"), scope)
+    request = SimpleNamespace(session={"user": "test-admin"})
+    if failure == "remote":
+        with pytest.raises(RuntimeError) as caught:
+            scope["delete_user"](request, 42)
+        assert caught.value.args[0] == 502 and private not in str(caught.value)
+        assert calls == ["remote"] and not events and not flashes
+        return
+    assert scope["delete_user"](request, 42) == ("/users", 303)
+    writes = ["fence"] if failure == "fence" else ["fence", "local"]
+    assert calls == ["remote", *writes, "audit", "event"]
+    assert len(events) == len(flashes) == 1 and events[0]["event_type"] == "user_deleted"
+    message, kind = flashes[0]
+    if failure:
+        assert kind == "warn" and message.startswith("Профиль удалён в 3x-ui.")
+        assert "Не удалось подтвердить удаление из локальной базы" in message
+        assert "Сверьте запись" in message and "Пользователь удалён" not in message
+        assert events[0]["metadata"]["local_warning"] == message
+        assert "локальная запись требует сверки" in events[0]["text"]
+        logger.warning.assert_called_once()
+    else:
+        assert (message, kind) == ("Пользователь удалён", "good")
+        assert not events[0]["metadata"]["local_warning"]
+        assert "из 3x-ui и локальной базы" in events[0]["text"]
+    assert private not in str((events, flashes, logger.mock_calls))
 
 
 def test_comment_update_distinguishes_3xui_from_local_bookkeeping():

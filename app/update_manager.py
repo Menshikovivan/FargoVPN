@@ -1147,6 +1147,9 @@ def _github_restore_main(base_sha: str, failed_sha: str) -> str:
     update_ref = github_request("PATCH", f"/repos/{owner}/{repo}/git/refs/heads/main", json={"sha": rollback_sha, "force": False})
     if update_ref.status_code >= 400:
         raise UpdateError(f"Не удалось вернуть main к исходному содержимому: HTTP {update_ref.status_code}: {github_json_error(update_ref)}")
+    confirmed = github_request("GET", f"/repos/{owner}/{repo}/git/ref/heads/main")
+    if confirmed.status_code != 200 or (confirmed.json().get("object") or {}).get("sha") != rollback_sha:
+        raise UpdateError("GitHub не подтвердил возврат main")
     return rollback_sha
 
 
@@ -1709,6 +1712,9 @@ def _github_main_public_files(archive_root: Path, archive_path: Path, version: s
         raise UpdateError("Для синхронизации main не найден VERSION/app/VERSION")
     # Keep the release archive structure in main, except that the public root
     # install.sh is always the generated bootstrap rather than the full installer.
+    if {"scripts/setup_postgresql.sh", "app/scripts/setup_postgresql.sh"} & files.keys():
+        from services.postgresql_setup import verify_postgresql_setup
+        verify_postgresql_setup(files.__getitem__)
     files["install.sh"] = _github_main_bootstrap().encode("utf-8")
     # A root VERSION is intentionally not created: version metadata lives in app/VERSION.
     files.pop("VERSION", None)
@@ -1887,7 +1893,7 @@ def _github_main_sync_public_files(public_files: dict[str, bytes], version: str,
     known_blobs = {sha for kind, _, sha in current_tree.values() if kind == "blob"}
 
     backup_ref = _github_create_backup_ref(base_sha, version)
-    applied = False
+    attempted = False
     commit_sha = ""
     try:
         entries: list[dict[str, Any]] = []
@@ -1950,10 +1956,11 @@ def _github_main_sync_public_files(public_files: dict[str, bytes], version: str,
         if latest_sha != base_sha:
             raise UpdateError("Ветка main изменилась во время публикации; новый commit не применён")
 
+        # A proxy can fail after GitHub has already advanced the ref.
+        attempted = True
         update_ref = github_request("PATCH", update_ref_path, json={"sha": commit_sha, "force": False})
         if update_ref.status_code >= 400:
             raise UpdateError(f"Не удалось обновить ветку {branch}: HTTP {update_ref.status_code}: {github_json_error(update_ref)}")
-        applied = True
         if str((update_ref.json().get("object") or {}).get("sha") or "") != commit_sha:
             raise UpdateError("GitHub не подтвердил SHA опубликованного commit main")
 
@@ -1971,11 +1978,16 @@ def _github_main_sync_public_files(public_files: dict[str, bytes], version: str,
             "files": sorted(expected),
         }
     except Exception as error:
-        if applied and commit_sha:
+        if attempted and commit_sha:
             try:
-                _github_restore_main(base_sha, commit_sha)
+                head = github_request("GET", ref_path)
+                sha = str((head.json().get("object") or {}).get("sha") or "") if head.status_code == 200 else ""
+                if sha == commit_sha:
+                    _github_restore_main(base_sha, commit_sha)
+                elif sha != base_sha:
+                    raise UpdateError("Состояние main неизвестно или ветка уже изменена")
             except Exception as rollback_error:
-                raise UpdateError(f"Ошибка публикации main: {error}; автоматический rollback main не завершился: {rollback_error}") from rollback_error
+                raise UpdateError(f"Сохранена ветка {backup_ref} на {base_sha}. Возврат main не подтверждён. {rollback_error}") from error
         try:
             _github_delete_ref(backup_ref)
         except Exception:
@@ -2043,6 +2055,63 @@ def _verify_routing_advance(owner: str, repo: str, release_sha: str, head_sha: s
     for path in sorted(released.keys() | current.keys()):
         if not _routing_owned_path(path) and released.get(path) != current.get(path):
             raise UpdateError(f"После публикации релиза в main изменён файл вне маршрутизации: {path}")
+
+
+def _wait_release_ci(base: str, commit_sha: str, progress) -> None:
+    """Check the push matrix for this commit, independently of the routing check."""
+    deadline = time.monotonic() + 1200
+    while time.monotonic() < deadline:
+        progress(93, "verifying", "Ожидаем CI для коммита " + commit_sha[:12])
+        response = github_request("GET", base + "/actions/workflows/ci.yml/runs",
+                                  params={"branch": "main", "event": "push", "head_sha": commit_sha, "per_page": 20})
+        if response.status_code != 200:
+            raise UpdateError(f"Недоступен результат CI (HTTP {response.status_code}). Проверьте право Actions: read.")
+        matches = [r for r in response.json()["workflow_runs"] if
+                   (r.get("head_branch"), r.get("event"), r.get("head_sha")) == ("main", "push", commit_sha)]
+        run = max(matches, key=lambda r: int(r["id"]), default=None)
+        if run and run.get("status") == "completed":
+            if run.get("conclusion") != "success":
+                raise UpdateError("CI завершился без успеха для " + commit_sha)
+            path = f"{base}/actions/runs/{int(run['id'])}/attempts/{int(run['run_attempt'])}/jobs"
+            jobs = github_request("GET", path, params={"per_page": 100})
+            if jobs.status_code != 200:
+                raise UpdateError("Не удалось прочитать задачи CI")
+            completed = {j["name"] for j in jobs.json()["jobs"] if j.get("conclusion") == "success"}
+            expected = {f"quality (3.{minor})" for minor in range(10, 14)}
+            if not expected.issubset(completed):
+                raise UpdateError("Нет подтверждения всех версий Python в CI")
+            return
+        time.sleep(8)
+    raise UpdateError("CI не завершился за 20 минут. Версия осталась неопубликованной.")
+
+
+def _verify_draft_files(base, release_id, tag, files):
+    result = github_request("GET", f"{base}/releases/{release_id}")
+    if result.status_code != 200:
+        raise UpdateError("Не удалось прочитать черновик GitHub")
+    release = result.json()
+    assets = release.get("assets", [])
+    by_name = {item["name"]: item for item in assets}
+    if (release.get("draft") is not True or release.get("tag_name") != tag or
+            len(assets) != 4 or len(by_name) != 4 or set(by_name) != {name for name, _, _ in files}):
+        raise UpdateError("Состав или статус черновика изменился")
+    for name, content, _ in files:
+        entry = by_name[name]
+        if entry.get("state") != "uploaded" or entry.get("size") != len(content):
+            raise UpdateError("Файл загружен не полностью. " + name)
+        response = github_request("GET", f"{base}/releases/assets/{int(entry['id'])}",
+                                  headers={"Accept": "application/octet-stream"})
+        if response.status_code == 302:
+            # Do not forward the GitHub token or log the signed download URL.
+            target = response.headers.get("location", "")
+            if urlsplit(target).scheme != "https":
+                raise UpdateError("Небезопасный адрес загрузки GitHub")
+            try:
+                response = httpx.get(target, timeout=120, follow_redirects=False)
+            except httpx.RequestError:
+                raise UpdateError("Скачивание из черновика прервано. " + name) from None
+        if response.status_code != 200 or response.content != content:
+            raise UpdateError("Содержимое файла не совпало при обратном скачивании. " + name)
 
 
 def _verify_published_release(release_id: int, tag: str, commit_sha: str, expected_assets: list[str], expected_archive_size: int, expected_checksum: str) -> dict[str, Any]:
@@ -2511,6 +2580,7 @@ def _publish_update_locked(source: Path, original_name: str = "update.tar.gz", p
 
     release_id = 0
     created_tag = False
+    promotion_started = False
     release: dict[str, Any] = {}
     try:
         report(50, "creating-release", f"Создаётся GitHub Release {tag}")
@@ -2525,9 +2595,9 @@ def _publish_update_locked(source: Path, original_name: str = "update.tar.gz", p
             "target_commitish": str(main_sync["commit_sha"]),
             "name": release_name,
             "body": body,
-            "draft": draft,
+            "draft": True,
             "prerelease": prerelease,
-            "make_latest": "true" if make_latest else "false",
+            "make_latest": "false",
         }
         if existing.status_code == 404:
             response = github_request("POST", f"/repos/{quote(github_owner(), safe='')}/{quote(github_repo(), safe='')}/releases", json=payload)
@@ -2575,17 +2645,27 @@ def _publish_update_locked(source: Path, original_name: str = "update.tar.gz", p
             report(58 + int(asset_index * 8), "uploading-assets", f"GitHub: asset {asset_index}/{len(assets_payloads)} загружен")
 
         asset = next(item for item in uploaded_assets if str(item.get("name") or "") == asset_name)
-        report(92, "verifying", "Проверяются tag, Release и все assets")
+        base = f"/repos/{quote(github_owner(), safe='')}/{quote(github_repo(), safe='')}"
+        _wait_release_ci(base, str(main_sync["commit_sha"]), report)
+        report(95, "verifying", "Сверяем оба архива и два файла SHA-256 в черновике")
+        _verify_draft_files(base, release_id, tag, assets_payloads)
         _verify_release_tag(tag, str(main_sync["commit_sha"]))
         verified_release = _verify_published_release(release_id, tag, str(main_sync["commit_sha"]), [name for name, _, _ in assets_payloads], target.stat().st_size, checksum)
 
-        if main_sync.get("backup_ref"):
-            try:
-                _github_delete_ref(str(main_sync["backup_ref"]))
-            except Exception:
-                LOGGER.warning("Не удалось удалить временную backup-ветку GitHub %s после успешного релиза", main_sync.get("backup_ref"), exc_info=True)
+        if not draft:
+            report(97, "verifying", "Публикуем проверенный релиз")
+            promotion_started = True
+            response = github_request("PATCH", f"{base}/releases/{release_id}",
+                                      json={"draft": False, "make_latest": "true" if make_latest else "false"})
+            if response.status_code != 200 or response.json().get("draft") is not False:
+                raise UpdateError("GitHub не подтвердил публикацию черновика")
+            release = response.json()
+            if make_latest:
+                latest = github_request("GET", base + "/releases/latest")
+                if latest.status_code != 200 or latest.json().get("id") != release_id:
+                    raise UpdateError("GitHub не подтвердил Latest для опубликованной версии")
 
-        report(98, "verifying", "GitHub подтвердил Release; завершается публикация")
+        report(98, "verifying", "GitHub подтвердил версию и файлы")
         metadata = {
             "version": version,
             "filename": asset_name,
@@ -2613,13 +2693,23 @@ def _publish_update_locked(source: Path, original_name: str = "update.tar.gz", p
             "github_release_assets": list(verified_release.get("assets") or []),
             "github_release_verified": True,
         }
-        temp_meta = _latest_path().with_suffix(".tmp")
-        temp_meta.write_text(json.dumps(metadata, ensure_ascii=False, indent=2), encoding="utf-8")
-        os.chmod(temp_meta, 0o600)
-        temp_meta.replace(_latest_path())
-        invalidate_update_cache()
+        if make_latest:
+            temp_meta = _latest_path().with_suffix(".tmp")
+            temp_meta.write_text(json.dumps(metadata, ensure_ascii=False, indent=2), encoding="utf-8")
+            os.chmod(temp_meta, 0o600)
+            temp_meta.replace(_latest_path())
+            invalidate_update_cache()
+        if main_sync.get("backup_ref"):
+            try:
+                _github_delete_ref(str(main_sync["backup_ref"]))
+            except Exception:
+                LOGGER.warning("Сохранена резервная ветка %s", main_sync["backup_ref"], exc_info=True)
         return metadata
     except Exception as error:
+        if promotion_started:
+            # A timeout may mean the release is already live. Reconcile first.
+            raise UpdateError(f"Проверьте {tag} и Latest вручную. Сохранена ветка "
+                              f"{main_sync.get('backup_ref')} на {main_sync.get('base_sha')}. {error}") from error
         cleanup_errors: list[str] = []
         if release_id:
             try:
@@ -2639,7 +2729,8 @@ def _publish_update_locked(source: Path, original_name: str = "update.tar.gz", p
             if main_sync.get("commit_sha") and main_sync.get("base_sha"):
                 _github_restore_main(str(main_sync["base_sha"]), str(main_sync["commit_sha"]))
         except Exception as rollback_error:
-            cleanup_errors.append(f"main rollback: {rollback_error}")
+            raise UpdateError(f"Сохранена ветка {main_sync.get('backup_ref')} на {main_sync.get('base_sha')}. "
+                              f"Возврат main не подтверждён. {rollback_error}. {error}. {' '.join(cleanup_errors)}") from error
         try:
             if main_sync.get("backup_ref"):
                 _github_delete_ref(str(main_sync["backup_ref"]))

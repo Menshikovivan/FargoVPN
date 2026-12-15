@@ -1,61 +1,213 @@
 #!/usr/bin/env python3
-"""Restore a persistent pre-update snapshot."""
+"""Roll back application files and units. PostgreSQL is not changed here."""
 from __future__ import annotations
+
 import argparse
+import ast
 import os
+import re
 import shutil
 import subprocess
 import tarfile
 import tempfile
-import traceback
+import time
 from datetime import datetime, timezone
 from pathlib import Path
+
 import update_manager
 from maintenance_lock import MaintenanceBusyError, maintenance_lock
 
-UNITS=["vpn-service-bot.service","vpn-service-web.service","vpn-service-backup.timer","vpn-service-reminders.timer"]
+SYSTEMD = Path("/etc/systemd/system")
+PREFIXES = ("vpn-service", "fargovpn")
+UNIT_NAMES = {
+    f"{prefix}-{suffix}" for prefix in PREFIXES
+    for suffix in ("bot.service", "web.service", "web.socket", "backup.service", "backup.timer",
+                   "reminders.service", "reminders.timer")
+} | {
+    "vpn-service-update@.service", "vpn-service-broadcast@.service", "vpn-service-nginx-guard.service",
+    "vpn-bot-backup.timer", "vpn-bot-backup.service", "vpn_bot_backup.timer", "vpn_bot_backup.service",
+}
+HEALTH_ATTEMPTS = 15
+TEMPLATES = {"vpn-service-update@.service", "vpn-service-broadcast@.service"}
+ENABLED_SUFFIXES = ("web.socket", "web.service", "bot.service", ".timer", "nginx-guard.service")
 
 
-def write(job_id,state,progress,phase,message,**extra):
-    update_manager.write_status(state,job_id=job_id,progress=progress,phase=phase,message=message,**extra)
+def failure_message(error: Exception) -> str:
+    # OS, archive and decoding errors can include arbitrary filenames or bytes.
+    return str(error) if isinstance(error, RuntimeError) else type(error).__name__
 
 
-def top_root(archive):
-    return update_manager._preupdate_archive_root(Path(archive))
+def write(job_id, state, progress, phase, message, **extra):
+    update_manager.write_status(state, job_id=job_id, progress=progress, phase=phase, message=message, **extra)
 
 
-def validate_members(archive, root):
-    with tarfile.open(archive,"r:gz") as tar:
-        for m in tar.getmembers():
-            name=m.name.replace("\\","/")
-            in_venv = "/.venv/" in f"/{name.strip('/')}" or name.rstrip("/").endswith("/.venv")
-            if (m.issym() or m.islnk()) and in_venv:
-                continue
-            if m.issym() or m.islnk() or m.isdev() or not (m.isfile() or m.isdir()):
-                raise RuntimeError("Архив содержит ссылки или специальные файлы")
-            allowed = (not root) or name == root or name.startswith(root + "/") or root.startswith(name + "/")
-            if not name or name.startswith("/") or ".." in Path(name).parts or not allowed:
+def prepare_files(backup: Path, target: Path, staged: Path) -> None:
+    root = update_manager._preupdate_archive_root(backup)
+    prefix = root + "/" if root else ""
+    staged.mkdir(mode=0o700)
+    with tarfile.open(backup, "r:gz") as archive:
+        for member in archive:
+            name = member.name.replace("\\", "/").rstrip("/")
+            if name.startswith("/") or ".." in Path(name).parts:
                 raise RuntimeError("Архив содержит небезопасный путь")
+            if root and (name == root or not name.startswith(prefix)):
+                continue
+            relative = Path(name[len(prefix):])
+            if not relative.parts or relative.parts[0] == ".venv":
+                continue
+            if not (member.isfile() or member.isdir()):
+                raise RuntimeError("Архив содержит ссылки или специальные файлы")
+            member.name = relative.as_posix()
+            archive.extract(member, staged, filter="data")
+    if not all((staged / name).is_file() for name in ("config.py", "main.py")):
+        raise RuntimeError("В снимке отсутствует main.py или config.py")
+    # Keep the original interpreter and all dependencies untouched until both
+    # bot and panel have passed their readiness checks. Preserve internal links.
+    shutil.copytree(target / ".venv", staged / ".venv", symlinks=True)
+    if not os.access(staged / ".venv/bin/python", os.X_OK):
+        raise RuntimeError("Скопированное окружение не содержит исполняемого Python")
 
 
-def restore_systemd(sidecar):
-    if not sidecar.is_file(): return
-    allowed={u for u in UNITS}|{"vpn-service-backup.service","vpn-service-update@.service","vpn-service-broadcast@.service"}
-    with tarfile.open(sidecar,"r:gz") as tar:
-        for m in tar.getmembers():
-            if not m.isfile() or "/" in m.name or m.name not in allowed:
+def read_units(sidecar: Path) -> dict[str, tuple[bytes, int]]:
+    units = {}
+    if sidecar.is_symlink():
+        raise RuntimeError("Недопустимая ссылка на архив systemd")
+    if not sidecar.exists():
+        return units
+    with tarfile.open(sidecar, "r:gz") as archive:
+        for member in archive:
+            if not member.isfile() or member.name not in UNIT_NAMES or member.name in units:
                 raise RuntimeError("Архив systemd содержит недопустимый файл")
-            src=tar.extractfile(m)
-            if src:
-                target=Path("/etc/systemd/system")/m.name
-                target.write_bytes(src.read()); os.chmod(target,m.mode&0o777)
+            units[member.name] = (archive.extractfile(member).read(), member.mode & 0o777)
+    if not units:
+        raise RuntimeError("Пустой архив systemd")
+    return units
 
 
-def restart_services():
-    subprocess.run(["systemctl","daemon-reload"],check=False,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
-    for unit in UNITS:
-        subprocess.run(["systemctl","enable",unit],check=False,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
-        subprocess.run(["systemctl","restart",unit],check=False,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+def current_units():
+    result = {}
+    for name in UNIT_NAMES:
+        path = SYSTEMD / name
+        if path.is_symlink():
+            raise RuntimeError(f"Ссылка systemd требует ручной проверки: {name}")
+        if path.is_file():
+            result[name] = (path.read_bytes(), path.stat().st_mode & 0o777)
+    return result
+
+
+def install_units(units, replaced):
+    for name in replaced:
+        target = SYSTEMD / name
+        if name not in units:
+            target.unlink(missing_ok=True)
+            continue
+        data, mode = units[name]
+        with tempfile.NamedTemporaryFile(dir=SYSTEMD, delete=False) as handle:
+            tmp = Path(handle.name)
+            try:
+                handle.write(data)
+                handle.close()
+                tmp.chmod(mode)
+                tmp.replace(target)
+            finally:
+                tmp.unlink(missing_ok=True)
+        if target.read_bytes() != data:
+            raise RuntimeError(f"Не удалось проверить файл systemd: {name}")
+
+
+def profile(units):
+    prefix = next((p for p in PREFIXES if p + "-bot.service" in units), None)
+    if not prefix:
+        raise RuntimeError("Отсутствует служба бота")
+    web, socket = prefix + "-web.service", prefix + "-web.socket"
+    path = None
+    if web in units or socket in units:
+        if web not in units or socket not in units:
+            raise RuntimeError("Для панели нужны служба и socket")
+        address = re.findall(rb"(?m)^[ \t]*ListenStream[ \t]*=[ \t]*(/[^ \r\n]+)[ \t]*$", units[socket][0])
+        if len(address) != 1:
+            raise RuntimeError("Невозможно определить Unix socket панели")
+        path = os.fsdecode(address[0])
+    return prefix, path
+
+
+def systemctl(*args):
+    result = subprocess.run(["systemctl", *args], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                            timeout=75, check=False)
+    if result.returncode:
+        raise RuntimeError("Ошибка systemctl " + " ".join(args))
+
+
+def require_idle_broadcasts():
+    active = subprocess.run(
+        ["systemctl", "list-units", "--plain", "--no-legend",
+         "--state=activating,active,reloading,deactivating",
+         "vpn-service-broadcast@*.service", "fargovpn-broadcast@*.service"],
+        stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, check=False, timeout=15,
+    )
+    if active.returncode or active.stdout.strip():
+        raise RuntimeError("Перед откатом дождитесь окончания рассылок и проверьте состояние systemd")
+
+
+def stop_services(units):
+    # Stop activation sources before their processes. Leave updater units alone.
+    for suffix in ("web.socket", "backup.timer", "reminders.timer", "nginx-guard.service", "web.service",
+                   "bot.service", "backup.service", "reminders.service"):
+        for name in sorted(units):
+            if name.endswith(suffix):
+                systemctl("stop", name)
+
+
+def check_panel(path: str, expected: str) -> None:
+    for attempt in range(HEALTH_ATTEMPTS):
+        result = subprocess.run(
+            ["curl", "--unix-socket", path, "--connect-timeout", "2", "--max-time", "3",
+             "--silent", "--fail", "--noproxy", "*", "http://localhost/health"],
+            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=6, check=False,
+        )
+        body = result.stdout.strip()
+        if result.returncode == 0 and body.startswith(b"OK ") and body.endswith(b" v" + expected.encode()):
+            return
+        if attempt + 1 < HEALTH_ATTEMPTS:
+            time.sleep(1)
+    raise RuntimeError(f"Панель не подтвердила /health и версию {expected} через Unix socket")
+
+
+def bot_configured(target: Path) -> bool:
+    """Only an explicitly blank token allows a panel-only first start."""
+    try:
+        tree = ast.parse((target / "config.py").read_text(encoding="utf-8"))
+    except (SyntaxError, UnicodeError, OSError):
+        return True
+    for node in reversed(tree.body):
+        if isinstance(node, ast.Assign) and any(isinstance(t, ast.Name) and t.id == "BOT_TOKEN" for t in node.targets):
+            return not (isinstance(node.value, ast.Constant) and isinstance(node.value.value, str)
+                        and not node.value.value.strip())
+    return True
+
+
+def restart_services(units, expected):
+    prefix, path = profile(units)
+    systemctl("daemon-reload")
+    mandatory = [prefix + "-bot.service"] if not path or bot_configured(update_manager.APP_DIR) else []
+    if path:
+        mandatory += [prefix + "-web.socket", prefix + "-web.service"]
+        if "vpn-service-nginx-guard.service" in units:
+            mandatory.append("vpn-service-nginx-guard.service")
+    for suffix in ("backup.timer", "reminders.timer"):
+        timers = [name for name in sorted(units) if name.endswith(suffix)]
+        if timers:
+            preferred = prefix + "-" + suffix
+            mandatory.append(preferred if preferred in timers else timers[0])
+    for unit in mandatory:
+        systemctl("enable", unit)
+        systemctl("restart", unit)
+    if path:
+        check_panel(path, expected)
+    for unit in mandatory:
+        systemctl("is-active", "--quiet", unit)
+    if expected and update_manager.current_version() != expected:
+        raise RuntimeError("Версия приложения не соответствует снимку")
 
 
 def run(job_id, backup):
@@ -65,72 +217,95 @@ def run(job_id, backup):
     except (MaintenanceBusyError, OSError) as error:
         active_job = update_manager.read_status().get("job_id")
         if not active_job or active_job == job_id:
-            write(job_id, "failed", 1, "maintenance-lock", "Откат не начался", error=str(error), exit_code=1)
+            write(job_id, "failed", 1, "maintenance-lock", "Откат не начался", error=failure_message(error), exit_code=1)
         return 1
 
 
 def _run_locked(job_id, backup):
-    target=update_manager.APP_DIR.resolve()
-    previous=update_manager._preupdate_version(backup) or "предыдущей версии"
-    old=None
+    target = update_manager.APP_DIR.resolve()
+    work = None
+    keep = False
     try:
-        root = top_root(backup)
-        validate_members(backup,root)
-        # A pre-update archive is not a release package: its only required
-        # property is that it contains the previous installation tree.
-        write(job_id,"rolling-back",5,"prepare",f"Подготавливается откат к версии {previous}",version=previous)
-        with tempfile.TemporaryDirectory(prefix="vpn_rollback_") as temp:
-            old=Path(temp)/"current"
-            write(job_id,"rolling-back",20,"stop-services","Останавливаются службы")
-            for u in UNITS: subprocess.run(["systemctl","stop",u],check=False,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
-            shutil.move(str(target),str(old))
+        write(job_id, "rolling-back", 5, "prepare", "Проверяются снимок приложения и службы")
+        original = current_units()
+        profile(original)
+        incoming = read_units(update_manager._preupdate_systemd_path(backup))
+        selected = incoming or original
+        _, socket_path = profile(selected)
+        # Older archives omitted the job templates. Preserve them, but retire
+        # superseded service prefixes and obsolete web activation sources.
+        retired = set(original) - set(selected) - TEMPLATES
+        touched = set(incoming) | retired
+        # Stage beside APP_DIR. The original tree can be put back by rename,
+        # independent of free space on /tmp and even after a failed restart.
+        work = Path(tempfile.mkdtemp(prefix=".vpn-rollback-", dir=target.parent))
+        work.chmod(0o700)
+        staged, old = work / "staged", work / "current"
+        prepare_files(backup, target, staged)
+        version_file = staged / "VERSION"
+        expected = version_file.read_text(encoding="utf-8").strip() if version_file.is_file() else ""
+        if (socket_path or expected) and not re.fullmatch(r"[0-9A-Za-z._+-]{1,64}", expected):
+            raise RuntimeError("Нельзя проверить версию снимка")
+        before = update_manager.current_version()
+        require_idle_broadcasts()
+        write(job_id, "rolling-back", 20, "stop-services", "Останавливаются службы")
+        starting = False
+        try:
+            stop_services(original)
+            require_idle_broadcasts()
+            for name in sorted(retired):
+                if name.endswith(ENABLED_SUFFIXES):
+                    systemctl("disable", name)
+            write(job_id, "rolling-back", 45, "restore-files", "Восстанавливаются файлы и службы")
+            keep = True  # Never clean up the only original after an interrupt.
+            target.rename(old)
+            staged.rename(target)
+            install_units(incoming, touched)
+            write(job_id, "rolling-back", 82, "restart", "Проверяются службы и версия")
+            starting = True
+            restart_services(selected, expected)
+            # The source can contain newer backups, local data and configuration.
+            # Keep it private beside APP_DIR, never under a future app snapshot.
+            write(job_id, "completed", 100, "complete",
+                  f"Файлы и службы восстановлены. PostgreSQL не менялся. Исходная установка сохранена в {old}",
+                  preserved_installation=str(old),
+                  version=update_manager.current_version(), finished_at=datetime.now(timezone.utc).isoformat(timespec="seconds"))
+            return 0
+        except Exception as cause:
             try:
-                write(job_id,"rolling-back",45,"restore-files","Восстанавливаются файлы предыдущей версии")
-                with tarfile.open(backup,"r:gz") as tar:
-                    prefix = root.rstrip("/") + "/" if root else ""
-                    for member in tar.getmembers():
-                        name = member.name.replace("\\", "/").strip("/")
-                        if root and not (name == root or name.startswith(prefix)):
-                            continue
-                        rel = name[len(root):].lstrip("/") if root else name
-                        if rel == ".venv" or rel.startswith(".venv/"):
-                            continue
-                        # Compatibility with older full-tree snapshots that still
-                        # carry one extra ``app/`` wrapper after the detected root.
-                        if rel.startswith("app/") and rel != "app/main.py" and rel != "app/config.py":
-                            rel = rel[4:]
-                        if not rel:
-                            continue
-                        member.name = rel
-                        tar.extract(member, target, filter="data")
-                # A virtual environment is runtime state, not application
-                # source. Reuse the environment that was healthy immediately
-                # before rollback; dependency reconciliation remains handled
-                # by the normal installer on the next update.
-                current_venv = old / ".venv"
-                if current_venv.exists() and not (target / ".venv").exists():
-                    shutil.move(str(current_venv), str(target / ".venv"))
-                if not (target.is_dir() and (target / "main.py").is_file() and (target / "config.py").is_file()):
-                    # Historical snapshots created by install.sh contain the APP_DIR
-                    # itself, therefore main.py/config.py are directly under target.
-                    raise RuntimeError("После распаковки архив не восстановил каталог приложения")
-                restore_systemd(update_manager._preupdate_systemd_path(backup))
-                write(job_id,"rolling-back",82,"restart","Перезапускаются службы")
-                restart_services()
-                if subprocess.run(["systemctl","is-active","--quiet","vpn-service-bot.service"],check=False).returncode!=0:
-                    raise RuntimeError("После отката бот не запустился")
-                write(job_id,"completed",100,"complete",f"Откат завершён: версия {previous}",version=update_manager.current_version(),finished_at=datetime.now(timezone.utc).isoformat(timespec="seconds"))
-                return 0
-            except Exception:
-                if target.exists(): shutil.rmtree(target,ignore_errors=True)
-                shutil.move(str(old),str(target)); restart_services(); raise
+                if old.exists():
+                    if target.exists():
+                        if starting:
+                            stop_services(selected)
+                            for name in sorted(set(incoming) - set(original)):
+                                if name.endswith(ENABLED_SUFFIXES):
+                                    systemctl("disable", name)
+                        target.rename(work / "failed")
+                    old.rename(target)
+                    install_units(original, touched)
+                restart_services(original, before)
+                keep = False
+            except Exception as recovery:
+                keep = True
+                raise RuntimeError(f"{failure_message(cause)}. Возврат требует проверки: {failure_message(recovery)}. Сохранён каталог {work}") from cause
+            raise RuntimeError(f"{failure_message(cause)}. Исходная установка возвращена и проверена.") from cause
     except Exception as error:
-        update_manager.write_status("failed",job_id=job_id,progress=max(1,int(update_manager.read_status().get("progress") or 1)),phase="failed",message="Откат не завершён",error=str(error),finished_at=datetime.now(timezone.utc).isoformat(timespec="seconds"))
-        traceback.print_exc(); return 1
+        write(job_id, "failed", max(1, int(update_manager.read_status().get("progress") or 1)), "failed",
+              "Откат не завершён", error=failure_message(error), exit_code=1,
+              finished_at=datetime.now(timezone.utc).isoformat(timespec="seconds"))
+        return 1
+    finally:
+        if work is not None and not keep:
+            shutil.rmtree(work, ignore_errors=True)
 
 
 def main():
-    ap=argparse.ArgumentParser(); ap.add_argument("--job-id",required=True); ap.add_argument("--backup",required=True); a=ap.parse_args()
-    return run(a.job_id,update_manager.validate_preupdate_backup(a.backup))
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--job-id", required=True)
+    parser.add_argument("--backup", required=True)
+    args = parser.parse_args()
+    return run(args.job_id, update_manager.validate_preupdate_backup(args.backup))
 
-if __name__=="__main__": raise SystemExit(main())
+
+if __name__ == "__main__":
+    raise SystemExit(main())

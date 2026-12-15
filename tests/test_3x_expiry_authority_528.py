@@ -13,6 +13,12 @@ spec.loader.exec_module(config)
 sys.modules['config'] = config
 from services import xui_api
 
+
+@pytest.fixture(autouse=True)
+def isolate_generation(monkeypatch):
+    # Invalid panel responses are tested without touching PostgreSQL.
+    monkeypatch.setattr(xui_api, "_reserve_snapshot_generation", lambda target: 1)
+
 @pytest.mark.parametrize('record,expected', [
     ({'client':{'expiryTime':0},'traffic':{'expiryTime':1800000000000}},0),
     ({'client':{'expiryTime':1900000000000},'traffic':{'expiryTime':0}},1900000000000),

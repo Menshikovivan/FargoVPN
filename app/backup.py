@@ -19,7 +19,7 @@ import tarfile
 import tempfile
 import time
 
-from sqlalchemy.engine import make_url
+from pg_cli import run_pg_cli
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any, Iterable
@@ -132,28 +132,15 @@ def postgres_snapshot(destination: Path, dsn: str | None = None, timeout_seconds
     if shutil.which("pg_dump") is None:
         raise RuntimeError("Команда pg_dump не установлена")
     destination.parent.mkdir(parents=True, exist_ok=True)
-    destination.unlink(missing_ok=True)
-    cli_dsn = dsn
-    env = os.environ.copy()
-    try:
-        parsed = make_url(dsn)
-        if parsed.password is not None:
-            env["PGPASSWORD"] = parsed.password
-            cli_dsn = parsed.set(password=None).render_as_string(hide_password=False)
-    except Exception:
-        # Leave unusual libpq DSNs untouched; do not fail a valid pg_dump DSN just because
-        # SQLAlchemy could not parse its optional password representation.
-        pass
-    command = ["pg_dump", "--format=plain", "--no-owner", "--no-privileges", "--dbname", cli_dsn, "--file", str(destination)]
-    try:
-        completed = subprocess.run(command, check=True, capture_output=True, text=True, timeout=max(30, int(timeout_seconds)), env=env)
-    except subprocess.TimeoutExpired as exc:
-        raise RuntimeError("pg_dump превысил timeout") from exc
-    except subprocess.CalledProcessError as exc:
-        detail = (exc.stderr or exc.stdout or "неизвестная ошибка").strip()
-        raise RuntimeError(f"pg_dump завершился с ошибкой: {detail[-2000:]}") from exc
-    if not destination.is_file() or destination.stat().st_size < 32:
-        raise RuntimeError("pg_dump создал пустой или повреждённый dump")
+    # Keep a prior valid dump intact on invalid input, timeout or partial output.
+    with tempfile.TemporaryDirectory(prefix=".pg-dump-", dir=destination.parent) as directory:
+        pending = Path(directory) / "snapshot.sql"
+        run_pg_cli(dsn, "pg_dump", "--format=plain", "--no-owner", "--no-privileges",
+                   "--file", str(pending), timeout=max(30, int(timeout_seconds)))
+        if not pending.is_file() or pending.stat().st_size < 32:
+            raise RuntimeError("pg_dump создал пустой или повреждённый dump")
+        pending.chmod(0o600)
+        pending.replace(destination)
     logger.info("PostgreSQL snapshot создан: %s байт", destination.stat().st_size)
     return destination
 

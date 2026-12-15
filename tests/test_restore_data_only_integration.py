@@ -53,8 +53,7 @@ def test_real_postgres_copy_restore_and_no_code_execution(tmp_path):
             conn.execute('INSERT INTO users(id,name,nullable) VALUES (%s,%s,%s)', (41, 'Р®РЅРёРєРѕРґ\\.\nline\tTAB \\N', None))
             conn.execute('INSERT INTO payments(id,user_id,note) VALUES (4,41,%s)', ('payment text',))
         dump = tmp_path / 'archive.sql'
-        cli_dsn, env = manager.dsn_password_and_cli(source_dsn)
-        subprocess.run(['pg_dump', '--no-owner', '--no-privileges', '--dbname', cli_dsn, '--file', str(dump)], env=env, check=True)
+        manager.run_pg_cli(source_dsn, 'pg_dump', '--no-owner', '--no-privileges', '--file', str(dump), timeout=180)
         original = dump.read_bytes()
         payload = ('\\! touch ' + str(sentinel) + '\nDROP TABLE public.users CASCADE;\nSELECT pg_write_file(\'' + str(sentinel) + "', 'bad');\n").encode()
         dump.write_bytes(payload + original + payload)

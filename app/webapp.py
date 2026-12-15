@@ -23,7 +23,7 @@ import tarfile
 import threading
 import tempfile
 import time
-from contextlib import contextmanager
+from contextlib import asynccontextmanager, contextmanager
 from datetime import datetime, timedelta, timezone
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 from pathlib import Path
@@ -42,7 +42,7 @@ from starlette.concurrency import run_in_threadpool
 
 import config
 import whitelist_help
-from services import billing, subscriptions, privacy
+from services import billing, subscriptions, privacy, panel_payments
 from services.audit_log import (
     AuditFilter, audit_action_label, audit_details_label, fmt_audit_timestamp,
     format_audit_details, read_audit_entries,
@@ -321,10 +321,14 @@ PYTHON = APP_DIR / ".venv" / "bin" / "python"
 if not PYTHON.is_file():
     PYTHON = Path(sys.executable)
 
-app = FastAPI(title=f"{config.SERVICE_NAME} Control Panel", docs_url=None, redoc_url=None)
-@app.on_event("startup")
-async def _startup_database() -> None:
+@asynccontextmanager
+async def _panel_lifespan(application: FastAPI):
     await run_in_threadpool(migrate_database)
+    yield
+
+
+app = FastAPI(title=f"{config.SERVICE_NAME} Control Panel", docs_url=None, redoc_url=None,
+              lifespan=_panel_lifespan)
 
 app.add_middleware(ReverseProxyAssetRewriteMiddleware)
 app.add_middleware(PublicPrefixStripMiddleware)
@@ -1350,7 +1354,7 @@ def _cabinet_markup(username: str, user: dict[str, Any], sub_url: str) -> str:
     cabinet_logout_url = html.escape(public_path("/api/cabinet/logout"), quote=True)
     cabinet_connection_url = html.escape(public_path("/cabinet/connection"), quote=True)
     cabinet_home_url = html.escape(public_path("/cabinet"), quote=True)
-    return f"""<!doctype html><html lang="ru" data-version="{html.escape(update_manager.current_version(), quote=True)}"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover"><meta name="theme-color" content="#10161a"><meta name="apple-mobile-web-app-capable" content="yes"><meta name="apple-mobile-web-app-status-bar-style" content="black-translucent"><link rel="manifest" href="{html.escape(public_path("/cabinet/manifest.webmanifest"), quote=True)}?v={html.escape(update_manager.current_version())}"><link rel="apple-touch-icon" sizes="180x180" href="{html.escape(public_path("/static/icons/apple-touch-icon-v524.png"), quote=True)}"><link rel="stylesheet" href="{html.escape(public_path('/static/panel.css'), quote=True)}?v={html.escape(update_manager.current_version())}"><link rel="stylesheet" href="{html.escape(public_path('/static/console-grid.css'), quote=True)}?v={html.escape(update_manager.current_version())}"><link rel="stylesheet" href="{html.escape(public_path('/static/console-mobile.css'), quote=True)}?v={html.escape(update_manager.current_version())}"><script src="https://telegram.org/js/telegram-web-app.js"></script><title>Личный кабинет · {html.escape(str(config.SERVICE_NAME))}</title></head><body class="cabinet-page"><div class="cabinet-shell"><header class="cabinet-head"><div><div class="cabinet-brand">{_brand_mark()}{html.escape(str(config.SERVICE_NAME))}</div><div class="cabinet-subtitle">Личный кабинет</div></div><button type="button" id="cabinet-logout" class="button secondary small">Выйти</button></header><div id="cabinet-logout-result" role="alert"></div><main class="cabinet-main"><section class="cabinet-welcome"><div><div class="cabinet-eyebrow">Здравствуйте</div><h1>{username_clean}</h1><p>Управляйте подпиской, копируйте ссылку подключения и код приглашения.</p></div><span class="badge {status_cls}">{status}</span></section><section class="cabinet-actions"><a class="button" href="https://t.me/{bot_username}?start=renew">🔄 Продлить подписку</a><a class="button secondary" href="{cabinet_connection_url}">📱 Как подключиться</a></section><section class="cabinet-grid"><div class="card cabinet-card cabinet-primary"><div class="cabinet-card-title"><span>📋 Моя подписка</span><span class="cabinet-online {'is-online' if online else ''}">{'● Онлайн' if online else '○ Не в сети'}</span></div><div class="cabinet-number">{remaining}</div><div class="muted">Осталось</div><div class="cabinet-facts"><div><span>До</span><b>{html.escape(expiry_text)}</b></div><div><span>Использовано</span><b>{bytes_to_gb(used)} GB</b></div><div><span>Лимит</span><b>{quota}</b></div></div></div><div class="card cabinet-card"><h2>🔗 Ссылка подписки</h2><p class="muted">Используйте её в совместимых VPN-клиентах.</p><div class="cabinet-copy"><input id="cabinet-sub-url" aria-label="Ссылка подписки" value="{sub_escaped}" readonly><button type="button" id="cabinet-copy" class="button">Копировать</button></div><div id="cabinet-copy-result" class="muted cabinet-result" role="status"></div></div><div class="card cabinet-card"><h2>📊 Трафик</h2><div class="cabinet-traffic"><div><span>Отдано</span><b>{bytes_to_gb(up)} GB</b></div><div><span>Скачано</span><b>{bytes_to_gb(down)} GB</b></div><div><span>Всего</span><b>{bytes_to_gb(used)} GB</b></div></div></div><div class="card cabinet-card"><h2>🎟 Код приглашения</h2><p class="muted">Приглашённый пользователь должен зарегистрироваться по коду и хотя бы один раз успешно оплатить подписку. После первой подтверждённой оплаты вы получите +10 бесплатных дней.</p><div class="cabinet-copy"><input id="cabinet-invite-code" aria-label="Код приглашения" value="{invite_code}" readonly><button type="button" id="cabinet-copy-invite" class="button">Копировать</button></div><div id="cabinet-invite-result" class="muted cabinet-result" role="status"></div></div><div class="card cabinet-card"><h2>📱 Подключение</h2><p>Откройте ссылку подписки в VPN-клиенте или инструкции для устройства.</p><a class="button secondary" href="{cabinet_connection_url}">Инструкция по подключению</a><a class="button secondary" href="https://t.me/{bot_username}">Открыть Telegram-бота</a></div></section><section class="card cabinet-support"><h2>Нужна помощь?</h2><p class="muted">Для обращения к администратору используйте Telegram-бота.</p><a class="button" href="https://t.me/{bot_username}">💬 Открыть поддержку в Telegram</a></section></main></div><script>(function(){{const tg=window.Telegram&&window.Telegram.WebApp;try{{if(tg){{tg.ready();tg.expand();if(tg.disableVerticalSwipes)tg.disableVerticalSwipes();}}}}catch(_e){{}}function bindCopy(buttonId, inputId, resultId, successText) {{
+    return f"""<!doctype html><html lang="ru" data-version="{html.escape(update_manager.current_version(), quote=True)}"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover"><meta name="theme-color" content="#10161a"><meta name="apple-mobile-web-app-capable" content="yes"><meta name="apple-mobile-web-app-status-bar-style" content="black-translucent"><link rel="manifest" href="{html.escape(public_path("/cabinet/manifest.webmanifest"), quote=True)}?v={html.escape(update_manager.current_version())}"><link rel="apple-touch-icon" sizes="180x180" href="{html.escape(public_path("/static/icons/apple-touch-icon-v524.png"), quote=True)}"><link rel="stylesheet" href="{html.escape(public_path('/static/panel.css'), quote=True)}?v={html.escape(update_manager.current_version())}"><link rel="stylesheet" href="{html.escape(public_path('/static/console-grid.css'), quote=True)}?v={html.escape(update_manager.current_version())}"><link rel="stylesheet" href="{html.escape(public_path('/static/console-mobile.css'), quote=True)}?v={html.escape(update_manager.current_version())}"><script src="https://telegram.org/js/telegram-web-app.js"></script><title>Личный кабинет · {html.escape(str(config.SERVICE_NAME))}</title></head><body class="cabinet-page"><div class="cabinet-shell"><header class="cabinet-head"><div><div class="cabinet-brand">{_brand_mark()}{html.escape(str(config.SERVICE_NAME))}</div><div class="cabinet-subtitle">Личный кабинет</div></div><button type="button" id="cabinet-logout" class="button secondary small">Выйти</button></header><div id="cabinet-logout-result" role="alert"></div><main class="cabinet-main"><section class="cabinet-welcome"><div><div class="cabinet-eyebrow">Здравствуйте</div><h1>{username_clean}</h1><p>Управляйте подпиской, копируйте ссылку подключения и код приглашения.</p></div><span class="badge {status_cls}">{status}</span></section><section class="cabinet-actions"><a class="button" href="https://t.me/{bot_username}?start=renew">Продлить подписку</a><a class="button secondary" href="{cabinet_connection_url}">Как подключиться</a></section><section class="cabinet-grid"><div class="card cabinet-card cabinet-primary"><div class="cabinet-card-title"><span>Моя подписка</span><span class="cabinet-online {'is-online' if online else ''}">{'● Онлайн' if online else '○ Не в сети'}</span></div><div class="cabinet-number">{remaining}</div><div class="muted">Осталось</div><div class="cabinet-facts"><div><span>До</span><b>{html.escape(expiry_text)}</b></div><div><span>Использовано</span><b>{bytes_to_gb(used)} GB</b></div><div><span>Лимит</span><b>{quota}</b></div></div></div><div class="card cabinet-card"><h2>Ссылка подписки</h2><p class="muted">Используйте её в совместимых VPN-клиентах.</p><div class="cabinet-copy"><input id="cabinet-sub-url" aria-label="Ссылка подписки" value="{sub_escaped}" readonly><button type="button" id="cabinet-copy" class="button">Копировать</button></div><div id="cabinet-copy-result" class="muted cabinet-result" role="status"></div></div><div class="card cabinet-card"><h2>Трафик</h2><div class="cabinet-traffic"><div><span>Отдано</span><b>{bytes_to_gb(up)} GB</b></div><div><span>Скачано</span><b>{bytes_to_gb(down)} GB</b></div><div><span>Всего</span><b>{bytes_to_gb(used)} GB</b></div></div></div><div class="card cabinet-card"><h2>Код приглашения</h2><p class="muted">Приглашённый пользователь должен зарегистрироваться по коду и хотя бы один раз успешно оплатить подписку. После первой подтверждённой оплаты вы получите +10 бесплатных дней.</p><div class="cabinet-copy"><input id="cabinet-invite-code" aria-label="Код приглашения" value="{invite_code}" readonly><button type="button" id="cabinet-copy-invite" class="button">Копировать</button></div><div id="cabinet-invite-result" class="muted cabinet-result" role="status"></div></div><div class="card cabinet-card"><h2>Telegram-бот</h2><p>Откройте меню бота, чтобы управлять подпиской.</p><a class="button secondary" href="https://t.me/{bot_username}">Открыть Telegram-бота</a></div></section><section class="card cabinet-support"><h2>Нужна помощь?</h2><p class="muted">Для обращения к администратору используйте Telegram-бота.</p><a class="button" href="https://t.me/{bot_username}?start=support">Открыть поддержку в Telegram</a></section></main></div><script>(function(){{const tg=window.Telegram&&window.Telegram.WebApp;try{{if(tg){{tg.ready();tg.expand();if(tg.disableVerticalSwipes)tg.disableVerticalSwipes();}}}}catch(_e){{}}function bindCopy(buttonId, inputId, resultId, successText) {{
   const input = document.getElementById(inputId);
   const result = document.getElementById(resultId);
   document.getElementById(buttonId).addEventListener('click', async () => {{
@@ -1845,7 +1849,7 @@ def login_page(request: Request):
     action = html.escape(public_path("/login"), quote=True)
     target = json.dumps(public_path("/"))
     service = html.escape(str(config.SERVICE_NAME))
-    body = """<div class="login-wrap"><div class="card login-card"><div class="login-brand"><div class="logo">__FARGOVPN_BRAND__</div><div><strong>%s</strong><span>Control Panel</span></div></div><h1>Вход в панель</h1><p class="subtitle">Адаптировано для телефона, браузера и PWA.</p><form id="login-form" method="post" action="%s"><div class="setting"><label for="login-user">Логин</label><input id="login-user" name="username" type="text" autocomplete="username" autocapitalize="none" spellcheck="false" required></div><div class="setting"><label for="login-pass">Пароль</label><input id="login-pass" name="password" type="password" autocomplete="current-password" required></div><button id="login-submit" class="button" type="submit">Войти по паролю</button><button id="passkey-login" class="button secondary" type="button" data-target="%s" hidden>Войти по Face ID / Touch ID</button><p class="muted">Биометрический вход доступен при HTTPS и после регистрации passkey в профиле.</p><div id="login-status" class="login-status" aria-live="polite"></div></form></div></div><script>
+    body = """<div class="login-wrap"><div class="card login-card"><div class="login-brand"><div class="logo">__FARGOVPN_BRAND__</div><div><strong>%s</strong><span>Панель управления</span></div></div><h1>Вход в панель</h1><form id="login-form" method="post" action="%s"><div class="setting"><label for="login-user">Логин</label><input id="login-user" name="username" type="text" autocomplete="username" autocapitalize="none" spellcheck="false" required></div><div class="setting"><label for="login-pass">Пароль</label><input id="login-pass" name="password" type="password" autocomplete="current-password" required></div><button id="login-submit" class="button" type="submit">Войти по паролю</button><button id="passkey-login" class="button secondary" type="button" data-target="%s" hidden>Войти по Face ID / Touch ID</button><p class="muted">Чтобы входить по Face ID или Touch ID, добавьте ключ доступа в профиле.</p><div id="login-status" class="login-status" aria-live="polite"></div></form></div></div><script>
 (function(){
  // Keep password login as a real HTML form POST. iOS Safari and browser password
  // managers can then detect successful login and offer to save/autofill it.
@@ -2430,14 +2434,14 @@ def dashboard(request: Request):
         source_notice = f'<div class="notice"><strong>{title}</strong> Обновите страницу позднее.</div>'
 
     configured_xui_url = str(getattr(config, "XUI_PANEL_URL", "") or "").strip().rstrip("/")
-    quick_xui = f'<a class="quick-action xui" href="{html.escape(configured_xui_url, quote=True)}" target="_blank" rel="noopener noreferrer"><span class="quick-icon">◇</span><span><b>Открыть 3x-ui</b></span></a>' if configured_xui_url else ''
+    quick_xui = f'<a class="quick-action xui" href="{html.escape(configured_xui_url, quote=True)}" target="_blank" rel="noopener noreferrer"><span class="quick-icon"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7l8-5 8 5v10l-8 5-8-5z M4 7l8 5 8-5m-8 5v10"/></svg></span><span><b>Открыть 3x-ui</b></span></a>' if configured_xui_url else ''
     quick_actions = (
         '<div class="quick-actions-grid">'
-        '<a class="quick-action purple" href="/users/new"><span class="quick-icon">＋</span><span><b>Добавить пользователя</b></span></a>'
-        '<a class="quick-action blue" href="/messages"><span class="quick-icon">✉</span><span><b>Отправить сообщение</b></span></a>'
-        '<a class="quick-action green" href="/broadcast"><span class="quick-icon">➤</span><span><b>Создать рассылку</b></span></a>'
-        '<a class="quick-action gold" href="/backups"><span class="quick-icon">□</span><span><b>Резервная копия</b></span></a>'
-        '<a class="quick-action magenta" href="/updates"><span class="quick-icon">↥</span><span><b>Проверить обновления</b></span></a>'
+        '<a class="quick-action purple" href="/users/new"><span class="quick-icon"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M15 20v-1a4 4 0 0 0-4-4H7a4 4 0 0 0-4 4v1M9 4a4 4 0 1 0 0 8 4 4 0 0 0 0-8m10 3v6m-3-3h6"/></svg></span><span><b>Добавить пользователя</b></span></a>'
+        '<a class="quick-action blue" href="/messages"><span class="quick-icon"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 5h18v14H3z M3 6l9 7 9-7"/></svg></span><span><b>Отправить сообщение</b></span></a>'
+        '<a class="quick-action green" href="/broadcast"><span class="quick-icon"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 10h4l11-6v16L7 14H3z M8 15l2 5H6l-1-5m16-6v6"/></svg></span><span><b>Создать рассылку</b></span></a>'
+        '<a class="quick-action gold" href="/backups"><span class="quick-icon"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 6c0-4 16-4 16 0s-16 4-16 0v12c0 4 16 4 16 0V6M4 12c0 4 16 4 16 0"/></svg></span><span><b>Резервная копия</b></span></a>'
+        '<a class="quick-action magenta" href="/updates"><span class="quick-icon"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20 5v6h-6M4 19v-6h6M5 9a7 7 0 0 1 13-2l2 4m-16 2 2 4a7 7 0 0 0 13-2"/></svg></span><span><b>Проверить обновления</b></span></a>'
         f'{quick_xui}'
         '</div>'
     )
@@ -2976,7 +2980,14 @@ def users_page(
         for row in users:
             row.update(traffic_fields(row))
             row["remaining_days"] = remaining_days(int(row.get("expiry_time") or 0), now_ms)
-    # The browser needs the whole list so clearing a filter also works after reload.
+    from services import panel_user_page
+
+    # Small lists retain instant local filters. Large lists render a bounded page,
+    # including native action menus that do not require JavaScript.
+    server_page = len(users) > 200 and getattr(config, "PANEL_SERVER_USER_LIST", True)
+    if server_page:
+        users = sorted(users, key=lambda row: (int(row.get("tg_id") or 0), str(row.get("email") or "")),
+                       reverse=order == "desc")
     sort = sort if sort in {"remaining", "last_online", "traffic", "quota", "name", "registration"} else "remaining"
     order = order if order in ("asc", "desc") else "asc"
     rows = sorted_rows(users, sort, order)
@@ -2988,16 +2999,9 @@ def users_page(
         LOGGER.warning("Не удалось получить непрочитанные сообщения для списка пользователей: %s", error)
         unread_snapshot = {}
     cards: list[str] = []
-    # Larger lists keep all links and searchable text, but instantiate the
-    # repeated dropdowns only when their page is first displayed.
-    page_size = 50
-    # Two templates plus the fallback link cost more than two ordinary menus.
-    defer_menus = len(rows) > page_size + 2 and request.query_params.get("all_actions") != "1"
-    for item, registered_day, quota_number, remaining_sort in rows:
+    def user_label(item):
         tg_id = int(item.get("tg_id") or 0)
-        quota = "∞" if item.get("quota_remaining") is None else fmt_bytes(item["quota_remaining"])
-        subscription_summary = _user_subscription_summary(item, now_ms)
-        display_name = (
+        return (
             _panel_user_label(
                 tg_id,
                 str(item.get("username") or ""),
@@ -3007,6 +3011,23 @@ def users_page(
             if tg_id > 0
             else str(item.get("display_name") or item.get("username") or item.get("email") or "Без Telegram-привязки")
         )
+
+    page_size = 50
+    if server_page:
+        if sort == "name":
+            rows.sort(key=lambda row: str(user_label(row.item)).casefold(), reverse=order == "desc")
+        rows, controls = panel_user_page.select_page(
+            rows, q=q, status=status, sort=sort, order=order, registered_from=registered_from,
+            registered_to=registered_to, page_number=page_number, page_size=page_size,
+            now_ms=now_ms, label=user_label,
+        )
+    # Two templates plus the fallback link cost more than two ordinary menus.
+    defer_menus = len(rows) > page_size + 2 and request.query_params.get("all_actions") != "1"
+    for item, registered_day, quota_number, remaining_sort in rows:
+        tg_id = int(item.get("tg_id") or 0)
+        quota = "∞" if item.get("quota_remaining") is None else fmt_bytes(item["quota_remaining"])
+        subscription_summary = _user_subscription_summary(item, now_ms)
+        display_name = user_label(item)
         user_actions_html = _user_actions_html(
             tg_id,
             bool(item.get("identity_conflict")),
@@ -3020,7 +3041,7 @@ def users_page(
         if referred_by_tg_id > 0:
             ref_label = _panel_user_label(referred_by_tg_id, referred_by_username, comment=item.get("referred_by_notes"))
             referral_note = " · пригласил: " + _panel_user_link(referred_by_tg_id, ref_label)
-        search_blob = " ".join([str(display_name), str(item.get("email") or ""), str(item.get("username") or ""), "@" + str(item.get("username") or "").lstrip("@"), str(tg_id), referred_by_username, str(referred_by_tg_id)]).casefold()
+        search_blob = panel_user_page.search_text(item, display_name) if not server_page else ""
         quota_sort = "Infinity" if quota_number == math.inf else str(quota_number)
         telegram_available = bool(item.get("telegram_available", True))
         telegram_reason = str(item.get("telegram_unavailable_reason") or "").strip()
@@ -3048,10 +3069,12 @@ def users_page(
             f'<template id="user-menu-{int(enabled)}">{_user_actions_html(1, False, enabled, menu_template=True)}</template>'
             for enabled in (False, True)
         )
+    if not server_page:
+        controls = f'''<div class="toolbar"><div class="toolbar-filter" role="search" data-user-filter-form data-initial-status="{html.escape(status, quote=True)}" data-initial-sort="{html.escape(sort, quote=True)}" data-initial-order="{html.escape(order, quote=True)}" data-initial-query="{html.escape(q, quote=True)}" autocomplete="off"><label class="sr-only" for="user-filter-search">Поиск пользователя</label><input id="user-filter-search" value="{html.escape(q)}" placeholder="Имя, ID, @ник или email" type="search" inputmode="search" autocomplete="off" autocapitalize="none" autocorrect="off" spellcheck="false" aria-autocomplete="none" enterkeyhint="search" data-1p-ignore="true" data-lpignore="true" data-bwignore="true" data-form-type="other" data-purpose="user-search" data-testid="user-search"><details class="user-tools user-filters" open><summary>Фильтры и сортировка</summary><div class="user-filter-options"><select name="status" aria-label="Статус подписки" data-filter-status><option value="all">Все</option><option value="active" {'selected' if status=='active' else ''}>Активные</option><option value="expired" {'selected' if status=='expired' else ''}>Истёкшие</option><option value="blocked" {'selected' if status=='blocked' else ''}>Заблокированные</option><option value="family" {'selected' if status=='family' else ''}>Семейные</option><option value="none" {'selected' if status=='none' else ''}>Без подписки</option><option value="unregistered" {'selected' if status=='unregistered' else ''}>Не зарегистрированные</option><option value="online" {'selected' if status=='online' else ''}>Сейчас онлайн</option></select><select name="sort" aria-label="Сортировать по" data-filter-sort><option value="remaining" {'selected' if sort=='remaining' else ''}>По остатку срока</option><option value="last_online" {'selected' if sort=='last_online' else ''}>По последнему онлайн</option><option value="traffic" {'selected' if sort=='traffic' else ''}>По объёму трафика</option><option value="quota" {'selected' if sort=='quota' else ''}>По остатку лимита</option><option value="name" {'selected' if sort=='name' else ''}>По имени</option><option value="registration" {'selected' if sort=='registration' else ''}>По дате регистрации</option></select><select name="order" aria-label="Порядок сортировки" data-filter-order><option value="asc" {'selected' if order=='asc' else ''}>По возрастанию</option><option value="desc" {'selected' if order=='desc' else ''}>По убыванию</option></select></div></details></div></div><div class="users-list-summary"><span id="users-visible-count" aria-live="polite">{len(cards)}</span> из <span id="users-total-count">{len(cards)}</span> пользователей</div><div class="actions" data-user-pagination data-page-size="{page_size}" data-initial-page="{max(1, page_number)}"><button type="button" class="secondary" data-page-prev>← Назад</button><span data-page-label aria-live="polite"></span><button type="button" class="secondary" data-page-next>Далее →</button></div>{menu_fallback}'''
     body = f'''<header><div><h1>Пользователи</h1><div class="subtitle">{api_source_badge(bool(snapshot.get("stale")))}</div></div><details class="user-tools" open><summary>Действия</summary><div class="actions"><a class="button secondary" href="/users/expiry-snapshots">Сверка сроков и снимки</a><a class="button secondary" href="/subscription-tools">↻ Ссылки подписок</a><a class="button secondary" href="/broadcast">✉ Массовая рассылка</a><a class="button secondary" href="/users/import-identities">Импорт привязок</a><form class="inline" method="post" action="/users/import-to-3xui" onsubmit="return confirm('Синхронизировать зарегистрированных Telegram-пользователей с текущим 3x-ui?')"><button class="secondary" type="submit">⬆ Загрузить в 3x-ui</button></form><a class="button" href="/users/new">＋ Создать пользователя</a></div></details></header>{source_notice}
 
-<div class="toolbar"><div class="toolbar-filter" role="search" data-user-filter-form data-initial-status="{html.escape(status, quote=True)}" data-initial-sort="{html.escape(sort, quote=True)}" data-initial-order="{html.escape(order, quote=True)}" data-initial-query="{html.escape(q, quote=True)}" autocomplete="off"><label class="sr-only" for="user-filter-search">Поиск пользователя</label><input id="user-filter-search" value="{html.escape(q)}" placeholder="Имя, ID, @ник или email" type="search" inputmode="search" autocomplete="off" autocapitalize="none" autocorrect="off" spellcheck="false" aria-autocomplete="none" enterkeyhint="search" data-1p-ignore="true" data-lpignore="true" data-bwignore="true" data-form-type="other" data-purpose="user-search" data-testid="user-search"><details class="user-tools user-filters" open><summary>Фильтры и сортировка</summary><div class="user-filter-options"><select name="status" aria-label="Статус подписки" data-filter-status><option value="all">Все</option><option value="active" {'selected' if status=='active' else ''}>Активные</option><option value="expired" {'selected' if status=='expired' else ''}>Истёкшие</option><option value="blocked" {'selected' if status=='blocked' else ''}>Заблокированные</option><option value="family" {'selected' if status=='family' else ''}>Семейные</option><option value="none" {'selected' if status=='none' else ''}>Без подписки</option><option value="unregistered" {'selected' if status=='unregistered' else ''}>Не зарегистрированные</option><option value="online" {'selected' if status=='online' else ''}>Сейчас онлайн</option></select><select name="sort" aria-label="Сортировать по" data-filter-sort><option value="remaining" {'selected' if sort=='remaining' else ''}>По остатку срока</option><option value="last_online" {'selected' if sort=='last_online' else ''}>По последнему онлайн</option><option value="traffic" {'selected' if sort=='traffic' else ''}>По объёму трафика</option><option value="quota" {'selected' if sort=='quota' else ''}>По остатку лимита</option><option value="name" {'selected' if sort=='name' else ''}>По имени</option><option value="registration" {'selected' if sort=='registration' else ''}>По дате регистрации</option></select><select name="order" aria-label="Порядок сортировки" data-filter-order><option value="asc" {'selected' if order=='asc' else ''}>По возрастанию</option><option value="desc" {'selected' if order=='desc' else ''}>По убыванию</option></select></div></details></div></div><div class="users-list-summary"><span id="users-visible-count" aria-live="polite">{len(cards)}</span> из <span id="users-total-count">{len(cards)}</span> пользователей</div><div class="actions" data-user-pagination data-page-size="{page_size}" data-initial-page="{max(1, page_number)}"><button type="button" class="secondary" data-page-prev>← Назад</button><span data-page-label aria-live="polite"></span><button type="button" class="secondary" data-page-next>Далее →</button></div>{menu_fallback}<div class="user-list">{''.join(cards) or '<div class="card">Пользователи не найдены.</div>'}</div>'''
-    scripts = f'<script src="{html.escape(public_path("/static/users.js"), quote=True)}?v={_panel_asset_version()}" defer></script>'
+{controls}<div class="user-list">{''.join(cards) or '<div class="card">Пользователи не найдены.</div>'}</div>'''
+    scripts = "" if server_page else f'<script src="{html.escape(public_path("/static/users.js"), quote=True)}?v={_panel_asset_version()}" defer></script>'
     return page(request, "Пользователи", body, "users", scripts, unread_total=int(unread_snapshot.get("total") or 0))
 
 
@@ -4146,8 +4169,8 @@ def open_whitelist_app(request: Request, platform: str, app: str, backup: int = 
         f'<title>Добавить подборку в {app_label}</title>'
         '<style>body{font-family:system-ui,sans-serif;background:#10161a;color:#fff;min-height:100vh;display:grid;place-items:center;box-sizing:border-box;margin:0;padding:20px}'
         '.box{width:100%;max-width:520px;box-sizing:border-box;background:#111a2d;border:1px solid #263656;border-radius:20px;padding:24px}'
-        'a{display:inline-block;padding:12px 16px;border-radius:12px;background:#2f80ed;color:#fff;text-decoration:none}'
-        '.secondary{background:#263656}textarea{box-sizing:border-box;width:100%;min-height:100px;margin-top:10px;padding:10px;border-radius:10px;overflow-wrap:anywhere;background:#10161a;color:#fff;border:1px solid #52607a}p{line-height:1.5}</style>'
+        'a{display:inline-block;padding:12px 16px;border-radius:9px;background:#88c7ff;color:#081e35;font-weight:600;text-decoration:none}'
+        '.secondary{background:#202d3d;color:#dbe8f6}textarea{box-sizing:border-box;width:100%;min-height:100px;margin-top:10px;padding:10px;border-radius:10px;overflow-wrap:anywhere;background:#10161a;color:#fff;border:1px solid #52607a}p{line-height:1.5}</style>'
         '</head><body><main class="box">'
         f'<h1>Добавить подборку в {app_label}</h1>'
         '<p>Передаём ссылку в приложение. Если браузер спросит разрешение на открытие, подтвердите его. Затем сохраните подписку в приложении.</p>'
@@ -4194,7 +4217,7 @@ def open_native_app(request: Request, app: str, exp: int = 0, tg_id: int = 0, si
         f'<meta http-equiv="refresh" content="2;url={native_html}"><title>Открытие {app_label}</title>'
         '<style>body{font-family:system-ui,sans-serif;background:#10161a;color:#fff;min-height:100vh;display:grid;place-items:center;box-sizing:border-box;margin:0;padding:24px}'
         '.box{max-width:480px;text-align:center;background:#111a2d;border:1px solid #263656;border-radius:20px;padding:28px}'
-        'a{display:inline-block;margin-top:16px;padding:12px 18px;border-radius:12px;background:#2f80ed;color:#fff;text-decoration:none}</style>'
+        'a{display:inline-block;margin-top:16px;padding:12px 18px;border-radius:9px;background:#88c7ff;color:#081e35;font-weight:600;text-decoration:none}</style>'
         '</head><body><div class="box">'
         f'<div style="font-size:42px">{icon}</div><h1>Открываем {app_label}</h1>'
         '<p>Передаём вашу подписку в приложение автоматически…</p>'
@@ -4251,7 +4274,7 @@ def cabinet_connection_page(request: Request, access: str = ""):
     happ_url = html.escape(f"happ://add/{sub_url}", quote=True)
     incy_url = html.escape(f"incy://add/{sub_url}", quote=True)
     return HTMLResponse(
-        f"""<!doctype html><html lang=\"ru\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1,viewport-fit=cover\"><meta name=\"theme-color\" content=\"#10161a\"><link rel=\"stylesheet\" href=\"{cabinet_css}?v={version}\"><link rel=\"stylesheet\" href=\"{cabinet_grid_css}?v={version}\"><link rel=\"stylesheet\" href=\"{cabinet_mobile_css}?v={version}\"><title>Как подключиться</title></head><body class=\"cabinet-page\"><div class=\"cabinet-shell\"><header class=\"cabinet-head\"><div><div class=\"cabinet-brand\">{_brand_mark()}{html.escape(str(config.SERVICE_NAME))}</div><div class=\"cabinet-subtitle\">Как подключиться</div></div><a class=\"button secondary small\" href=\"{path}\">← Кабинет</a></header><main class=\"cabinet-main\"><section class=\"cabinet-welcome\"><div><div class=\"cabinet-eyebrow\">Быстрое подключение</div><h1>Выберите устройство</h1><p>Мы не показываем серверы, порты и настройки 3x-ui. Нажмите кнопку приложения — оно откроется и получит вашу подписку автоматически.</p></div><span class=\"badge good\">Подписка готова</span></section><section class=\"cabinet-platform-grid cabinet-app-grid\"><div class=\"card cabinet-card cabinet-app-card\" data-os=\"android\"><div class=\"cabinet-app-icon\">🤖</div><h2>Android</h2><p class=\"muted\">Рекомендуем HAPP. Также можно открыть подписку в INCY.</p><div class=\"cabinet-app-actions\"><a class=\"button app-deeplink recommended\" href=\"{happ_url}\" data-app=\"happ\">⚡ Открыть в HAPP</a><a class=\"button secondary app-deeplink\" href=\"{incy_url}\" data-app=\"incy\">Открыть в INCY</a></div></div><div class=\"card cabinet-card cabinet-app-card\" data-os=\"ios\"><div class=\"cabinet-app-icon\">🍎</div><h2>iPhone / iPad</h2><p class=\"muted\">Рекомендуем INCY. HAPP тоже поддерживает импорт подписки.</p><div class=\"cabinet-app-actions\"><a class=\"button app-deeplink recommended\" href=\"{incy_url}\" data-app=\"incy\">⚡ Открыть в INCY</a><a class=\"button secondary app-deeplink\" href=\"{happ_url}\" data-app=\"happ\">Открыть в HAPP</a></div></div><div class=\"card cabinet-card cabinet-app-card\" data-os=\"windows\"><div class=\"cabinet-app-icon\">🪟</div><h2>Windows</h2><p class=\"muted\">Откройте подписку прямо в установленном VPN-клиенте.</p><div class=\"cabinet-app-actions\"><a class=\"button app-deeplink recommended\" href=\"{happ_url}\" data-app=\"happ\">⚡ Открыть в HAPP</a><a class=\"button secondary app-deeplink\" href=\"{incy_url}\" data-app=\"incy\">Открыть в INCY</a></div></div></section><section class=\"card cabinet-card\"><h2>Не открылось?</h2><p class=\"muted\">Если приложение не запустилось, это обычно означает, что HAPP или INCY не установлено либо браузер заблокировал переход. В таком случае можно скопировать ссылку подписки.</p><button id=\"cabinet-copy-sub\" class=\"button secondary\" type=\"button\">📋 Скопировать ссылку подписки</button><div id=\"cabinet-copy-result\" class=\"muted cabinet-result\" aria-live=\"polite\"></div></section></main></div><script>(function(){{const ua=navigator.userAgent||'',cards=[...document.querySelectorAll('.cabinet-app-card')];const os=/iPhone|iPad|iPod/i.test(ua)?'ios':(/Android/i.test(ua)?'android':(/Windows/i.test(ua)?'windows':''));cards.forEach(card=>{{if(os&&card.dataset.os===os)card.classList.add('detected')}});const copy=document.getElementById('cabinet-copy-sub'),out=document.getElementById('cabinet-copy-result'),sub={_inline_script_json(sub_url)};copy?.addEventListener('click',async()=>{{try{{await navigator.clipboard.writeText(sub);out.textContent='✅ Ссылка скопирована'}}catch(e){{out.textContent='❌ Не удалось скопировать ссылку'}}}});document.querySelectorAll('.app-deeplink').forEach(link=>link.addEventListener('click',()=>{{setTimeout(()=>{{if(document.visibilityState==='visible')out.textContent='Если приложение не открылось, установите выбранный клиент или используйте кнопку копирования ниже.'}},1200)}}))}})();</script></body></html>"""
+        f"""<!doctype html><html lang=\"ru\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1,viewport-fit=cover\"><meta name=\"theme-color\" content=\"#10161a\"><link rel=\"stylesheet\" href=\"{cabinet_css}?v={version}\"><link rel=\"stylesheet\" href=\"{cabinet_grid_css}?v={version}\"><link rel=\"stylesheet\" href=\"{cabinet_mobile_css}?v={version}\"><title>Как подключиться</title></head><body class=\"cabinet-page\"><div class=\"cabinet-shell\"><header class=\"cabinet-head\"><div><div class=\"cabinet-brand\">{_brand_mark()}{html.escape(str(config.SERVICE_NAME))}</div><div class=\"cabinet-subtitle\">Как подключиться</div></div><a class=\"button secondary small\" href=\"{path}\">← Кабинет</a></header><main class=\"cabinet-main\"><section class=\"cabinet-welcome\"><div><div class=\"cabinet-eyebrow\">Быстрое подключение</div><h1>Выберите устройство</h1><p>Мы не показываем серверы, порты и настройки 3x-ui. Нажмите кнопку приложения — оно откроется и получит вашу подписку автоматически.</p></div><span class=\"badge good\">Подписка готова</span></section><section class=\"cabinet-platform-grid cabinet-app-grid\"><div class=\"card cabinet-card cabinet-app-card\" data-os=\"android\"><div class=\"cabinet-app-icon\"><svg viewBox=\"0 0 24 24\" aria-hidden=\"true\"><rect x=\"6\" y=\"2\" width=\"12\" height=\"20\" rx=\"3\"/><path d=\"M11 18h2\"/></svg></div><h2>Android</h2><p class=\"muted\">Рекомендуем HAPP. Также можно открыть подписку в INCY.</p><div class=\"cabinet-app-actions\"><a class=\"button app-deeplink recommended\" href=\"{happ_url}\" data-app=\"happ\">Открыть в HAPP</a><a class=\"button secondary app-deeplink\" href=\"{incy_url}\" data-app=\"incy\">Открыть в INCY</a></div></div><div class=\"card cabinet-card cabinet-app-card\" data-os=\"ios\"><div class=\"cabinet-app-icon\"><svg viewBox=\"0 0 24 24\" aria-hidden=\"true\"><rect x=\"4\" y=\"2\" width=\"16\" height=\"20\" rx=\"3\"/><path d=\"M10 5h4M10 19h4\"/></svg></div><h2>iPhone / iPad</h2><p class=\"muted\">Рекомендуем INCY. HAPP тоже поддерживает импорт подписки.</p><div class=\"cabinet-app-actions\"><a class=\"button app-deeplink recommended\" href=\"{incy_url}\" data-app=\"incy\">Открыть в INCY</a><a class=\"button secondary app-deeplink\" href=\"{happ_url}\" data-app=\"happ\">Открыть в HAPP</a></div></div><div class=\"card cabinet-card cabinet-app-card\" data-os=\"windows\"><div class=\"cabinet-app-icon\"><svg viewBox=\"0 0 24 24\" aria-hidden=\"true\"><rect x=\"2\" y=\"3\" width=\"20\" height=\"14\" rx=\"2\"/><path d=\"M12 17v4M8 21h8\"/></svg></div><h2>Windows</h2><p class=\"muted\">Откройте подписку прямо в установленном VPN-клиенте.</p><div class=\"cabinet-app-actions\"><a class=\"button app-deeplink recommended\" href=\"{happ_url}\" data-app=\"happ\">Открыть в HAPP</a><a class=\"button secondary app-deeplink\" href=\"{incy_url}\" data-app=\"incy\">Открыть в INCY</a></div></div></section><section class=\"card cabinet-card\"><h2>Не открылось?</h2><p class=\"muted\">Если приложение не запустилось, это обычно означает, что HAPP или INCY не установлено либо браузер заблокировал переход. В таком случае можно скопировать ссылку подписки.</p><button id=\"cabinet-copy-sub\" class=\"button secondary\" type=\"button\">📋 Скопировать ссылку подписки</button><div id=\"cabinet-copy-result\" class=\"muted cabinet-result\" aria-live=\"polite\"></div></section></main></div><script>(function(){{const ua=navigator.userAgent||'',cards=[...document.querySelectorAll('.cabinet-app-card')];const os=/iPhone|iPad|iPod/i.test(ua)?'ios':(/Android/i.test(ua)?'android':(/Windows/i.test(ua)?'windows':''));cards.forEach(card=>{{if(os&&card.dataset.os===os)card.classList.add('detected')}});const copy=document.getElementById('cabinet-copy-sub'),out=document.getElementById('cabinet-copy-result'),sub={_inline_script_json(sub_url)};copy?.addEventListener('click',async()=>{{try{{await navigator.clipboard.writeText(sub);out.textContent='✅ Ссылка скопирована'}}catch(e){{out.textContent='❌ Не удалось скопировать ссылку'}}}});document.querySelectorAll('.app-deeplink').forEach(link=>link.addEventListener('click',()=>{{setTimeout(()=>{{if(document.visibilityState==='visible')out.textContent='Если приложение не открылось, установите выбранный клиент или используйте кнопку копирования ниже.'}},1200)}}))}})();</script></body></html>"""
     )
 
 @app.get("/messages", response_class=HTMLResponse)
@@ -4590,6 +4613,8 @@ def adjust_days(request: Request, tg_id: int, days: int = Form(), return_to: str
     local_warning = ""
     try:
         with database() as connection:
+            from services.xui_api import mark_panel_change
+            mark_panel_change(connection)
             connection.execute(
                 "UPDATE users SET expiry_time=?,enable=?,last_reminder_days=-1 WHERE tg_id=?",
                 (int(result.get("expiry_time") or 0), int(bool(result.get("enable"))), tg_id),
@@ -4689,6 +4714,15 @@ def toggle_user(request: Request, tg_id: int):
         set_client_status_sync(str(row["email"]), new_state)
     except Exception as error:
         raise HTTPException(502, "Не удалось подтвердить изменение статуса в 3x-ui. Проверьте профиль перед повтором.") from error
+    local_warning = ""
+    try:
+        with database() as connection:
+            from services.xui_api import mark_panel_change
+            mark_panel_change(connection)
+            connection.execute("UPDATE users SET enable=? WHERE tg_id=?", (int(new_state), tg_id))
+    except Exception:
+        local_warning = "Не удалось сохранить статус локально. Сверьте профиль. Не повторяйте действие."
+        LOGGER.warning("Не удалось сохранить локальный статус после изменения в 3x-ui")
     sync_warning = refresh_warning(
         lambda: fetch_and_sync(force=True, db_path=config.DB_PATH),
         email=str(row["email"]), enabled=new_state,
@@ -4704,7 +4738,8 @@ def toggle_user(request: Request, tg_id: int):
         db_path=config.DB_PATH,
     )
     success = "Пользователь включён" if new_state else "Пользователь заблокирован"
-    set_flash(request, sync_warning.strip() or success, "warn" if sync_warning else "good")
+    warning = sync_warning.strip() or local_warning
+    set_flash(request, warning or success, "warn" if warning else "good")
     return RedirectResponse(public_path("/users"), 303)
 
 
@@ -4788,14 +4823,16 @@ def delete_user(request: Request, tg_id: int):
             try:
                 delete_client_sync(str(row["email"]), keep_traffic=False)
             except Exception as error:
-                raise HTTPException(502, f"3x-ui отклонила удаление: {error}") from error
+                raise HTTPException(502, "Не удалось подтвердить удаление. Сверьте профиль в 3x-ui.") from error
             local_warning = ""
             try:
                 with database() as connection:
+                    from services.xui_api import mark_panel_change
+                    mark_panel_change(connection)
                     connection.execute("DELETE FROM users WHERE tg_id=?", (tg_id,))
-            except Exception as error:
-                local_warning = f" 3x-ui уже удалён, но локальная запись не удалена автоматически: {error}"
-                LOGGER.exception("3x-ui клиент tg_id=%s удалён, но локальная users запись осталась", tg_id)
+            except Exception:
+                local_warning = "Профиль удалён в 3x-ui. Не удалось подтвердить удаление из локальной базы. Сверьте запись перед повтором."
+                LOGGER.warning("После удаления профиля в 3x-ui не удалось удалить локальную запись")
             audit(str(request.session.get("user", "web")), "delete_user", str(tg_id))
             user_events.safe_record_event(
                 tg_id,
@@ -4807,7 +4844,7 @@ def delete_user(request: Request, tg_id: int):
                 metadata={"email": str(row.get("email") or ""), "local_warning": local_warning},
                 db_path=config.DB_PATH,
             )
-            set_flash(request, "Пользователь удалён" + local_warning, "warn" if local_warning else "good")
+            set_flash(request, local_warning or "Пользователь удалён", "warn" if local_warning else "good")
             return RedirectResponse(public_path("/users"), 303)
 
 @app.get("/users/{tg_id}/message", response_class=HTMLResponse)
@@ -5013,19 +5050,26 @@ def broadcast_start(
 
 
 @app.get("/payments", response_class=HTMLResponse)
-def payments(request: Request, view: str = "queue", page_number: int = 1):
+def payments(request: Request, view: str = "queue", page_number: str = "1"):
+    from services import panel_payments
+
     require_auth(request)
+    view, page_number = panel_payments.location(view, page_number)
     history = view == "history"
-    view = "history" if history else "queue"
-    page_number = max(1, min(page_number, 100000000))
     page_size = 50
     with database() as connection:
         rows = billing.list_payment_page(connection, history=history, page_number=page_number, page_size=page_size)
+        if not rows and page_number > 1:
+            page_number = panel_payments.previous_page(connection, history, page_size)
+            if request.headers.get("X-Fargo-Fragment") != "payments":
+                return RedirectResponse(public_path("/payments") + panel_payments.suffix(view, page_number), 303)
+            rows = billing.list_payment_page(connection, history=history, page_number=page_number, page_size=page_size)
+    back_query = html.escape(panel_payments.suffix(view, page_number), quote=True)
     csrf = html.escape(session_csrf_token(request), quote=True)
     payment_csrf = f'<input type="hidden" name="csrf_token" value="{csrf}">'
     table_rows: list[str] = []
     for row in rows[:page_size]:
-        actions = f'<a class="button small secondary" href="/payments/{row["id"]}/receipt" target="_blank">Чек</a>'
+        actions = f'<a class="button small secondary" href="/payments/{row["id"]}/receipt{back_query}" target="_blank">Чек</a>'
         if row["status"] in ("pending", None):
             if row["ocr_status"] == "checking":
                 try:
@@ -5037,7 +5081,7 @@ def payments(request: Request, view: str = "queue", page_number: int = 1):
                     stale = False
                 if stale:
                     actions += (
-                        f'<form class="inline" method="post" action="/payments/{row["id"]}/release-ocr">'
+                        f'<form class="inline" method="post" action="/payments/{row["id"]}/release-ocr{back_query}">'
                         f'{payment_csrf}<button class="small secondary">Проверить вручную</button></form>'
                     )
             elif row["ocr_status"] == "duplicate":
@@ -5046,23 +5090,21 @@ def payments(request: Request, view: str = "queue", page_number: int = 1):
                 actions += '<small>Неизвестный статус проверки</small>'
             elif int(row["quote_needs_review"] or 0):
                 actions += (
-                    f' <form class="inline" method="post" action="/payments/{row["id"]}/approve-original">'
-                    f'{payment_csrf}<label><input type="checkbox" name="confirm_original" value="1" required> '
-                    'Перевод и профиль сверены</label>'
-                    '<button class="small">Выдать подписку исходному профилю</button></form>'
+                    f' <form class="inline" method="post" action="/payments/{row["id"]}/approve-original{back_query}">'
+                    f'{payment_csrf}<button class="small">Сверить исходный профиль</button></form>'
                 )
             else:
-                actions += f' <form class="inline" method="post" action="/payments/{row["id"]}/approve"><button class="small">Подтвердить</button></form>'
-            actions += f' <form class="inline" method="post" action="/payments/{row["id"]}/decline"><button class="small danger">Отклонить</button></form>'
+                actions += f' <form class="inline" method="post" action="/payments/{row["id"]}/approve{back_query}">{payment_csrf}<button class="small">Подтвердить</button></form>'
+            actions += f' <form class="inline" method="post" action="/payments/{row["id"]}/decline{back_query}">{payment_csrf}<button class="small danger">Отклонить</button></form>'
         elif row["status"] == "processing":
             if row["activation_plan"]:
-                actions += f' <form class="inline" method="post" action="/payments/{row["id"]}/finalize-processing">{payment_csrf}<button class="small">Сверить и завершить без продления</button></form>'
+                actions += f' <form class="inline" method="post" action="/payments/{row["id"]}/finalize-processing{back_query}">{payment_csrf}<button class="small">Сверить и завершить без продления</button></form>'
             elif int(row["activation_claim_v2"] or 0):
-                actions += f' <form class="inline" method="post" action="/payments/{row["id"]}/reset-processing">{payment_csrf}<button class="small secondary">Вернуть в очередь</button></form>'
+                actions += f' <form class="inline" method="post" action="/payments/{row["id"]}/reset-processing{back_query}">{payment_csrf}<button class="small secondary">Вернуть в очередь</button></form>'
             else:
                 zone = html.escape(configured_timezone_name())
                 actions += (
-                    f' <form class="inline" method="post" action="/payments/{row["id"]}/finalize-processing">{payment_csrf}'
+                    f' <form class="inline" method="post" action="/payments/{row["id"]}/finalize-processing{back_query}">{payment_csrf}'
                     f'<label>Подтверждённый срок ({zone}) <input name="observed_expiry" type="datetime-local" step="1" required></label>'
                     '<label><input type="checkbox" name="confirm_legacy" value="1" required> Срок уже выдан по этой оплате</label>'
                     '<button class="small">Завершить без продления</button></form>'
@@ -5070,7 +5112,7 @@ def payments(request: Request, view: str = "queue", page_number: int = 1):
             if row["activation_plan"] or not int(row["activation_claim_v2"] or 0):
                 actions += (
                     '<details class="payment-manual"><summary>Урегулировать вручную</summary>'
-                    f'<form class="inline" method="post" action="/payments/{row["id"]}/close-unapplied">{payment_csrf}'
+                    f'<form class="inline" method="post" action="/payments/{row["id"]}/close-unapplied{back_query}">{payment_csrf}'
                     '<label><input type="checkbox" name="confirm_closed" value="1" required> Платёж урегулирован вручную</label>'
                     '<button class="small danger">Закрыть без продления</button></form></details>'
                 )
@@ -5105,8 +5147,11 @@ def payments(request: Request, view: str = "queue", page_number: int = 1):
         error_note = ""
         if row["last_error"]:
             error_note = f'<br><small style="color:var(--red)">{html.escape(str(row["last_error"]))}</small>'
-        actual_amount = row["receipt_amount"] if row["receipt_amount"] is not None else row["amount"]
-        amount_text = f"{float(actual_amount):g} ₽" if actual_amount is not None else "—"
+        price, observed = panel_payments.amounts(row)
+        amount_text = (
+            f'<span class="payment-amount"><small>По тарифу</small> <strong>{html.escape(price)}</strong></span>'
+            f'<span class="payment-amount"><small>На чеке</small> <strong>{html.escape(observed)}</strong></span>'
+        )
         payment_user_label = billing.telegram_identity_label(
             int(row["tg_id"] or 0), str(row["current_username"] or ""),
             str(row["current_display_name"] or ""), str(row["user_notes"] or "")
@@ -5118,8 +5163,10 @@ def payments(request: Request, view: str = "queue", page_number: int = 1):
         payer_id = int(row["payer_tg_id"] or row["tg_id"] or 0)
         if payer_id and payer_id != int(row["tg_id"] or 0):
             payment_user_link += f'<br><small>Плательщик: {_panel_user_link(payer_id, str(payer_id))}</small>'
+        profile_id = (f'<br><small>ID {row["tg_id"]}</small>'
+                      if payment_user_label.strip() != f'ID {row["tg_id"]}' else "")
         table_rows.append(
-            f'<tr class="payment-row" data-payment-id="{int(row["id"])}"><td data-label="ID">#{row["id"]}</td><td data-label="Пользователь">{payment_user_link}<br><small>ID {row["tg_id"]}</small></td><td data-label="Сумма">{amount_text}</td><td data-label="Получен">{html.escape(row["created_at"] or "")}</td><td data-label="OCR">{ocr_badge}{ocr_note}</td><td data-label="Статус">{badge}{error_note}</td><td data-label="Действия"><div class="payment-actions">{actions}</div></td></tr>'
+            f'<tr class="payment-row" data-payment-id="{int(row["id"])}"><td data-label="ID">#{row["id"]}</td><td data-label="Пользователь">{payment_user_link}{profile_id}</td><td data-label="Суммы">{amount_text}</td><td data-label="Получен">{html.escape(row["created_at"] or "")}</td><td data-label="OCR">{ocr_badge}{ocr_note}</td><td data-label="Статус">{badge}{error_note}</td><td data-label="Действия"><div class="payment-actions">{actions}</div></td></tr>'
         )
     def page_link(number: int, title: str) -> str:
         return f'<a class="button secondary" href="{public_path("/payments")}?view={view}&amp;page_number={number}">{title}</a>'
@@ -5128,14 +5175,19 @@ def payments(request: Request, view: str = "queue", page_number: int = 1):
     following = page_link(page_number + 1, "Далее →") if len(rows) > page_size else ""
     pagination = f'{previous}<span>Страница {page_number}</span>{following}' if previous or following else ""
     empty = "В архиве пока нет платежей." if history else "Заявок на этой странице нет."
-    content = f'''<div id="payment-results"><div class="card table-wrap payments-table"><table><thead><tr><th>ID</th><th>Пользователь</th><th>Сумма чека</th><th>Получен</th><th>OCR</th><th>Статус</th><th>Действия</th></tr></thead><tbody>{''.join(table_rows) or f'<tr><td colspan="7"><div class="empty-state">{empty}</div></td></tr>'}</tbody></table></div><div class="actions" data-payment-pages>{pagination}</div></div>'''
+    content = f'''<div id="payment-results" data-page-number="{page_number}" data-view="{view}"><div class="card table-wrap payments-table"><table><thead><tr><th>ID</th><th>Пользователь</th><th>Суммы</th><th>Получен</th><th>OCR</th><th>Статус</th><th>Действия</th></tr></thead><tbody>{''.join(table_rows) or f'<tr><td colspan="7"><div class="empty-state">{empty}</div></td></tr>'}</tbody></table></div><div class="actions" data-payment-pages>{pagination}</div></div>'''
     if request.headers.get("X-Fargo-Fragment") == "payments":
         return HTMLResponse(content, headers={"Cache-Control": "no-store", "Vary": "X-Fargo-Fragment"})
     tabs = []
     for key, title in (("queue", "Требуют решения"), ("history", "Архив")):
         current = ' aria-current="page" class="button"' if key == view else ' class="button secondary"'
         tabs.append(f'<a{current} href="{public_path("/payments")}?view={key}">{title}</a>')
-    body = '<header><h1>Платежи</h1></header><nav class="tabs" aria-label="Разделы платежей">' + ''.join(tabs) + '</nav>' + content
+    freshness = (
+        '<div class="actions" data-payment-refresh hidden><span>Последнее обновление '
+        '<time data-payment-time></time></span><span class="notice" role="alert" data-payment-stale hidden></span>'
+        '<button type="button" class="secondary small" data-payment-retry>Обновить очередь</button></div>'
+    )
+    body = '<header><h1>Платежи</h1></header><nav class="tabs" aria-label="Разделы платежей">' + ''.join(tabs) + '</nav>' + freshness + content
     return page(request, "Платежи", body, "payments")
 
 
@@ -5155,7 +5207,8 @@ def receipt(request: Request, payment_id: int):
         raise HTTPException(404)
     if not row["telegram_file_id"]:
         raise HTTPException(404)
-    amount = "—" if row["receipt_amount"] is None else f"{float(row['receipt_amount']):g} ₽"
+    price, observed = panel_payments.amounts(row)
+    back = html.escape(_payment_url(request), quote=True)
     status = {"checking": "Идёт проверка", "passed": "Все совпало", "duplicate": "Дубликат",
               "manual": "Нужна проверка", "error": "Ошибка OCR"}.get(row["ocr_status"], "Не проверен")
     try:
@@ -5186,7 +5239,7 @@ def receipt(request: Request, payment_id: int):
         int(row["tg_id"] or 0), payment_user_label, "telegram-inline-link",
         username=row["current_username"],
     )
-    body = f'''<header><div><h1>Чек #{payment_id}</h1><div class="subtitle">{payment_user_link} · Telegram ID {row["tg_id"]} · {html.escape(str(row["created_at"] or ""))}</div></div><a class="button secondary" href="/payments">Назад</a></header>{duplicate_html}<div class="grid"><div class="card wide" style="text-align:center"><img src="/payments/{payment_id}/receipt/image" alt="Чек #{payment_id}" style="display:block;max-width:100%;max-height:78vh;margin:auto;border-radius:10px;object-fit:contain" loading="eager"></div><div class="card side"><h2>Результат OCR</h2><p>Статус: <span class="code">{status}</span></p><p>Сумма: <strong>{amount}</strong><br>Дата: <strong>{html.escape(str(row["receipt_date"] or "—"))}</strong><br>Имя: <strong>{html.escape(str(row["receipt_receiver"] or "—"))}</strong><br>Номер: <strong>{html.escape(str(row["receipt_phone"] or "—"))}</strong></p>{checks_html}{reasons_html}</div><div class="card full"><h2>Распознанный текст</h2><pre>{ocr_text}</pre></div></div>'''
+    body = f'''<header><div><h1>Чек #{payment_id}</h1><div class="subtitle">{payment_user_link} · Telegram ID {row["tg_id"]} · {html.escape(str(row["created_at"] or ""))}</div></div><a class="button secondary" href="{back}">Назад</a></header>{duplicate_html}<div class="grid"><div class="card wide" style="text-align:center"><img src="/payments/{payment_id}/receipt/image" alt="Чек #{payment_id}" style="display:block;max-width:100%;max-height:78vh;margin:auto;border-radius:10px;object-fit:contain" loading="eager"></div><div class="card side"><h2>Результат OCR</h2><p>Статус: <span class="code">{status}</span></p><p>По тарифу <strong>{html.escape(price)}</strong><br>На чеке <strong>{html.escape(observed)}</strong><br>Дата: <strong>{html.escape(str(row["receipt_date"] or "—"))}</strong><br>Имя: <strong>{html.escape(str(row["receipt_receiver"] or "—"))}</strong><br>Номер: <strong>{html.escape(str(row["receipt_phone"] or "—"))}</strong></p>{checks_html}{reasons_html}</div><div class="card full"><h2>Распознанный текст</h2><pre>{ocr_text}</pre></div></div>'''
     return page(request, f"Чек #{payment_id}", body, "payments")
 
 
@@ -5212,7 +5265,7 @@ def release_payment_ocr(request: Request, payment_id: int, csrf_token: str = For
         set_flash(request, "Чек передан на ручную проверку. Сверьте поступление перед подтверждением.")
     else:
         set_flash(request, "Статус изменился или с начала проверки прошло меньше 15 минут.", "bad")
-    return RedirectResponse(public_path("/payments"), 303)
+    return RedirectResponse(_payment_url(request), 303)
 
 
 def _notify_payment_payer(payer_id: int | None, owner_id: int, payment_id: int, approved: bool) -> None:
@@ -5266,31 +5319,102 @@ def approve_payment_logic(payment_id: int, *, accept_original_quote: bool = Fals
     return True, f"Подписка {action}.{referral_notice}"
 
 
-@app.post("/payments/{payment_id}/approve")
-def approve_payment(request: Request, payment_id: int):
+def _payment_url(request: Request, path="/payments", **params):
+    query = request.query_params
+    return public_path(path) + panel_payments.suffix(query.get("view"), query.get("page_number"), **params)
+
+
+def _payment_snapshot(payment_id: int):
+    with database() as connection:
+        return connection.execute("SELECT * FROM payments WHERE id=?", (payment_id,)).fetchone()
+
+
+def _payment_days(row):
+    return int(row["purchased_days"] or getattr(config, "SUBSCRIPTION_DAYS", 30))
+
+
+@app.get("/payments/{payment_id}/review", response_class=HTMLResponse)
+def review_payment(request: Request, payment_id: int, decision: str):
     require_auth(request)
+    row = _payment_snapshot(payment_id)
+    if not panel_payments.reviewable(row, decision):
+        set_flash(request, "Статус заявки изменился. Откройте её заново.", "bad")
+        return RedirectResponse(_payment_url(request), 303)
+    csrf = html.escape(session_csrf_token(request), quote=True)
+    days = _payment_days(row)
+    price, observed = panel_payments.amounts(row)
+    owner = int(row["tg_id"])
+    payer = int(row["payer_tg_id"] or owner)
+    token = panel_payments.review_token(config.WEB_SECRET_KEY, request.session, row, decision, days)
+    original = decision == "approve-original"
+    decline = decision == "decline"
+    title = "Отклонить заявку" if decline else ("Выдать исходному профилю" if original else "Подтвердить оплату")
+    field = "confirm_original" if original else "confirmed"
+    check = ("Я проверил поступление и причину отказа" if decline else
+             "Поступление в банке и исходный профиль сверены" if original else "Поступление в банке сверено")
+    note = html.escape(str(row["last_error"] or ""))
+    notice = f'<p class="notice">{note}</p>' if note else ""
+    action = html.escape(_payment_url(request, f"/payments/{payment_id}/{decision}"), quote=True)
+    receipt_link = html.escape(_payment_url(request, f"/payments/{payment_id}/receipt"), quote=True)
+    back = html.escape(_payment_url(request), quote=True)
+    body = f"""<header><h1>Заявка #{payment_id}</h1></header>
+    <section class="card payment-review"><h2>{title}</h2>
+    <p>Профиль <strong>{owner}</strong> · Плательщик <strong>{payer}</strong></p>
+    <p>По тарифу <strong>{html.escape(price)}</strong><br>На чеке <strong>{html.escape(observed)}</strong>
+    <br>Срок подписки <strong>{days} дн.</strong></p>{notice}
+    <p><a href="{receipt_link}" target="_blank" rel="noopener">Открыть чек в новой вкладке</a></p>
+    <form method="post" action="{action}">
+    <input type="hidden" name="csrf_token" value="{csrf}">
+    <input type="hidden" name="review_token" value="{token}">
+    <label class="check-row"><input type="checkbox" name="{field}" value="1" required> {check}</label>
+    <div class="actions"><a class="button secondary" href="{back}">Отмена</a>
+    <button class="{'danger' if decline else 'button'}">{title}</button></div></form></section>"""
+    return page(request, f"Заявка #{payment_id}", body, "payments")
+
+
+def _payment_gate(request, payment_id, decision, review_token, confirmed, csrf_token):
+    require_auth(request, csrf_token)
+    if not review_token:
+        # This also handles first submissions from clients with the old queue open.
+        return RedirectResponse(_payment_url(request, f"/payments/{payment_id}/review", decision=decision), 303)
+    row = _payment_snapshot(payment_id)
+    if (confirmed != "1" or not panel_payments.reviewable(row, decision) or
+            not panel_payments.matches_review(review_token, config.WEB_SECRET_KEY, request.session,
+                                              row, decision, _payment_days(row))):
+        set_flash(request, "Действие не выполнено. Сверьте актуальную заявку и подтвердите решение.", "bad")
+        return RedirectResponse(_payment_url(request), 303)
+    # The service still checks the pending flag and claims the row under lock.
+    return None
+
+
+@app.post("/payments/{payment_id}/approve")
+def approve_payment(request: Request, payment_id: int, confirmed: str = Form(""),
+                    review_token: str = Form(""), csrf_token: str = Form("")):
+    redirect = _payment_gate(request, payment_id, "approve", review_token, confirmed, csrf_token)
+    if redirect is not None:
+        return redirect
     ok, message = approve_payment_logic(payment_id)
     if not ok:
         set_flash(request, message, "bad")
     else:
         audit(str(request.session.get("user", "web")), "approve_payment", str(payment_id))
         set_flash(request, message)
-    return RedirectResponse(public_path("/payments"), 303)
+    return RedirectResponse(_payment_url(request), 303)
 
 
 @app.post("/payments/{payment_id}/approve-original")
 def approve_original_payment_quote(
     request: Request, payment_id: int, confirm_original: str = Form(""), csrf_token: str = Form(""),
+    review_token: str = Form(""),
 ):
-    require_auth(request, csrf_token)
-    if confirm_original != "1":
-        set_flash(request, "Подтвердите сверку чека и исходного профиля", "bad")
-        return RedirectResponse(public_path("/payments"), 303)
+    redirect = _payment_gate(request, payment_id, "approve-original", review_token, confirm_original, csrf_token)
+    if redirect is not None:
+        return redirect
     ok, message = approve_payment_logic(payment_id, accept_original_quote=True)
     if ok:
         audit(str(request.session.get("user", "web")), "approve_original_payment_quote", str(payment_id))
     set_flash(request, message, "good" if ok else "bad")
-    return RedirectResponse(public_path("/payments"), 303)
+    return RedirectResponse(_payment_url(request), 303)
 
 
 @app.post("/payments/{payment_id}/finalize-processing")
@@ -5322,7 +5446,7 @@ def finalize_payment_processing(
             _notify_payment_payer(getattr(result, "payer_tg_id", None), subscription.tg_id, payment_id, True)
             audit(actor, "finalize_payment_processing", str(payment_id))
         set_flash(request, result.message)
-    return RedirectResponse(public_path("/payments"), 303)
+    return RedirectResponse(_payment_url(request), 303)
 
 
 @app.post("/payments/{payment_id}/close-unapplied")
@@ -5340,27 +5464,30 @@ def close_unapplied_payment(
     else:
         audit(actor, "close_unapplied_payment", str(payment_id))
         set_flash(request, "Платёж закрыт после ручной сверки")
-    return RedirectResponse(public_path("/payments"), 303)
+    return RedirectResponse(_payment_url(request), 303)
 
 
 @app.post("/payments/{payment_id}/decline")
-def decline_payment(request: Request, payment_id: int):
-    require_auth(request)
+def decline_payment(request: Request, payment_id: int, confirmed: str = Form(""),
+                    review_token: str = Form(""), csrf_token: str = Form("")):
+    redirect = _payment_gate(request, payment_id, "decline", review_token, confirmed, csrf_token)
+    if redirect is not None:
+        return redirect
     try:
         payment = decline_payment_sync(payment_id, "web", db_path=config.DB_PATH)
     except LookupError as error:
         raise HTTPException(404, str(error)) from error
     except Exception as error:
         set_flash(request, str(error), "bad")
-        return RedirectResponse(public_path("/payments"), 303)
+        return RedirectResponse(_payment_url(request), 303)
     if payment.get("already_processed"):
         set_flash(request, "Этот чек уже отклонён.")
-        return RedirectResponse(public_path("/payments"), 303)
+        return RedirectResponse(_payment_url(request), 303)
     _notify_payment_payer(payment.get("payer_tg_id"), payment["tg_id"], payment_id, False)
     telegram_send(int(payment["tg_id"]), "❌ Платёж не подтверждён. Проверьте чек или обратитесь к администратору.", message_kind="service", event_type="payment_declined_notification")
     audit(str(request.session.get("user", "web")), "decline_payment", str(payment_id))
     set_flash(request, "Платёж отклонён")
-    return RedirectResponse(public_path("/payments"), 303)
+    return RedirectResponse(_payment_url(request), 303)
 
 
 @app.post("/payments/{payment_id}/reset-processing")
@@ -5374,7 +5501,7 @@ def reset_payment_processing(request: Request, payment_id: int, csrf_token: str 
     else:
         audit(actor, "reset_payment_processing", str(payment_id))
         set_flash(request, "Платёж возвращён в очередь после ручной сверки")
-    return RedirectResponse(public_path("/payments"), 303)
+    return RedirectResponse(_payment_url(request), 303)
 
 
 @app.get("/monitoring", response_class=HTMLResponse)
@@ -6927,7 +7054,9 @@ def updates_page(request: Request):
     source_details = f'<p>Репозиторий: <span class="code">{html.escape(configured_repo)}</span></p>'
     if metadata_url:
         source_details += f'<p>Последний release: <a href="{html.escape(metadata_url, quote=True)}" target="_blank" rel="noopener">открыть GitHub</a></p>'
-    state_badge = status_badge(bool(info.get("available")), "Доступно", "Актуально")
+    state_badge = ('<span class="badge good">Доступно</span>' if info.get("available") else
+                   '<span class="badge">Актуально</span>' if info.get("version") and not info.get("error")
+                   else '<span class="badge">Нет данных</span>')
     installed_notes = update_manager.installed_changelog()
     installed_changelog_text = str(installed_notes.get("text") or "").strip()
     installed_changelog_version = str(installed_notes.get("version") or update_manager.current_version())

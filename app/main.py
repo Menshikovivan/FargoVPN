@@ -6,6 +6,7 @@ import logging
 import asyncio
 import html
 import hashlib
+import hmac
 import sqlite3
 import time
 import json
@@ -73,7 +74,7 @@ from services.telegram_events import (
     safe_int,
     telegram_message_media,
 )
-from services.receipt_ocr import ReceiptAnalysis, analyze_payment_receipt
+from services.receipt_ocr import ReceiptAnalysis, analyze_payment_receipt, payment_amounts
 from services.payment_submission import (
     cancel_purchase_quote_sync,
     get_purchase_quote_sync,
@@ -1185,7 +1186,7 @@ def home_text(*, first_visit: bool = False, summary: str = "") -> str:
     custom = str(getattr(config, "BOT_WELCOME_TEXT", "") or "").strip()
     if custom:
         rendered = custom.replace("{service}", str(config.SERVICE_NAME))
-        return html.escape(rendered[:3500])
+        return html.escape(rendered[:3500]) + ("\n\n" + summary if summary else "")
     intro = (
         f"👋 Добро пожаловать в <b>{html.escape(str(config.SERVICE_NAME))}</b>!"
         if first_visit else f"<b>🏠 {html.escape(str(config.SERVICE_NAME))}</b>"
@@ -1383,7 +1384,8 @@ async def cancel_receipt_wait(call: CallbackQuery, state: FSMContext):
         await call.message.answer(
             "Ожидание чека остановлено. Если вы уже отправили чек, он продолжит проверку. "
             "Если перевод уже сделан, обратитесь к администратору с чеком. "
-            "Для нового перевода выберите покупку или продление подписки в меню."
+            "Для нового перевода выберите покупку или продление подписки в меню.",
+            reply_markup=payment_help_markup(),
         )
 
 
@@ -1410,6 +1412,13 @@ def payment_text_for_user(amount: int, days: int | None = None) -> str:
         f"• Получатель: <b>{html.escape(str(config.PAYMENT_RECEIVER))}</b>\n\n"
         "После перевода отправьте фото или скриншот чека в этот чат. Результат проверки придёт сюда."
     )
+
+
+def payment_help_markup():
+    builder = InlineKeyboardBuilder()
+    builder.button(text="Поддержка", callback_data="menu:support")
+    builder.button(text="Главное меню", callback_data="menu:home")
+    return builder.as_markup()
 
 
 async def start_support(message: Message, state: FSMContext) -> None:
@@ -1502,6 +1511,10 @@ async def cmd_start(msg: Message, state: FSMContext):
         )
         return
 
+    if payload == "support":
+        await state.clear()
+        await start_support(msg, state)
+        return
     if payload in {"renew", "buy", "purchase"}:
         await state.clear()
         await start_purchase(msg, state)
@@ -2267,7 +2280,7 @@ async def notify_payment_payer(payer_id: int | None, owner_id: int, payment_id: 
     recipient, text = notice
     try:
         with message_journal.service_message():
-            await bot.send_message(chat_id=recipient, text=text)
+            await bot.send_message(chat_id=recipient, text=text, reply_markup=None if approved else payment_help_markup())
     except Exception as error:
         logger.warning("Не доставлено уведомление плательщику по чеку %s (%s)", payment_id, type(error).__name__)
 
@@ -2409,7 +2422,8 @@ async def process_receipt_photo(msg: Message, state: FSMContext, purchase_data: 
     )
     if not created:
         if payment_id:
-            await msg.answer(review_reason or "ℹ️ Заявка на оплату уже принята. Дождитесь результата проверки.")
+            await msg.answer(review_reason or f"Чек №{payment_id} уже принят. Повторно отправлять его не нужно.",
+                             reply_markup=payment_help_markup())
         else:
             await msg.answer("Реквизиты больше не действуют. Если перевод уже сделан, обратитесь к администратору с чеком.")
         return
@@ -2422,18 +2436,27 @@ async def process_receipt_photo(msg: Message, state: FSMContext, purchase_data: 
                 and await state.get_state() == FSMStates.wait_for_receipt.state):
             await state.clear()
 
+    # Receipt is durable. A failed Telegram reply must never cancel processing.
+    acknowledged = False
+    try:
+        await msg.answer(f"Чек №{payment_id} сохранён и ждёт проверки. Повторно отправлять его не нужно.",
+                         reply_markup=payment_help_markup())
+        acknowledged = True
+    except Exception as error:
+        logger.warning("Не доставлен номер чека %s (%s)", payment_id, type(error).__name__)
+
     # Admin browser/PWA notification for every newly submitted payment.
     # Telegram receipt delivery remains unchanged and is handled below.
     try:
         admin_username = str(getattr(config, "WEB_USERNAME", "admin") or "admin").strip()
-        payment_amount = expected_amount
+        price, receipt = payment_amounts(expected_amount, None, "checking" if ocr_enabled else "manual")
         payer_label = telegram_display_label(msg.from_user.id, msg.from_user.username)
         payment_url = str(getattr(config, "WEB_PUBLIC_PREFIX", "") or "") + "/payments"
         _schedule_panel_push(
             config.DB_PATH,
             admin_username,
             "Получен чек об оплате",
-            f"Новая оплата от {payer_label} · {payment_amount} ₽ · чек #{payment_id}",
+            f"Чек #{payment_id} от {payer_label} · По тарифу {price} · На чеке — {receipt}",
             payment_url,
             "payment-received",
             "high",
@@ -2496,13 +2519,16 @@ async def process_receipt_photo(msg: Message, state: FSMContext, purchase_data: 
         user_reply = f"⏳ Чек №{payment_id} сохранён и ждёт проверки. Повторно отправлять его не нужно."
 
     receipt_user_label = html.escape(telegram_display_label(msg.from_user.id, msg.from_user.username))
+    price, receipt = payment_amounts(expected_amount, analysis.amount if analysis else None,
+                                     analysis.status if analysis else "manual")
+    amounts = f"По тарифу <b>{price}</b>\nНа чеке <b>{receipt}</b>"
     user_info = (
         f"📑 Чек #{payment_id} от {receipt_user_label} "
-        f"(ID: <code>{msg.from_user.id}</code>)"
+        f"(ID: <code>{msg.from_user.id}</code>)\n{amounts}"
     )
     if needs_manual_review:
         user_info += ("\n\n⚠️ " + html.escape(review_reason) + " "
-                      f"Исходная сумма <b>{expected_amount} ₽</b> / {purchased_days} дней. "
+                      f"Исходный срок — {purchased_days} дней. "
                       "Проверьте исходный профиль и чек в веб-панели.")
     if analysis:
         user_info += "\n\n<b>Автопроверка:</b>\n<pre>" + html.escape(analysis.compact_summary()) + "</pre>"
@@ -2516,29 +2542,26 @@ async def process_receipt_photo(msg: Message, state: FSMContext, purchase_data: 
         user_info += f"\n\n✅ <b>Подтверждено автоматически, выдано {purchased_days} дней.</b>"
     else:
         if approval and not approval.success:
-            user_info += "\n\n⚠ Совпадения найдены, но активация не выполнена: " + html.escape(approval.message)
-        keyboard = InlineKeyboardBuilder()
-        if not needs_manual_review and not (analysis and analysis.status == "duplicate"):
-            keyboard.button(text="Подтвердить оплату", style="success", callback_data=f"approve_{msg.from_user.id}_{payment_id}")
-        keyboard.button(text="Отклонить чек", style="danger", callback_data=f"decline_{msg.from_user.id}_{payment_id}")
-        keyboard.adjust(1)
-        builder = keyboard.as_markup()
+            user_info += "\n\n⚠ Активация не выполнена. " + html.escape(approval.message)
+        builder = payment_actions(payer_id, payment_id, not needs_manual_review and
+                                  not (analysis and analysis.status == "duplicate"))
 
     admin_caption = user_info
     if len(admin_caption) > 1024:
         admin_caption = (
-            f"📑 Чек #{payment_id} от {receipt_user_label} "
-            f"(ID: <code>{msg.from_user.id}</code>)\n\n"
-            "⚠ Подробный результат OCR слишком длинный; откройте чек в веб-панели."
+            f"📑 Чек #{payment_id} · ID <code>{msg.from_user.id}</code>\n{amounts}\n\n"
+            + ("✅ Подтверждено автоматически. " if automatically_approved else "")
+            + "Откройте подробности проверки в веб-панели."
         )
     for admin_id in config.ADMIN_IDS:
         try:
             await send_receipt_to_admin(msg, admin_id, file_id, admin_caption, builder)
         except Exception as error:
             logger.error("Ошибка отправки чека админу %s: %s", admin_id, error)
-    await msg.answer(user_reply, reply_markup=await get_user_menu_async(
-        msg.from_user.id, username=msg.from_user.username, display_name=msg.from_user.full_name
-    ), parse_mode="HTML")
+    if automatically_approved or not acknowledged:
+        await msg.answer(user_reply, reply_markup=await get_user_menu_async(
+            msg.from_user.id, username=msg.from_user.username, display_name=msg.from_user.full_name
+        ), parse_mode="HTML")
     await finish_receipt_wait()
 
 @dp.message(lambda m: m.text and "Связь" in m.text)
@@ -2847,24 +2870,97 @@ async def dynamic_admin_menu(call: CallbackQuery, state: FSMContext):
     else:
         await call.message.answer("Эта кнопка устарела. Выберите раздел.", reply_markup=get_admin_menu())
 
+def payment_actions(payer_id: int, payment_id: int, may_approve: bool):
+    keyboard = InlineKeyboardBuilder()
+    if may_approve:
+        keyboard.button(text="Подтвердить оплату", callback_data=f"approve_{payer_id}_{payment_id}")
+    keyboard.button(text="Отклонить чек", callback_data=f"decline_{payer_id}_{payment_id}")
+    keyboard.adjust(1)
+    return keyboard.as_markup()
+
+
+def _payment_review_row(payment_id: int):
+    with database_adapter.connect(config.DB_PATH) as connection:
+        row = connection.execute(
+            """SELECT id, tg_id, payer_tg_id, COALESCE(expected_amount, amount) AS price,
+                      purchased_days, receipt_amount, ocr_status, status, quote_needs_review,
+                      receipt_sha256, purchase_token FROM payments WHERE id=?""", (payment_id,),
+        ).fetchone()
+        return dict(row) if row else None
+
+
+async def payment_review(call: CallbackQuery, action: str) -> int | None:
+    """Only a second, actor- and snapshot-bound click can request a decision."""
+    if call.from_user.id not in config.ADMIN_IDS:
+        await safe_callback_answer(call, "Нет доступа", show_alert=True)
+        return None
+    await safe_callback_answer(call)
+    data = str(call.data or "")
+    original = re.fullmatch(r"(approve|decline)_(\d+)_(\d+)", data)
+    confirm = re.fullmatch(r"review:(approve|decline|back):(\d+):([a-f0-9]{20})", data)
+    if not (original or confirm) or not call.message:
+        return None
+    if (original or confirm)[1] != action:
+        return None
+    payment_id = int(original[3] if original else confirm[2])
+    row = await asyncio.to_thread(_payment_review_row, payment_id)
+    if not row or (row["status"] or "pending") != "pending":
+        await call.message.answer("Этот чек уже был подтверждён." if row and row["status"] == "approved"
+                                  else "Заявка больше не ожидает решения. Обновите очередь.")
+        return None
+    payer = int(row["payer_tg_id"] or row["tg_id"])
+    if original and int(original[2]) != payer:
+        await call.message.answer("Плательщик изменился. Откройте заявку в панели.")
+        return None
+    allowed = not row["quote_needs_review"] and (row["ocr_status"] or "not_checked") in {
+        "not_checked", "passed", "manual", "error"
+    }
+    if action == "approve" and not allowed:
+        await call.message.answer("Подтверждение недоступно. Проверьте заявку в панели.")
+        return None
+
+    def signature(verb):
+        snapshot = json.dumps([call.from_user.id, verb, row], sort_keys=True, default=str)
+        return hmac.new(str(config.BOT_TOKEN).encode(), snapshot.encode(), "sha256").hexdigest()[:20]
+
+    if confirm and not secrets.compare_digest(confirm[3], signature(action)):
+        await call.message.answer("Данные заявки изменились. Откройте её заново в панели.")
+        return None
+    if confirm and action != "back":
+        return payment_id
+    price, amount = payment_amounts(row["price"], row["receipt_amount"], row["ocr_status"])
+    text = (f"Чек №{payment_id} · {row['purchased_days'] or SUBSCRIPTION_DAYS} дн.\n"
+            f"Профиль {row['tg_id']} · Плательщик {payer}\nПо тарифу {price}\nНа чеке {amount}")
+    if action == "back":
+        markup = payment_actions(payer, payment_id, allowed)
+        text += "\n\nРешение отменено. Заявка осталась в очереди."
+    else:
+        approving = action == "approve"
+        text += "\n\nСверьте поступление в банке. " + ("Продлить или выдать доступ?" if approving
+                                                        else "Отклонить этот чек?")
+        keyboard = InlineKeyboardBuilder()
+        keyboard.button(text="Поступление сверено, подтвердить" if approving else "Да, отклонить чек",
+                        style="success" if approving else "danger",
+                        callback_data=f"review:{action}:{payment_id}:{signature(action)}")
+        keyboard.button(text="Отмена", callback_data=f"review:back:{payment_id}:{signature('back')}")
+        keyboard.adjust(1)
+        markup = keyboard.as_markup()
+    await call.message.edit_caption(caption=text, reply_markup=markup, parse_mode=None)
+    return None
+
+
+@dp.callback_query(F.data.startswith("review:back:"))
+async def cancel_payment_review(call: CallbackQuery):
+    await payment_review(call, "back")
+
+
+@dp.callback_query(F.data.startswith("review:approve:"))
 @dp.callback_query(F.data.startswith("approve_"))
 async def handle_pay_approve_callback(call: CallbackQuery):
-    if call.from_user.id not in config.ADMIN_IDS:
-        try:
-            await safe_callback_answer(call, "Нет доступа", show_alert=True)
-        except Exception:
-            pass
-        return
     try:
-        await safe_callback_answer(call, "Подтверждаем оплату…", show_alert=False)
-    except Exception:
-        pass
-    try:
-        parts = call.data.split("_")
-        payment_id = int(parts[2]) if len(parts) > 2 else 0
-        if payment_id <= 0:
-            raise ValueError("В кнопке отсутствует номер платежа")
-
+        payment_id = await payment_review(call, "approve")
+        if not payment_id:
+            return
         result = await asyncio.to_thread(
             approve_payment_sync,
             payment_id,
@@ -2905,23 +3001,13 @@ async def handle_pay_approve_callback(call: CallbackQuery):
         logger.exception("Ошибка модерации чека")
         await call.message.answer(f"❌ Ошибка модерации чека: {err}")
 
+@dp.callback_query(F.data.startswith("review:decline:"))
 @dp.callback_query(F.data.startswith("decline_"))
 async def handle_pay_decline_callback(call: CallbackQuery):
-    if call.from_user.id not in config.ADMIN_IDS:
-        try:
-            await safe_callback_answer(call, "Нет доступа", show_alert=True)
-        except Exception:
-            pass
-        return
     try:
-        await safe_callback_answer(call, "Обрабатываем решение…", show_alert=False)
-    except Exception:
-        pass
-    try:
-        parts = call.data.split("_")
-        payment_id = int(parts[2]) if len(parts) > 2 else 0
-        if payment_id <= 0:
-            raise ValueError("В кнопке отсутствует номер платежа")
+        payment_id = await payment_review(call, "decline")
+        if not payment_id:
+            return
         payment = await asyncio.to_thread(
             decline_payment_sync,
             payment_id,
@@ -2946,7 +3032,8 @@ async def handle_pay_decline_callback(call: CallbackQuery):
         )
         try:
             with message_journal.service_message():
-                await bot.send_message(chat_id=user_id, text="❌ Ваш чек об оплате отклонён администратором. Проверьте перевод.")
+                await bot.send_message(chat_id=user_id, text=f"Чек №{payment_id} отклонён. Если перевод прошёл, напишите в поддержку.",
+                                       reply_markup=payment_help_markup())
         except Exception as error:
             logger.warning("Не удалось уведомить пользователя %s об отклонении: %s", user_id, error)
         await call.message.edit_caption(caption=(call.message.caption or "Чек") + "\n\n❌ Отклонено администратором.", reply_markup=None)
@@ -3191,6 +3278,8 @@ def _delete_crm_user_sync(tg_id: int, actor: str) -> bool:
             email = str(user.get("email") or "").strip()
             if email:
                 delete_client_sync(email, keep_traffic=False)
+            from services.xui_api import mark_panel_change
+            mark_panel_change(connection)
             connection.execute("DELETE FROM users WHERE tg_id=?", (tg_id,))
         user_events.safe_record_event(tg_id, username=str(user.get("username") or ""), direction="system", event_type="user_deleted", text="Пользователь удалён администратором через Telegram-бота; история сохранена", actor=actor, metadata={"email":email}, db_path=config.DB_PATH)
         return True

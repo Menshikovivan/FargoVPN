@@ -39,8 +39,6 @@ _CACHE_REFRESH_LOCK = threading.Lock()
 _INTERNAL_BASE_LOCK = threading.Lock()
 _INTERNAL_BASE_CACHE: dict[str, Any] = {"value": "", "ts": 0.0, "error": ""}
 _CACHE: dict[str, Any] = {}
-_LAST_SYNCED_LOCK = threading.Lock()
-_LAST_SYNCED: dict[str, float] = {}
 _HTTP_CLIENTS = threading.local()
 _XUI_RATE_LOCK = threading.Lock()
 _XUI_LAST_REQUEST_AT = 0.0
@@ -891,6 +889,7 @@ def _last_online_map(value: Any) -> dict[str, int]:
 def _copy_snapshot(snapshot: dict[str, Any]) -> dict[str, Any]:
     return {
         "ts": float(snapshot.get("ts", 0)),
+        "generation": snapshot.get("generation"),
         "clients": [dict(item) for item in snapshot.get("clients", [])],
         "by_email": {key: dict(value) for key, value in snapshot.get("by_email", {}).items()},
         "by_tg_id": {int(key): dict(value) for key, value in snapshot.get("by_tg_id", {}).items()},
@@ -1271,13 +1270,44 @@ def fetch_client_extra_sync(email: str) -> dict[str, Any]:
     return result
 
 
-def fetch_snapshot_sync(force: bool = False) -> dict[str, Any]:
+def _reserve_snapshot_generation(target: str) -> int:
+    """Order reads across workers in PostgreSQL before doing any panel I/O."""
+    with database_adapter.connect(target, timeout=20) as connection:
+        row = connection.execute(
+            """INSERT INTO xui_sync_state(source,issued,applied) VALUES ('users',1,0)
+               ON CONFLICT(source) DO UPDATE SET issued=xui_sync_state.issued+1
+               RETURNING issued"""
+        ).fetchone()
+        return int(row[0])
+
+
+def mark_panel_change(connection: Any) -> None:
+    """Fence all earlier reads in the transaction writing a manual/paid change.
+
+    One full panel list owns the entire users table. Credentials and panel URL
+    changes must not split that table into independent ordering domains.
+    """
+    connection.execute(
+        """INSERT INTO xui_sync_state(source,issued,applied) VALUES ('users',1,1)
+           ON CONFLICT(source) DO UPDATE
+           SET issued=xui_sync_state.issued+1, applied=xui_sync_state.issued+1"""
+    )
+
+
+def fetch_snapshot_sync(force: bool = False, *, sync_target: str | None = None) -> dict[str, Any]:
     """Fetch and cache current clients, traffic, online status and last-seen data."""
     ttl = max(5, _int(getattr(config, "XUI_CACHE_SECONDS", 15), 15))
+
+    def reusable(cache: dict[str, Any]) -> bool:
+        # A display-only read did not reserve a write generation. Never give it
+        # a later generation after its response has already arrived.
+        attempt = cache.get("attempt_ts")
+        return (not force and attempt is not None and 0 <= time.time() - attempt < ttl
+                and (sync_target is None or cache.get("stale") or cache.get("_sync_target") == sync_target))
+
     with _CACHE_LOCK:
         cache = _panel_cache_locked()
-        attempt = cache.get("attempt_ts")
-        if not force and attempt is not None and 0 <= time.time() - attempt < ttl:
+        if reusable(cache):
             return _copy_snapshot(cache)
 
     # Ordinary dashboard polls never queue behind slow 3x-ui requests.
@@ -1289,12 +1319,12 @@ def fetch_snapshot_sync(force: bool = False) -> dict[str, Any]:
     try:
         with _CACHE_LOCK:
             cache = _panel_cache_locked()
-            attempt = cache.get("attempt_ts")
-            if not force and attempt is not None and 0 <= time.time() - attempt < ttl:
+            if reusable(cache):
                 return _copy_snapshot(cache)
 
         refresh_started = time.monotonic()
         try:
+            generation = _reserve_snapshot_generation(sync_target) if sync_target is not None else None
             list_data = _client_list_sync()
             raw_clients = list_data.get("obj")
             if not isinstance(raw_clients, list):
@@ -1403,6 +1433,7 @@ def fetch_snapshot_sync(force: bool = False) -> dict[str, Any]:
     
             snapshot = {
                 "ts": time.time(),
+                "generation": generation,
                 "clients": clients,
                 "by_email": {str(item["email"]).lower(): item for item in clients},
                 # Keep this index strictly authoritative. Legacy email suffixes are
@@ -1423,7 +1454,7 @@ def fetch_snapshot_sync(force: bool = False) -> dict[str, Any]:
             with _CACHE_LOCK:
                 if cache is not _panel_cache_locked():
                     return _copy_snapshot({"stale": True, "error": "Кэш 3x-ui сброшен во время запроса"})
-                cache.update(snapshot, attempt_ts=snapshot["ts"])
+                cache.update(snapshot, attempt_ts=snapshot["ts"], _sync_target=sync_target)
             refresh_ms = int((time.monotonic() - refresh_started) * 1000)
             if refresh_ms >= 1000:
                 logger.warning(
@@ -1605,7 +1636,13 @@ def sync_snapshot_to_db(snapshot: dict[str, Any], db_path: str | Path | None = N
     the same position. The suffix is considered only when a concrete Telegram ID
     is being recovered by the bot/payment flow. Username alone is never identity.
     """
-    clients = snapshot.get("clients") if isinstance(snapshot, dict) else []
+    if not isinstance(snapshot, dict) or snapshot.get("stale"):
+        return 0
+    generation = snapshot.get("generation")
+    if generation is None and "ts" in snapshot:
+        # Only fetch_and_sync may persist cached or timed panel reads.
+        return 0
+    clients = snapshot.get("clients")
     if not isinstance(clients, list):
         return 0
     target = str(db_path or config.DB_PATH)
@@ -1617,12 +1654,31 @@ def sync_snapshot_to_db(snapshot: dict[str, Any], db_path: str | Path | None = N
     try:
         connection.row_factory = sqlite3.Row
         connection.execute("PRAGMA busy_timeout=20000")
+        if generation is not None:
+            # The conditional update locks this source until the users commit.
+            # A rollback also rolls back the claim, so the same cache can retry.
+            # A single-profile lookup can consume this same cached generation
+            # first. It must not suppress the other rows in the complete list.
+            claimed = connection.execute(
+                """UPDATE xui_sync_state SET applied=?,full_applied=?
+                   WHERE source='users' AND applied<=? AND full_applied<? AND issued>=? RETURNING applied""",
+                (generation,) * 5,
+            ).fetchone()
+            if not claimed:
+                state = connection.execute("SELECT applied FROM xui_sync_state WHERE source='users'").fetchone()
+                if not state or int(state[0]) != generation:
+                    snapshot.update(stale=True, error="Снимок заменён более свежими данными 3x-ui")
+                    with _CACHE_LOCK:
+                        if _CACHE.get("generation") == generation:
+                            _CACHE.clear()
+                return 0
         _ensure_user_columns(connection)
         if not clients:
             # A genuinely empty 3x-ui list is valid, but interpreting it as
             # proof that every local profile should be disabled is unsafe.
             if connection.execute("SELECT 1 FROM users WHERE TRIM(email) <> '' LIMIT 1").fetchone():
                 logger.warning('3x-ui вернула пустой список при существующих клиентах FargoVPN; требуется сверка')
+            connection.commit()
             return 0
         rows = connection.execute(
             "SELECT tg_id,username,uuid,email,expiry_time,enable,last_reminder_days,notes,"
@@ -1893,30 +1949,11 @@ def sync_snapshot_to_db(snapshot: dict[str, Any], db_path: str | Path | None = N
 
 
 def fetch_and_sync(force: bool = False, db_path: str | Path | None = None) -> dict[str, Any]:
-    """Return a live snapshot and persist each fresh snapshot at most once.
-
-    Dashboard routes share the same in-memory 3x-ui cache. Without this guard,
-    every page view rewrote all users to SQLite even when the cached snapshot
-    had not changed.
-    """
-    snapshot = fetch_snapshot_sync(force=force)
-    if snapshot.get("stale"):
-        return snapshot
+    """Persist a fresh panel list at most once across bot and web processes."""
     target = str(Path(db_path or config.DB_PATH).resolve())
-    snapshot_ts = float(snapshot.get("ts") or 0)
-    should_sync = False
-    with _LAST_SYNCED_LOCK:
-        if snapshot_ts > 0 and _LAST_SYNCED.get(target) != snapshot_ts:
-            _LAST_SYNCED[target] = snapshot_ts
-            should_sync = True
-    if should_sync:
-        try:
-            sync_snapshot_to_db(snapshot, db_path=target)
-        except Exception:
-            with _LAST_SYNCED_LOCK:
-                if _LAST_SYNCED.get(target) == snapshot_ts:
-                    _LAST_SYNCED.pop(target, None)
-            raise
+    snapshot = fetch_snapshot_sync(force=force, sync_target=target)
+    if not snapshot.get("stale"):
+        sync_snapshot_to_db(snapshot, db_path=target)
     return snapshot
 
 
@@ -2039,12 +2076,17 @@ def ensure_client_inbounds_sync(
     current_ids = sorted({_int(value) for value in current_record.get("inbound_ids", []) if _int(value) > 0})
     missing = sorted(set(desired) - set(current_ids))
     if missing:
-        request_json_sync(
-            "POST",
-            f"panel/api/clients/{quote(str(email).strip(), safe='')}/attach",
-            {"inboundIds": missing},
-        )
-        invalidate_snapshot_cache()
+        try:
+            request_json_sync(
+                "POST",
+                f"panel/api/clients/{quote(str(email).strip(), safe='')}/attach",
+                {"inboundIds": missing},
+            )
+        except Exception as error:
+            # A lost response can follow a successful write. Read once, never resend.
+            logger.warning("3x-ui attach failed (%s), verifying state", type(error).__name__)
+        finally:
+            invalidate_snapshot_cache()
         current_record = get_client_record_sync(email)
         current_ids = sorted({_int(value) for value in current_record.get("inbound_ids", []) if _int(value) > 0})
     missing = sorted(set(desired) - set(current_ids))
@@ -2057,30 +2099,81 @@ def ensure_client_inbounds_sync(
     return current_record
 
 
+def verify_created_client(
+    record: dict[str, Any], plan: dict[str, Any], *, identity_only: bool = False,
+) -> dict[str, Any]:
+    """Verify the actual ClientRecord before attach and again after the last write."""
+    client = record["normalized"]
+    # get_client_record_sync fills absent display fields for older panel APIs.
+    # A missing email or implicit enable=True cannot confirm a paid activation.
+    raw = record.get("raw") or {}
+    source = raw.get("client") if isinstance(raw.get("client"), dict) else raw
+    # Validate the wire values before the general-purpose normalizer can turn
+    # True or 1.8 into inbound 1 or silently drop a malformed extra attachment.
+    attachments = raw.get("inboundIds", source.get("inboundIds", record["inbound_ids"]))
+    if not isinstance(attachments, list) or any(
+        not (type(value) is int or (isinstance(value, str) and value.isascii() and value.isdigit()))
+        or int(value) <= 0 for value in attachments
+    ):
+        raise RuntimeError("3x-ui вернула неверные идентификаторы подключений")
+    expected_owner = int(plan["tg_id"])
+    alternate_id = source.get("id")
+    # Current APIs can use a numeric row id alongside the credential UUID.
+    # A second non-numeric credential must agree with the first one.
+    if (isinstance(alternate_id, str) and alternate_id and not alternate_id.isdigit()
+            and alternate_id != plan["uuid"]):
+        raise RuntimeError("3x-ui вернула противоречивые идентификаторы нового клиента")
+    if (client.get("email") != plan["email"] or client.get("uuid") != plan["uuid"]
+            or not plan.get("sub_id") or client.get("sub_id") != plan["sub_id"]
+            or client.get("tg_id") != expected_owner
+            or (source and (source.get("email") != plan["email"]
+                            or _client_credential_id(source) != plan["uuid"]
+                            or source.get("subId") != plan["sub_id"]
+                            or str(source.get("tgId", 0)) != str(expected_owner)))):
+        raise RuntimeError("3x-ui не подтвердила владельца, email, UUID или subId нового клиента")
+    if not identity_only:
+        expected_enable = plan.get("enable", True)
+        flags = [source.get("enable")] if source else []
+        for item in (raw, source):
+            traffic = item.get("traffic")
+            if isinstance(traffic, dict) and "enable" in traffic:
+                flags.append(traffic["enable"])
+        if (client.get("enable") is not expected_enable
+                or any(str(flag).strip().lower() not in ({"true", "1"} if expected_enable else {"false", "0"})
+                       for flag in flags)
+                or client.get("expiry_time") != plan["expiry"]
+                or (source and ("expiryTime" not in source
+                                or _validated_expiry(source["expiryTime"]) != plan["expiry"]))
+                or not plan["inbounds"] or {int(value) for value in attachments} != set(plan["inbounds"])):
+            raise RuntimeError("3x-ui не подтвердила ожидаемый срок, активность или подключения нового клиента")
+    return client
+
+
 def add_client_sync(client: dict[str, Any], inbound_ids: list[int] | None = None) -> dict[str, Any]:
+    """Return the verified normalized client, including after a lost POST response."""
     # FargoVPN-created clients must not inherit the panel's XTLS Vision default.
     # This is a create-only normalization; update_client_sync preserves existing
     # client flow values and therefore does not rewrite deployed subscriptions.
     new_client = dict(client)
     new_client["flow"] = ""
     target_inbounds = list(inbound_ids if inbound_ids is not None else inbound_ids_sync())
-    result = request_json_sync(
-        "POST",
-        "panel/api/clients/add",
-        {"client": new_client, "inboundIds": target_inbounds},
-    )
     email = str(new_client.get("email") or "").strip()
-    if not email:
-        raise RuntimeError("Не указан email нового клиента 3x-ui")
+    plan = dict(email=email, uuid=_client_credential_id(new_client), sub_id=new_client.get("subId"),
+                tg_id=int(new_client.get("tgId") or 0), expiry=_validated_expiry(new_client["expiryTime"]),
+                enable=new_client["enable"], inbounds=target_inbounds)
+    if (not email or not plan["uuid"] or not plan["sub_id"] or not target_inbounds
+            or any(type(value) is not int or value <= 0 for value in target_inbounds)):
+        raise ValueError("Для создания клиента нужны email, UUID, subId и подключения")
     try:
-        record = get_client_record_sync(email)
-        ensure_client_inbounds_sync(email, target_inbounds, record=record)
-    except Exception as verify_error:
-        raise RuntimeError(
-            f"Клиент создан, но не удалось подтвердить все inbound 3x-ui: {verify_error}"
-        ) from verify_error
-    invalidate_snapshot_cache()
-    return result
+        request_json_sync("POST", "panel/api/clients/add", {"client": new_client, "inboundIds": target_inbounds})
+    except Exception as error:
+        logger.warning("3x-ui add failed (%s), verifying state", type(error).__name__)
+    finally:
+        invalidate_snapshot_cache()
+    record = get_client_record_sync(email)
+    verify_created_client(record, plan, identity_only=True)
+    final = ensure_client_inbounds_sync(email, target_inbounds, record=record)
+    return verify_created_client(final, plan)
 
 
 def resolve_hwid_client_email_sync(email: str, uuid: str) -> str:
@@ -2570,11 +2663,14 @@ def bind_client_tg_id_sync(email: str, tg_id: int) -> dict[str, Any]:
     return normalized
 
 
-def find_client_by_telegram_id_sync(tg_id: int, force: bool = True) -> dict[str, Any] | None:
+def find_client_by_telegram_id_sync(
+    tg_id: int, force: bool = True, *, sync_target: str | None = None,
+) -> dict[str, Any] | None:
     """Find a panel client by explicit tgId, then by the legacy email suffix."""
     tg_id = int(tg_id)
     if tg_id <= 0:
         return None
+    generation = _reserve_snapshot_generation(sync_target) if sync_target is not None else None
     try:
         data = request_json_sync("GET", f"panel/api/clients/get/tgId/{tg_id}")
         obj = data.get("obj")
@@ -2583,17 +2679,22 @@ def find_client_by_telegram_id_sync(tg_id: int, force: bool = True) -> dict[str,
             if isinstance(candidate, dict):
                 normalized = normalize_client(candidate)
                 if normalized.get("email"):
+                    if generation is not None:
+                        normalized["_generation"] = generation
                     return normalized
     except Exception as error:
         logger.debug("Поиск клиента по tgId через прямой endpoint недоступен: %s", error)
 
-    snapshot = fetch_snapshot_sync(force=force)
+    snapshot = fetch_snapshot_sync(force=force, sync_target=sync_target)
+    if sync_target is not None and snapshot.get("stale"):
+        return None
+    extra = {"_generation": snapshot["generation"]} if sync_target is not None else {}
     explicit = snapshot.get("by_tg_id", {}).get(tg_id)
     if explicit:
-        return dict(explicit)
+        return dict(explicit, **extra)
     for item in snapshot.get("clients", []):
         if telegram_id_from_email(str(item.get("email") or "")) == tg_id:
-            return dict(item)
+            return dict(item, **extra)
     return None
 
 

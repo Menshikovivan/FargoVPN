@@ -1,9 +1,9 @@
 import sys,importlib.util,logging,json,re
 from pathlib import Path
 from unittest.mock import patch
-root=Path(sys.argv[1]).resolve();sys.path.insert(0,str(root/'app'));sys.path.insert(0,str(root));sys.path.insert(0,str(root.parent/'testdeps'))
+root=Path(sys.argv[1]).resolve();sys.path.insert(0,str(root/'app'));sys.path.insert(0,str(root))
 spec=importlib.util.spec_from_file_location('config',root/'app'/'config.example.py');config=importlib.util.module_from_spec(spec);sys.modules['config']=config;spec.loader.exec_module(config)
-config.BOT_TOKEN='';config.MASTER_API_TOKEN='test-only';config.WEB_PUBLIC_PREFIX='/qa-panel';config.DB_PATH='unused';config.WEB_USERNAME='admin'
+config.SERVICE_NAME='FargoVPN';config.BOT_TOKEN='';config.MASTER_API_TOKEN='test-only';config.WEB_PUBLIC_PREFIX='/qa-panel';config.DB_PATH='unused';config.WEB_USERNAME='admin'
 import psutil
 from types import SimpleNamespace as NS
 psutil.net_io_counters=lambda:NS(bytes_recv=0,bytes_sent=0)
@@ -54,5 +54,14 @@ for name,fn,kw in [('login',w.login_page,{}),('dashboard',w.dashboard,{}),('sett
  req=Request({'type':'http','method':'GET','path':'/'+name,'query_string':b'tab=notifications' if name=='settings' else b'','headers':[],'session':{'auth':True,'auth_version':w.auth_credentials_version(),'user':'admin','csrf_token':'csrf'},'scheme':'https','server':('panel.example.test',443)})
  try:text=fn(req,**kw)
  except Exception as e:raise RuntimeError(f'{name}: {e}') from e
- (out/(name+'.html')).write_text(text)
+ (out/(name+'.html')).write_text(text,encoding='utf-8')
  print(name,len(text))
+
+w._cabinet_bot_username=lambda:'demo_bot'
+w.referral_codes.ensure_referral_code=lambda *_:'1234'
+guest=dict(users[0],username='demo',up=1240000000,down=19263000000,total=107374182400)
+(out/'cabinet.html').write_text(w._cabinet_markup('demo',guest,'https://panel.example.test/demo'),encoding='utf-8')
+
+w._cabinet_session_user=lambda *_:guest
+w.current_subscription_url_sync=lambda *_args,**_kwargs:'https://panel.example.test/demo'
+(out/'connection.html').write_bytes(w.cabinet_connection_page(req).body)

@@ -55,5 +55,5 @@ assert result.status_code==303 and result.headers['location']=='/users/id/42'
 result=web.adjust_days(Request(method='POST'),42,30,return_to='https://outside.test',csrf_token='valid-csrf')
 assert result.headers['location']=='/users'
 '''
-    result = subprocess.run([sys.executable, '-c', stub + setup + check, str(ROOT / 'app')], cwd=tmp_path, env={**os.environ, 'PYTHONPATH':str(ROOT / 'app')}, capture_output=True, text=True, timeout=45)
+    result = subprocess.run([sys.executable, '-B', '-X', 'utf8', '-c', stub + setup + check, str(ROOT / 'app')], cwd=tmp_path, env={**os.environ, 'PYTHONPATH':str(ROOT / 'app')}, capture_output=True, text=True, encoding='utf-8', timeout=45)
     assert result.returncode == 0, result.stderr

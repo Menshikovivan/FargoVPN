@@ -225,6 +225,7 @@
     });
     if (initialDelay && !document.hidden) timer = setTimeout(refresh, initialDelay);
     else refresh();
+    return refresh;
   }
   window.panelPollVisible = pollVisible;
 
@@ -608,43 +609,94 @@
   function initPaymentRows() {
     const results = document.getElementById('payment-results');
     if (!results) return;
+    const controls = document.querySelector('[data-payment-refresh]');
+    const time = controls?.querySelector('[data-payment-time]');
+    const warning = controls?.querySelector('[data-payment-stale]');
+    const retry = controls?.querySelector('[data-payment-retry]');
+    function updated() {
+      if (!controls) return;
+      const now = new Date();
+      time.dateTime = now.toISOString();
+      time.textContent = now.toLocaleTimeString('ru-RU');
+      warning.hidden = true;
+      warning.textContent = '';
+      controls.hidden = false;
+    }
+    function showChanged(row) {
+      const actions = row.querySelector('.payment-actions');
+      if (!actions || actions.querySelector('[data-row-stale]')) return;
+      actions.querySelectorAll('button').forEach(button => { button.disabled = true; });
+      const notice = document.createElement('a');
+      notice.dataset.rowStale = '';
+      notice.href = location.href;
+      notice.textContent = 'Заявка изменилась. Открыть актуальные данные';
+      actions.prepend(notice);
+    }
     const editing = row => row.contains(document.activeElement) ||
       row.querySelector('details[open], input[type=checkbox]:checked') ||
       Array.from(row.querySelectorAll('input[type=datetime-local]')).some(input => input.value);
 
     async function refresh(signal) {
+      if (retry) retry.disabled = true;
       try {
         const response = await fetch(location.href, {credentials: 'same-origin', cache: 'no-store',
           headers: {'X-Fargo-Fragment': 'payments'}, signal});
-        if (!response.ok || response.redirected) return;
+        if (!response.ok || response.redirected) throw new Error('Queue unavailable');
         const doc = new DOMParser().parseFromString(await response.text(), 'text/html');
         const next = doc.querySelector('#payment-results');
-        if (!next || signal.aborted) return;
+        if (signal.aborted) throw signal.reason;
+        const nextBody = next?.querySelector('tbody');
+        const nextPages = next?.querySelector('[data-payment-pages]');
+        if (!nextBody?.rows.length || !nextPages || next.dataset.view !== results.dataset.view ||
+            !/^[1-9]\d*$/.test(next.dataset.pageNumber) ||
+            !Array.from(nextBody.rows).every(row => row.querySelector('.empty-state') ||
+                (/^[1-9]\d*$/.test(row.dataset.paymentId) && row.querySelector('.payment-actions')))) {
+          throw new Error('Invalid queue fragment');
+        }
         const body = results.querySelector('tbody');
         const remaining = new Map(Array.from(body.rows, row => [row.dataset.paymentId, row]));
         let anchor = body.firstElementChild;
-        for (const incoming of Array.from(next.querySelector('tbody').rows)) {
+        for (const incoming of Array.from(nextBody.rows)) {
           const key = incoming.dataset.paymentId;
           let row = remaining.get(key);
           remaining.delete(key);
           if (!row) row = incoming;
-          else if (!editing(row) && !row.isEqualNode(incoming)) {
-            if (anchor === row) anchor = incoming;
-            row.replaceWith(incoming);
-            row = incoming;
+          else if (!row.isEqualNode(incoming)) {
+            if (editing(row)) showChanged(row);
+            else {
+              if (anchor === row) anchor = incoming;
+              row.replaceWith(incoming);
+              row = incoming;
+            }
           }
           if (row !== anchor) body.insertBefore(row, anchor);
           anchor = row.nextElementSibling;
         }
-        for (const row of remaining.values()) if (!editing(row)) row.remove();
+        for (const row of remaining.values()) {
+          if (editing(row)) showChanged(row);
+          else row.remove();
+        }
         const pages = results.querySelector('[data-payment-pages]');
-        const nextPages = next.querySelector('[data-payment-pages]');
         if (!pages.isEqualNode(nextPages)) pages.replaceChildren(...nextPages.childNodes);
+        if (next.dataset.pageNumber !== results.dataset.pageNumber) {
+          const url = new URL(location.href);
+          url.searchParams.set('page_number', next.dataset.pageNumber);
+          history.replaceState(null, '', url);
+          results.dataset.pageNumber = next.dataset.pageNumber;
+        }
+        updated();
       } catch {
-        // Keep the last complete page when offline or signed out.
+        if (warning && (!signal.aborted || signal.reason?.name === 'TimeoutError')) {
+          warning.textContent = 'Не удалось обновить очередь. Данные могут устареть.';
+          warning.hidden = false;
+        }
+      } finally {
+        if (retry) retry.disabled = false;
       }
     }
-    pollVisible(refresh, 15000, 15000);
+    updated();
+    const reload = pollVisible(refresh, 15000, 15000);
+    retry?.addEventListener('click', reload);
   }
 
 
@@ -664,7 +716,7 @@
     pollVisible(refresh, 15000);
   }
 
-  const PANEL_BUILD_VERSION = '5.3.15';
+  const PANEL_BUILD_VERSION = '5.3.16';
 
   function enforceClientVersion() {
     const meta = document.querySelector('meta[name="fargovpn-app-version"]');

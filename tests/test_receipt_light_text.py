@@ -23,7 +23,7 @@ def ocr(monkeypatch):
 
 NAME = "Тестовый Получатель"
 AMOUNT = "200 ₽"
-COMPLETE = NAME + "\n" + AMOUNT
+COMPLETE = NAME + "\n" + AMOUNT + "\nСтатус Выполнено"
 
 
 @pytest.mark.parametrize("primary,light,expected,retry", [

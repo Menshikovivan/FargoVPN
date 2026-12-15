@@ -60,10 +60,10 @@ def test_receiver_role(ocr, parties, valid):
     ("Сумма перевода 190 ₽ Комиссия 10 ₽ Итого 200 ₽", 190, 200),
     ("Итого 200 ₽\nСумма перевода 190 ₽", 190, 200),
     ("Сумма перевода 200 ₽\nКомиссия 10 ₽\nИтого 210 ₽", 200, 200),
-    ("Сумма перевода 1200", 1200, 1200),
+    ("Сумма перевода 1200", None, 1200),
     ("Сумма перевода 1200,50 руб.", 1200.50, 1200),
     ("Сумма перевода\n1\u202f200,00 ₽", 1200, 1200),
-    ("Сумма перевода 1199,99", 1199.99, 1200),
+    ("Сумма перевода 1199,99", None, 1200),
     ("-200 P", 200, 200),
     ("Итого: 200 ₽", 200, 200),
     ("Сумма перевода 190 ₽\nСумма перевода 200 ₽", None, 200),
@@ -90,9 +90,9 @@ def test_transfer_amount(ocr, money, expected, minimum):
 
 def test_filters_are_respected(ocr):
     assert analyze(ocr, GOOD + "\nВ обработке", check_status=False).passed
-    assert analyze(ocr, "Получатель Петров Андрей\n200 ₽", check_name=False).passed
-    assert analyze(ocr, GOOD, aliases="Другой Псевдоним").passed
-    assert analyze(ocr, "Получатель Иванов Пётр\n200 ₽", aliases="Пётр Иванов").passed
+    assert analyze(ocr, "Получатель Петров Андрей\n200 ₽\nВыполнено", check_name=False).passed
+    assert analyze(ocr, GOOD + "\nВыполнено", aliases="Другой Псевдоним").passed
+    assert analyze(ocr, "Получатель Иванов Пётр\n200 ₽\nВыполнено", aliases="Пётр Иванов").passed
 
 
 @pytest.mark.parametrize("primary", [
@@ -105,3 +105,10 @@ def test_alternate_ocr_cannot_override_conflicts(ocr, monkeypatch, primary):
     monkeypatch.setattr(ocr, "recognize_text", Mock(return_value=primary))
     monkeypatch.setattr(ocr, "_read_light_text", Mock(return_value=GOOD))
     assert analyze(ocr, None).status == "manual"
+
+
+@pytest.mark.parametrize("money", ["USD 300", "$300", "\nUSD 300", "300 USD", "300", "300 XYZ", "300 ₽ / 300 USD"])
+def test_total_cannot_supply_missing_currency(ocr, money):
+    text = f"{PAYEE}\nСумма перевода: {money}\nИтого 300 ₽\nСтатус Выполнено"
+    result = analyze(ocr, text)
+    assert not result.passed and result.amount is None

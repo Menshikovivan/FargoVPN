@@ -250,6 +250,7 @@ preflight() {
   fi
   bash -n "$SRC/scripts/setup_postgresql.sh"
   [[ -f "$SRC/postgresql_rollback.py" ]] || { echo 'Неполный пакет: отсутствует postgresql_rollback.py' >&2; exit 1; }
+  [[ -f "$SRC/pg_cli.py" ]] || { echo 'Неполный пакет: отсутствует pg_cli.py' >&2; exit 1; }
 
   python3 - <<'PY'
 import sys
@@ -590,35 +591,105 @@ cleanup() {
   wait "$INSTALL_LOG_PID" || true
 }
 
-restart_unit_family() {
+SYSTEMD_DIR=/etc/systemd/system
+INSTALL_UNITS=(
+  vpn-service-bot.service vpn-service-web.service vpn-service-web.socket
+  vpn-service-backup.service vpn-service-backup.timer
+  vpn-service-reminders.service vpn-service-reminders.timer
+  vpn-service-update@.service vpn-service-broadcast@.service
+  vpn-service-nginx-guard.service
+  fargovpn-bot.service fargovpn-web.service fargovpn-web.socket
+  fargovpn-backup.service fargovpn-backup.timer
+  fargovpn-reminders.service fargovpn-reminders.timer
+  vpn-bot-backup.service vpn-bot-backup.timer
+  vpn_bot_backup.service vpn_bot_backup.timer
+)
+snapshot_previous_units() {
   local unit
-  for unit in "$@"; do
-    if systemctl cat "$unit" >/dev/null 2>&1; then
-      systemctl enable "$unit" >/dev/null 2>&1 || true
-      systemctl restart "$unit" >/dev/null 2>&1 || true
-      return 0
+  for unit in "${INSTALL_UNITS[@]}"; do
+    if [[ -L $SYSTEMD_DIR/$unit ]]; then
+      echo "Требуется ручная проверка ссылки или маски systemd: $unit" >&2
+      return 1
+    fi
+    if [[ -f $SYSTEMD_DIR/$unit ]]; then
+      cp -a -- "$SYSTEMD_DIR/$unit" "$PREUPDATE_SYSTEMD_DIR/" || return 1
+      cmp -s -- "$SYSTEMD_DIR/$unit" "$PREUPDATE_SYSTEMD_DIR/$unit" || return 1
     fi
   done
-  return 0
+}
+
+restore_previous_units() {
+  local unit
+  [[ -n $PREUPDATE_SYSTEMD_DIR && -d $PREUPDATE_SYSTEMD_DIR ]] || return 1
+  for unit in "${INSTALL_UNITS[@]}"; do
+    if [[ -f $PREUPDATE_SYSTEMD_DIR/$unit ]]; then
+      cp -a --remove-destination -- "$PREUPDATE_SYSTEMD_DIR/$unit" "$SYSTEMD_DIR/" || return 1
+      cmp -s -- "$PREUPDATE_SYSTEMD_DIR/$unit" "$SYSTEMD_DIR/$unit" || return 1
+    else
+      rm -f -- "$SYSTEMD_DIR/$unit" || return 1
+    fi
+  done
+}
+
+restart_unit_family() {
+  local unit required=$1
+  shift
+  for unit in "$@"; do
+    if systemctl cat "$unit" >/dev/null 2>&1; then
+      systemctl enable "$unit" >/dev/null 2>&1 &&
+        run_with_timeout 60 systemctl restart "$unit" >/dev/null 2>&1 &&
+        systemctl is-active --quiet "$unit"
+      return $?
+    fi
+  done
+  [[ $required == optional ]]
 }
 
 restart_existing_services() {
-  systemctl daemon-reload >/dev/null 2>&1 || true
-  restart_unit_family vpn-service-bot.service fargovpn-bot.service
-  # Web uses systemd socket activation. A rollback/recovery must restore and
-  # Start the socket listener before the service.
-  if systemctl cat vpn-service-web.socket >/dev/null 2>&1; then
-    systemctl enable vpn-service-web.socket >/dev/null 2>&1 || true
-    systemctl stop vpn-service-web.service >/dev/null 2>&1 || true
-    systemctl stop vpn-service-web.socket >/dev/null 2>&1 || true
-    rm -f /run/vpn-service/fargovpn.sock /run/vpn-service/fargovpn.sock.stale 2>/dev/null || true
-    run_with_timeout 10 systemctl start vpn-service-web.socket >/dev/null 2>&1 || true
-    restart_unit_family vpn-service-web.service fargovpn-web.service
-  else
-    restart_unit_family vpn-service-web.service fargovpn-web.service
+  local socket path version body attempt bot_required=1
+  systemctl daemon-reload || return 1
+  # A full installation can be deliberately left without a Telegram token.
+  # Keep the bot mandatory if a legacy config cannot be inspected.
+  if [[ -f $SYSTEMD_DIR/vpn-service-web.service ]]; then
+    bot_required=$(target_python -c 'import config; print("0" if not str(getattr(config, "BOT_TOKEN", None)).strip() else "1")' 2>/dev/null) || bot_required=1
   fi
-  restart_unit_family vpn-service-backup.timer
-  restart_unit_family vpn-service-reminders.timer fargovpn-reminders.timer
+  if [[ $bot_required != 0 ]]; then
+    restart_unit_family required vpn-service-bot.service fargovpn-bot.service || return 1
+  fi
+  if [[ -f $SYSTEMD_DIR/vpn-service-web.service || -f $SYSTEMD_DIR/vpn-service-web.socket ]]; then
+    socket="$SYSTEMD_DIR/vpn-service-web.socket"
+    [[ -f $socket && -f $SYSTEMD_DIR/vpn-service-web.service ]] || return 1
+    path=$(sed -n 's/^ListenStream=//p' "$socket") || return 1
+    [[ $path == /* ]] || return 1
+    version=$(cat "$TARGET/VERSION") || return 1
+    [[ -n $version ]] || return 1
+    restart_unit_family required vpn-service-web.socket || return 1
+    restart_unit_family required vpn-service-web.service || return 1
+    for attempt in {1..15}; do
+      body=$(curl --unix-socket "$path" -fsS --connect-timeout 2 --max-time 3 http://localhost/health 2>/dev/null || true)
+      [[ $body == OK*" v$version" ]] && break
+      sleep 1
+    done
+    [[ $body == OK*" v$version" ]] || return 1
+  else
+    restart_unit_family optional fargovpn-web.socket || return 1
+    restart_unit_family optional fargovpn-web.service || return 1
+  fi
+  restart_unit_family optional vpn-service-nginx-guard.service || return 1
+  restart_unit_family optional vpn-service-backup.timer fargovpn-backup.timer vpn-bot-backup.timer vpn_bot_backup.timer || return 1
+  restart_unit_family optional vpn-service-reminders.timer fargovpn-reminders.timer || return 1
+  [[ $bot_required == 0 ]] || systemctl is-active --quiet vpn-service-bot.service || systemctl is-active --quiet fargovpn-bot.service
+}
+
+save_emergency_database() {
+  # A new bot or panel may already have accepted payments during /health.
+  # Only overwrite PostgreSQL once its current contents have been saved.
+  local dir
+  dir=$(mktemp -d "$BACKUP/failed_update_XXXXXXXX") || return 1
+  chmod 0700 "$dir" || return 1
+  python3 "$PREUPDATE_ROLLBACK_HELPER" snapshot "$dir/current" --app "$TARGET" || return 1
+  [[ -s $dir/current.sql && -s $dir/current.json ]] || return 1
+  EMERGENCY_DATABASE="$dir/current.sql"
 }
 
 # Stop activation sources before processes, then fail closed if a writer survives.
@@ -628,10 +699,13 @@ quiesce_application() {
   local -a units=(
     vpn-service-web.socket fargovpn-web.socket
     vpn-service-backup.timer fargovpn-backup.timer
+    vpn-bot-backup.timer vpn_bot_backup.timer
     vpn-service-reminders.timer fargovpn-reminders.timer
     vpn-service-web.service fargovpn-web.service
     vpn-service-bot.service fargovpn-bot.service
     vpn-service-backup.service fargovpn-backup.service
+    vpn-bot-backup.service vpn_bot_backup.service
+    vpn-service-nginx-guard.service
     vpn-service-reminders.service fargovpn-reminders.service
   )
   instances=$(systemctl list-units --all --plain --no-legend 'vpn-service-broadcast@*.service' 'fargovpn-broadcast@*.service') || return 1
@@ -651,87 +725,71 @@ quiesce_application() {
 }
 
 on_error() {
-  local code=${3:-1}
-  local line=${1:-неизвестно}
-  local command=${2:-неизвестная_команда}
-  local rollback_note=''
-  trap - ERR
-  set +e
-
-  if [[ -n ${PREUPDATE_BACKUP:-} && -f $PREUPDATE_BACKUP \
-        && -n ${TARGET:-} && $TARGET == /* && $TARGET != / && ${#TARGET} -gt 5 ]]; then
-    write_update_status "rolling-back" "Ошибка установки; восстанавливается предыдущая версия" "${VPN_UPDATE_PROGRESS:-50}" "rollback"
-    if ! quiesce_application; then
-      rollback_note=" Откат отменен: не удалось остановить все процессы записи. Снимок: $PREUPDATE_BACKUP"
-      write_update_status "failed" "$rollback_note" "${VPN_UPDATE_PROGRESS:-50}" "failed"
-      echo "$rollback_note" >&2
-      exit "$code"
-    fi
-    rm -rf -- "$TARGET"
-    mkdir -p "$(dirname "$TARGET")"
-    if tar -xzf "$PREUPDATE_BACKUP" -C "$(dirname "$TARGET")"; then
-      if [[ -n ${PREUPDATE_SYSTEMD_DIR:-} && -d $PREUPDATE_SYSTEMD_DIR ]]; then
-        rm -f \
-          /etc/systemd/system/vpn-service-bot.service \
-          /etc/systemd/system/vpn-service-web.service \
-          /etc/systemd/system/vpn-service-web.socket \
-          /etc/systemd/system/vpn-service-backup.service \
-          /etc/systemd/system/vpn-service-backup.timer \
-          /etc/systemd/system/vpn-service-reminders.service \
-          /etc/systemd/system/vpn-service-reminders.timer \
-          /etc/systemd/system/vpn-service-update@.service \
-          /etc/systemd/system/vpn-service-broadcast@.service
-        cp -a "$PREUPDATE_SYSTEMD_DIR"/. /etc/systemd/system/ 2>/dev/null || true
-      fi
-      local database_restored=1
-      if [[ -n ${PREUPDATE_DATABASE:-} ]]; then
-        python3 "$PREUPDATE_ROLLBACK_HELPER" restore "$PREUPDATE_DATABASE" || database_restored=0
-      fi
-      if [[ $database_restored -eq 0 ]]; then
-        rollback_note=" Файлы восстановлены, но откат PostgreSQL не удался; службы оставлены остановленными. Снимок: $PREUPDATE_DATABASE"
+  local line=$1 rollback_note=''
+  if (( RECOVERY_ARMED )); then
+    if (( FILES_TOUCHED )) && [[ -n $PREUPDATE_BACKUP && -f $PREUPDATE_BACKUP &&
+          $TARGET == /* && $TARGET != / && ${#TARGET} -gt 5 && $TARGET == "$OLD" ]]; then
+      write_update_status "rolling-back" "Ошибка установки, восстанавливается предыдущая версия" "${VPN_UPDATE_PROGRESS:-50}" "rollback"
+      if ! quiesce_application; then
+        rollback_note=" Не удалось остановить процессы записи. Снимок: $PREUPDATE_BACKUP"
+      elif (( NEW_WRITERS_ENABLED )) && ! save_emergency_database; then
+        rollback_note=" Не удалось сохранить свежую PostgreSQL. База и файлы не перезаписывались, службы остановлены. Проверьте свежие заявки до повторной выдачи. Снимок до обновления: $PREUPDATE_BACKUP"
+      elif ! tar -tzf "$PREUPDATE_BACKUP" >/dev/null ||
+           ! rm -rf -- "$TARGET" ||
+           ! tar -xzf "$PREUPDATE_BACKUP" -C "$(dirname "$TARGET")"; then
+        rollback_note=" Не удалось вернуть файлы. Снимок: $PREUPDATE_BACKUP"
+      elif ! restore_previous_units; then
+        rollback_note=" Не удалось вернуть файлы systemd. Службы остановлены. Снимок: $PREUPDATE_BACKUP"
+      elif [[ -n $PREUPDATE_DATABASE ]] && ! python3 "$PREUPDATE_ROLLBACK_HELPER" restore "$PREUPDATE_DATABASE"; then
+        rollback_note=" Не удалось вернуть PostgreSQL. Службы остановлены. Снимок: $PREUPDATE_DATABASE"
+      elif ! restart_existing_services; then
+        rollback_note=" Службы прежней версии не прошли проверку. Снимок: $PREUPDATE_BACKUP"
       else
-      restart_existing_services
-      if [[ -f /etc/systemd/system/vpn-service-web.service && ! -f /etc/systemd/system/vpn-service-web.socket ]]; then
-        rollback_note=" Предыдущая версия восстановлена, но критический vpn-service-web.socket отсутствует."
-      elif [[ -f /etc/systemd/system/vpn-service-web.socket ]] && systemctl is-active --quiet vpn-service-web.socket && systemctl is-active --quiet vpn-service-web.service; then
-        rollback_note=" Предыдущая версия и systemd-службы автоматически восстановлены из $PREUPDATE_BACKUP; web socket проверен."
-      else
-        rollback_note=" Предыдущая версия и systemd-службы автоматически восстановлены из $PREUPDATE_BACKUP."
+        rollback_note=" Предыдущая версия и службы восстановлены из $PREUPDATE_BACKUP."
       fi
+    elif (( ! FILES_TOUCHED )) && [[ -n $OLD ]]; then
+      if restart_existing_services; then
+        rollback_note=" Файлы не заменялись. Прежние службы запущены повторно."
+      else
+        rollback_note=" Файлы не заменялись. Не удалось повторно запустить прежние службы."
       fi
     else
-      rollback_note=" Автоматический откат из $PREUPDATE_BACKUP не удался; требуется ручное восстановление."
+      rollback_note=" Для этой установки нет пригодного снимка автоматического отката."
     fi
-  else
-    # Если файлы ещё не заменялись, например не удалось создать резервную копию,
-    # возвращаем неизменённую установку в рабочее состояние, а не оставляем
-    # её службы остановленными.
-    restart_existing_services
-    rollback_note=" Текущие файлы не заменялись; прежние службы запущены повторно."
   fi
-
-  summary_fail "${CURRENT_SUMMARY_PHASE:-failed}" "ошибка на строке $line: $command"
-  write_update_status "failed" "Ошибка на строке $line: $command.$rollback_note" "${VPN_UPDATE_PROGRESS:-50}" "failed"
-  echo "Установка завершилась ошибкой на строке $line: $command.$rollback_note" >&2
+  if [[ -n $EMERGENCY_DATABASE ]]; then
+    rollback_note+=" Аварийный снимок PostgreSQL: $EMERGENCY_DATABASE. Сверьте свежие заявки и выданные сроки до повторной выдачи."
+  fi
+  # The failed command can contain interpolated credentials.
+  summary_fail "${CURRENT_SUMMARY_PHASE:-failed}" "ошибка на строке $line"
+  write_update_status "failed" "Ошибка на строке $line.$rollback_note" "${VPN_UPDATE_PROGRESS:-50}" "failed"
+  echo "Установка завершилась ошибкой на строке $line.$rollback_note" >&2
   print_update_summary || true
+}
+
+# One owner for ordinary failures, explicit exits and signals. Never restore
+# from an ERR trap inherited by a substitution or a pipeline subprocess.
+RECOVERY_ARMED=0
+FILES_TOUCHED=0
+NEW_WRITERS_ENABLED=0
+EMERGENCY_DATABASE=""
+finish_install() {
+  local code=$1 line=$2
+  trap - ERR EXIT
+  trap '' INT TERM HUP
+  set +e
+  if (( code != 0 )); then
+    on_error "${FAILURE_LINE:-$line}"
+  fi
+  cleanup
   exit "$code"
 }
 
-on_signal() {
-  local signal=${1:-TERM}
-  local code=143
-  [[ "$signal" == "INT" ]] && code=130
-  [[ "$signal" == "HUP" ]] && code=129
-  trap - "$signal"
-  echo "Получен сигнал $signal; обновление прерывается безопасно с кодом $code." >&2
-  on_error "signal:$signal" "signal $signal" "$code"
-}
-
-trap cleanup EXIT
-trap 'on_error "$LINENO" "$BASH_COMMAND" "$?"' ERR
-trap 'on_signal INT' INT
-trap 'on_signal TERM' TERM
-trap 'on_signal HUP' HUP
+trap 'finish_install "$?" "$LINENO"' EXIT
+trap 'FAILURE_LINE=$LINENO' ERR
+trap 'FAILURE_LINE=SIGINT; exit 130' INT
+trap 'FAILURE_LINE=SIGTERM; exit 143' TERM
+trap 'FAILURE_LINE=SIGHUP; exit 129' HUP
 
 ask() {
   local name=$1 prompt=$2 default=${3:-} secret=${4:-no} value=''
@@ -850,7 +908,10 @@ import pathlib, sys
 p=pathlib.Path(sys.argv[1])
 try:
     compile(p.read_text(encoding="utf-8"), str(p), "exec")
-except Exception:
+except Exception as error:
+    # SyntaxError.__str__ and traceback can include the source line.
+    line = getattr(error, "lineno", None) or "?"
+    print(f"config.py: {type(error).__name__}, строка {line}", file=sys.stderr)
     raise SystemExit(1)
 PYCV
 }
@@ -882,9 +943,30 @@ for name, value in values.items():
     else:
         base = base.rstrip() + "\n" + rendered + "\n"
 destination.parent.mkdir(parents=True, exist_ok=True)
+try:
+    compile(base, str(destination), "exec")
+except SyntaxError as exc:
+    raise SystemExit(f"config.py: {type(exc).__name__}, строка {exc.lineno}") from None
 destination.write_text(base.rstrip() + "\n", encoding="utf-8")
-compile(base, str(destination), "exec")
 PYREC
+}
+
+fresh_install_available() {
+  local occupied unit
+  # A new installation has no OLD snapshot. In particular do not rsync
+  # --delete into an occupied destination or replace another active profile.
+  [[ ! -L $TARGET && ( ! -e $TARGET || -d $TARGET ) ]] || return 1
+  if [[ -d $TARGET ]]; then
+    occupied=$(find "$TARGET" -mindepth 1 -maxdepth 1 -printf x -quit) || return 1
+    [[ -z $occupied ]] || return 1
+  fi
+  for unit in vpn-service-bot.service vpn-service-web.service vpn-service-web.socket \
+              fargovpn-bot.service fargovpn-web.service fargovpn-web.socket; do
+    if [[ -e $SYSTEMD_DIR/$unit || -L $SYSTEMD_DIR/$unit ]] || systemctl is-active --quiet "$unit"; then
+      return 1
+    fi
+  done
+  return 0
 }
 
 find_old() {
@@ -925,6 +1007,9 @@ else
 EOF_MENU
   read_reply 'Выберите вариант: ' MODE
   [[ $MODE =~ ^[123]$ ]] || { echo 'Некорректный выбор.' >&2; exit 1; }
+  if [[ $MODE == 1 ]] && ! fresh_install_available; then
+    abort_install "Целевой каталог или службы FargoVPN уже заняты. Для существующей установки выберите пункт 2 — обновление."
+  fi
   if [[ $MODE == 2 ]]; then
     log_step "Поиск существующей установки FargoVPN"
     mapfile -t LIST < <(find_old)
@@ -1057,25 +1142,18 @@ chmod 700 /var/lib/vpn-service/updates /var/lib/vpn-service/broadcasts /var/cach
 
 VPN_UPDATE_PROGRESS=60
 log_step "Подготовка установки и резервное копирование"
+TMP=$(mktemp -d)
+PREUPDATE_SYSTEMD_DIR="$TMP/systemd"
+mkdir -p "$PREUPDATE_SYSTEMD_DIR"
+snapshot_previous_units
 summary_running stop-services "Останавливаются службы перед безопасной заменой файлов"
 write_update_status "installing" "Останавливаются службы перед безопасной заменой файлов" "$VPN_UPDATE_PROGRESS" "stop-services"
+RECOVERY_ARMED=1
 quiesce_application
 VPN_UPDATE_PROGRESS=62
 write_update_status "installing" "Службы остановлены; подготавливается резервная копия" "$VPN_UPDATE_PROGRESS" "stop-services"
 summary_ok stop-services "Службы освобождены для замены файлов"
 
-TMP=$(mktemp -d)
-PREUPDATE_SYSTEMD_DIR="$TMP/systemd"
-mkdir -p "$PREUPDATE_SYSTEMD_DIR"
-for unit_file in \
-  vpn-service-bot.service vpn-service-web.service vpn-service-web.socket \
-  vpn-service-backup.service vpn-service-backup.timer \
-  vpn-service-reminders.service vpn-service-reminders.timer \
-  fargovpn-bot.service fargovpn-web.service \
-  fargovpn-backup.service fargovpn-backup.timer \
-  fargovpn-reminders.service fargovpn-reminders.timer; do
-  [[ ! -f /etc/systemd/system/$unit_file ]] || cp -a "/etc/systemd/system/$unit_file" "$PREUPDATE_SYSTEMD_DIR/"
-done
 VPN_UPDATE_PROGRESS=64
 summary_running backup "Создаётся резервная копия текущей установки"
 write_update_status "installing" "Создаётся резервная копия текущей установки" "$VPN_UPDATE_PROGRESS" "backup"
@@ -1084,6 +1162,7 @@ if [[ -n $OLD ]]; then
   # Keep the current helper outside TARGET: self-updates may replace SRC too.
   PREUPDATE_ROLLBACK_HELPER="$TMP/postgresql_rollback.py"
   install -m 0600 "$SRC/postgresql_rollback.py" "$PREUPDATE_ROLLBACK_HELPER"
+  install -m 0600 "$SRC/pg_cli.py" "$TMP/pg_cli.py"
   database_snapshot="$BACKUP/pre_update_${stamp}.postgresql"
   python3 "$PREUPDATE_ROLLBACK_HELPER" snapshot "$database_snapshot" --app "$OLD"
   PREUPDATE_DATABASE="$database_snapshot"
@@ -1158,6 +1237,7 @@ VPN_UPDATE_PROGRESS=73
 summary_running files "Синхронизация исходников в $TARGET"
 write_update_status "installing" "Файлы новой версии копируются в целевой каталог" "$VPN_UPDATE_PROGRESS" "files"
 
+FILES_TOUCHED=1
 mkdir -p "$TARGET"
 if [[ "$(realpath -m "$SRC")" != "$(realpath -m "$TARGET")" ]]; then
   rsync -a \
@@ -1267,7 +1347,10 @@ for name, value in values.items():
     line = f"{name} = {value!r}"
     pattern = rf"(?m)^{re.escape(name)}\s*=.*$"
     text = re.sub(pattern, line, text) if re.search(pattern, text) else text.rstrip() + "\n" + line + "\n"
-compile(text, str(path), "exec")
+try:
+    compile(text, str(path), "exec")
+except SyntaxError as exc:
+    raise SystemExit(f"config.py: {type(exc).__name__}, строка {exc.lineno}") from None
 path.write_text(text, encoding="utf-8")
 PY_RECOVERY_BOOTSTRAP
     mkdir -p "$TARGET/data"
@@ -1309,7 +1392,9 @@ PY
   read_reply 'Владелец GitHub-репозитория (Enter — настроить позже): ' GITHUB_OWNER
   read_reply 'Имя GitHub-репозитория [FargoVPN]: ' GITHUB_REPO; GITHUB_REPO=${GITHUB_REPO:-FargoVPN}
   GITHUB_TOKEN=''
-  if [[ -f "$TARGET/scripts/setup_postgresql.sh" ]]; then
+  if [[ -n ${FARGOVPN_DATABASE_URL:-${DATABASE_URL:-}} ]]; then
+    DATABASE_URL="${FARGOVPN_DATABASE_URL:-$DATABASE_URL}"
+  elif [[ -f "$TARGET/scripts/setup_postgresql.sh" ]]; then
     chmod +x "$TARGET/scripts/setup_postgresql.sh"
     log_step "Подготавливается локальный PostgreSQL"
     DATABASE_URL="$(
@@ -1383,7 +1468,10 @@ values = {
     "PUSH_VAPID_PUBLIC_KEY": "", "PUSH_TTL_SECONDS": 3600, "PUSH_MAX_SUBSCRIPTIONS_PER_USER": 8, "PUSH_TEST_ENABLED": True,
 }
 content = "import aiohttp\n" + "\n".join(f"{k} = {v!r}" for k,v in values.items()) + "\n"
-compile(content, str(target / "config.py"), "exec")
+try:
+    compile(content, str(target / "config.py"), "exec")
+except SyntaxError as exc:
+    raise SystemExit(f"config.py: {type(exc).__name__}, строка {exc.lineno}") from None
 target.joinpath("data").mkdir(parents=True, exist_ok=True)
 target.joinpath("config.py").write_text(content, encoding="utf-8")
 PY
@@ -1393,7 +1481,7 @@ fi
 # On upgrade paths the initial-config block may be skipped, so DATABASE_URL
 # is not guaranteed to exist in the shell environment. With `set -u`, initialize
 # it before export; the Python block will fall back to config.py when empty.
-DATABASE_URL="${DATABASE_URL:-}"
+DATABASE_URL="${FARGOVPN_DATABASE_URL:-${DATABASE_URL:-}}"
 summary_running database "Определяется текущая БД и выполняется только необходимая миграция"
 FARGOVPN_SKIP_LEGACY_SQLITE_MIGRATION=0
 if [[ "$MODE" == "3" && "$RESTORE_MODE" == "full" ]]; then
@@ -1406,6 +1494,7 @@ export FARGOVPN_DATABASE_URL="$DATABASE_URL"
 "$TARGET/.venv/bin/python" <<'PY'
 from pathlib import Path
 import ast, hashlib, os, re, secrets, sys, shutil, subprocess
+from urllib.parse import urlsplit
 path = Path(os.environ["TARGET"]) / "config.py"
 text = path.read_text(encoding="utf-8")
 
@@ -1413,7 +1502,7 @@ def set_value(name, value):
     global text
     line = f"{name} = {value!r}"
     pattern = rf"(?m)^{re.escape(name)}\s*=.*$"
-    text = re.sub(pattern, line, text) if re.search(pattern, text) else text.rstrip() + "\n" + line + "\n"
+    text = re.sub(pattern, lambda _: line, text) if re.search(pattern, text) else text.rstrip() + "\n" + line + "\n"
 
 def ensure(name, value):
     if not re.search(rf"(?m)^{re.escape(name)}\s*=", text):
@@ -1422,15 +1511,30 @@ def ensure(name, value):
 def literal(name, default=None):
     try:
         tree = ast.parse(text)
-        for node in tree.body:
+        for node in reversed(tree.body):
             if isinstance(node, ast.Assign) and any(isinstance(target, ast.Name) and target.id == name for target in node.targets):
                 return ast.literal_eval(node.value)
     except Exception:
         return default
     return default
 
+def configured_postgres_url():
+    # Keep migration, rollback snapshot and app/db.py on the same database.
+    return configured_dsn_from_text(text)
+
+def postgres_driver_url(dsn):
+    return re.sub(r"^postgresql\+psycopg2?://", "postgresql://", dsn)
+
+def run_migration(command, dsn):
+    child_env = {key: value for key, value in os.environ.items()
+                 if key not in {"FARGOVPN_DATABASE_URL", "DATABASE_URL"}}
+    return subprocess.run(command, cwd=os.environ["TARGET"], env=child_env, input=dsn, encoding="utf-8")
+
+sys.path.insert(0, str(path.parent))
+from postgresql_rollback import configured_dsn_from_text
+
 set_value("DB_PATH", str(Path(os.environ["TARGET"]) / "data/vpn_bot.db"))
-if not literal("DATABASE_URL", ""):
+if not configured_postgres_url():
     pg_setup = Path(os.environ["TARGET"]) / "scripts" / "setup_postgresql.sh"
     if pg_setup.is_file() and pg_setup.stat().st_mode & 0o111:
         import subprocess
@@ -1464,7 +1568,7 @@ def write_pg_state(status: str, dsn: str, **extra):
     payload = {
         "backend": "postgresql",
         "status": status,
-        "database": dsn.rsplit("/", 1)[-1] if dsn else "",
+        "database": urlsplit(dsn).path.lstrip("/") if dsn else "",
         "updated_at": datetime.now().isoformat(timespec="seconds"),
         **extra,
     }
@@ -1479,7 +1583,7 @@ def probe_configured_postgresql(dsn: str):
         return False, 0, 0
     try:
         import psycopg
-        raw_dsn = dsn.replace("+psycopg", "")
+        raw_dsn = postgres_driver_url(dsn)
         with psycopg.connect(raw_dsn, connect_timeout=5) as conn:
             with conn.cursor() as cur:
                 cur.execute("SELECT count(*) FROM information_schema.tables WHERE table_schema='public' AND table_type='BASE TABLE'")
@@ -1495,11 +1599,13 @@ def probe_configured_postgresql(dsn: str):
                         total_rows += int(cur.fetchone()[0] or 0)
                 return True, table_count, total_rows
     except Exception as exc:
-        print(f"ℹ Existing PostgreSQL DSN is not reachable yet: {exc}", file=sys.stderr)
+        print(f"PostgreSQL недоступен ({type(exc).__name__})", file=sys.stderr)
         return False, 0, 0
 
-configured_dsn = str(literal("DATABASE_URL", "") or "").strip()
+configured_dsn = configured_postgres_url()
 pg_reachable, pg_tables, pg_rows = probe_configured_postgresql(configured_dsn)
+if configured_dsn and not pg_reachable:
+    raise SystemExit("Не удалось проверить заданную PostgreSQL. Создание другой базы отменено.")
 
 if configured_dsn.startswith("postgresql") and pg_reachable and pg_tables > 0:
     # A reachable, non-empty PostgreSQL database is live application state.
@@ -1540,7 +1646,7 @@ elif configured_dsn.startswith("postgresql") and pg_reachable and pg_tables == 0
             raise SystemExit("Обнаружена пустая PostgreSQL, но legacy SQLite база для миграции не найдена.")
         try:
             import psycopg
-            with psycopg.connect(dsn.replace("+psycopg", ""), connect_timeout=5) as conn:
+            with psycopg.connect(postgres_driver_url(dsn), connect_timeout=5) as conn:
                 with conn.cursor() as cur:
                     cur.execute("SELECT count(*) FROM information_schema.tables WHERE table_schema='public' AND table_type='BASE TABLE'")
                     existing_tables = int(cur.fetchone()[0] or 0)
@@ -1549,7 +1655,7 @@ elif configured_dsn.startswith("postgresql") and pg_reachable and pg_tables == 0
         except SystemExit:
             raise
         except Exception as exc:
-            raise SystemExit(f"PostgreSQL недоступен перед миграцией: {exc}") from exc
+            raise SystemExit(f"PostgreSQL недоступен перед миграцией ({type(exc).__name__})") from None
         manifest = Path(os.environ["TARGET"]) / "data" / "migration_manifest.json"
         report = Path(os.environ["TARGET"]) / "data" / "migration_report.json"
         migration_tool = Path(os.environ["TARGET"]) / "migration_tool.py"
@@ -1559,8 +1665,8 @@ elif configured_dsn.startswith("postgresql") and pg_reachable and pg_tables == 0
         durable_report = durable_root / f"migration_report_{stamp}.json"
         durable_manifest = durable_root / f"migration_manifest_{stamp}.json"
         source_sha = hashlib.sha256(source_db.read_bytes()).hexdigest()
-        command = [sys.executable, str(migration_tool), "--sqlite", str(source_db), "--dsn", dsn, "--manifest", str(manifest), "--report", str(report), "--failure-report", str(durable_report), "--reset-target"]
-        result = subprocess.run(command, cwd=os.environ["TARGET"], text=True)
+        command = [sys.executable, str(migration_tool), "--sqlite", str(source_db), "--dsn-stdin", "--manifest", str(manifest), "--report", str(report), "--failure-report", str(durable_report), "--reset-target"]
+        result = run_migration(command, dsn)
         if manifest.is_file():
             try: shutil.copy2(manifest, durable_manifest)
             except Exception: pass
@@ -1608,7 +1714,7 @@ else:
         )
         if not dsn:
             raise SystemExit("setup_postgresql.sh не вернул DATABASE_URL.")
-        print(f"POSTGRES_DSN_PREPARED={dsn.split('@')[-1]}")
+        print("POSTGRES_DSN_PREPARED=1")
 
     set_value("DATABASE_URL", dsn)
     os.environ["FARGOVPN_DATABASE_URL"] = dsn
@@ -1631,7 +1737,7 @@ else:
         # non-empty DB is already application state and must be preserved.
         try:
             import psycopg
-            with psycopg.connect(dsn.replace("+psycopg", ""), connect_timeout=5) as conn:
+            with psycopg.connect(postgres_driver_url(dsn), connect_timeout=5) as conn:
                 with conn.cursor() as cur:
                     cur.execute("SELECT count(*) FROM information_schema.tables WHERE table_schema='public' AND table_type='BASE TABLE'")
                     existing_tables = int(cur.fetchone()[0] or 0)
@@ -1643,7 +1749,7 @@ else:
         except SystemExit:
             raise
         except Exception as exc:
-            raise SystemExit(f"PostgreSQL недоступен перед миграцией: {exc}") from exc
+            raise SystemExit(f"PostgreSQL недоступен перед миграцией ({type(exc).__name__})") from None
 
         import subprocess
         manifest = Path(os.environ["TARGET"]) / "data" / "migration_manifest.json"
@@ -1662,13 +1768,13 @@ else:
         command = [
             sys.executable, str(migration_tool),
             "--sqlite", str(source_db),
-            "--dsn", dsn,
+            "--dsn-stdin",
             "--manifest", str(manifest),
             "--report", str(report),
             "--failure-report", str(durable_report),
             "--reset-target",
         ]
-        result = subprocess.run(command, cwd=os.environ["TARGET"], text=True)
+        result = run_migration(command, dsn)
         if manifest.is_file():
             try:
                 import shutil
@@ -1876,14 +1982,12 @@ if literal("UPDATE_IS_PUBLISHER", None) is None:
         "UPDATE_IS_PUBLISHER",
         os.environ["PROFILE"] == "full",
     )
-path.write_text(text, encoding="utf-8")
-# Never continue with a corrupted config.py.
-compile_source = path.read_text(encoding="utf-8")
+# Validate before replacing the config. Never log the exception's source text.
 try:
-    compile(compile_source, str(path), "exec")
+    compile(text, str(path), "exec")
 except SyntaxError as exc:
-    first_lines = "\n".join(compile_source.splitlines()[:12])
-    raise SystemExit(f"Сгенерированный config.py не является корректным Python ({exc}).\nПервые строки файла:\n{first_lines}")
+    raise SystemExit(f"config.py: {type(exc).__name__}, строка {exc.lineno}") from None
+path.write_text(text, encoding="utf-8")
 PY
 summary_ok database "PostgreSQL определён; повторная SQLite→PostgreSQL миграция пропущена при существующей live-БД или выполнена один раз"
 
@@ -1951,7 +2055,6 @@ fi
 
 if ! config_is_valid "$TARGET/config.py"; then
   echo "КРИТИЧЕСКАЯ ОШИБКА: итоговый config.py не является корректным Python." >&2
-  sed -n '1,24p' "$TARGET/config.py" >&2 || true
   exit 1
 fi
 chmod 600 "$TARGET/config.py"
@@ -2275,6 +2378,7 @@ run_with_timeout 15 systemctl enable vpn-service-bot.service vpn-service-backup.
 # stopped unit. Start the bot explicitly when a token is configured; with an
 # empty token run_bot.sh exits cleanly and the installation remains usable.
 BOT_READY_FOR_RESTART=$(target_python -c 'import config; print("1" if str(getattr(config, "BOT_TOKEN", "")).strip() else "0")')
+NEW_WRITERS_ENABLED=1
 if [[ "$BOT_READY_FOR_RESTART" == "1" ]]; then
   if ! run_with_timeout 30 systemctl restart vpn-service-bot.service; then
     summary_unit vpn-service-bot.service 'Telegram-бот' >&2
@@ -2508,5 +2612,6 @@ fi
 
 summary_ok health "Финальный health-check завершён; версия $VERSION активна"
 write_update_status "completed" "$STATUS_DETAIL" "100" "complete"
+RECOVERY_ARMED=0
 print_update_summary
 echo "Установка/обновление завершено: версия $VERSION"

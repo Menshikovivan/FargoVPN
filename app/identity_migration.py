@@ -76,21 +76,9 @@ def _db_path(db_path: str | Path | None = None) -> str:
     return str(db_path or config.DB_PATH)
 
 
-@contextmanager
-def _connect(db_path: str | Path | None = None) -> Iterator[sqlite3.Connection]:
-    path = Path(_db_path(db_path))
-    path.parent.mkdir(parents=True, exist_ok=True)
-    connection = database_adapter.connect(str(path), timeout=30)
-    connection.row_factory = sqlite3.Row
-    connection.execute("PRAGMA busy_timeout=30000")
-    try:
-        yield connection
-        connection.commit()
-    except Exception:
-        connection.rollback()
-        raise
-    finally:
-        connection.close()
+def _connect(db_path: str | Path | None = None):
+    from db_transaction import transaction
+    return transaction(database_adapter, _db_path(db_path), timeout=30)
 
 
 def _safe_archive_name(name: str) -> str:

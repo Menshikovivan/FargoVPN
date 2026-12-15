@@ -108,11 +108,16 @@ def record_quoted_receipt_sync(
         owner = int(terms["billing_tg_id"])
         connection.execute("SELECT pg_advisory_xact_lock(493, hashtext(?))", (str(owner),))
         existing = connection.execute(
-            """SELECT id,status,tg_id,payer_tg_id FROM payments
-               WHERE purchase_token=? OR (tg_id=? AND telegram_file_id=?) ORDER BY id LIMIT 1""",
-            (purchase_token, owner, file_id),
+            """SELECT id,status,tg_id,payer_tg_id,telegram_file_id FROM payments
+               WHERE purchase_token=? OR (tg_id=? AND telegram_file_id=?) ORDER BY CASE WHEN purchase_token=? THEN 0 ELSE 1 END,id LIMIT 1""",
+            (purchase_token, owner, file_id, purchase_token),
         ).fetchone()
         if existing:
+            if int(existing[3] or existing[2]) == int(payer_id) and existing[4] != file_id:
+                return int(existing[0]), False, (
+                    f"В заявке №{existing[0]} уже есть другой чек. Новый файл не добавлен. "
+                    "Отправьте уточнение в поддержку с номером заявки. Повторно платить не нужно."
+                )
             note = ""
             if existing[1] == "declined":
                 if int(existing[3] or existing[2]) == int(payer_id):

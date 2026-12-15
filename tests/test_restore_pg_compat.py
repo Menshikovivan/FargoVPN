@@ -30,11 +30,11 @@ with tempfile.TemporaryDirectory() as directory:
         assert 'ON_ERROR_STOP=1' in command
         assert Path(command[-1]).read_bytes().count(b'SET transaction_timeout = 0;') == 1
         raise subprocess.CalledProcessError(3, command, stderr='deliberate SQL error')
-    with patch.object(m.shutil, 'which', return_value='/usr/bin/psql'), patch.object(m, 'dsn_password_and_cli', return_value=('postgresql://localhost/test', {})), patch.object(m.subprocess, 'run', side_effect=run):
+    with patch.object(m.shutil, 'which', return_value='/usr/bin/psql'), patch.object(m.subprocess, 'run', side_effect=run):
         try:
-            m._restore_trusted_schema(dump, 'mock')
+            m._restore_trusted_schema(dump, 'postgresql://fixture@localhost/test')
         except RuntimeError as exc:
-            assert 'deliberate SQL error' in str(exc)
+            assert 'psql' in str(exc) and 'deliberate SQL error' not in str(exc)
         else:
             raise AssertionError('SQL errors must still abort restoration')
 print('Version compatibility, data preservation, source preservation, SQL error handling: PASS')

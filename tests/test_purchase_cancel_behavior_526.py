@@ -29,7 +29,7 @@ def test_only_current_purchase_cancel_clears_receipt_wait():
     async def run_in_thread(function, *args):
         return function(*args)
 
-    env = {'secrets': secrets, 'safe_callback_answer': acknowledge,
+    env = {'payment_help_markup': lambda: 'support-and-home', 'secrets': secrets, 'safe_callback_answer': acknowledge,
            'asyncio': SimpleNamespace(to_thread=run_in_thread),
            'config': SimpleNamespace(DB_PATH='test'),
            'get_purchase_quote_sync': lambda *_: dict(quote),
@@ -46,16 +46,18 @@ def test_only_current_purchase_cancel_clears_receipt_wait():
             self.cleared += 1
 
     class Message:
-        async def answer(self, text):
-            self.text = text
+        async def answer(self, text, reply_markup=None):
+            self.text, self.actions = text, reply_markup
 
     async def exercise():
         state = State()
         for data in ('purchase:cancel', 'purchase:cancel:old-session'):
             await env['cancel_receipt_wait'](SimpleNamespace(data=data, message=Message(), from_user=SimpleNamespace(id=101)), state)
             assert state.cleared == 0
-        await env['cancel_receipt_wait'](SimpleNamespace(data='purchase:cancel:new-session', message=Message(), from_user=SimpleNamespace(id=101)), state)
+        message = Message()
+        await env['cancel_receipt_wait'](SimpleNamespace(data='purchase:cancel:new-session', message=message, from_user=SimpleNamespace(id=101)), state)
         assert state.cleared == 1 and not quote
+        assert message.actions == 'support-and-home'
         quote['cancel_token'] = 'new-session'
         completed = State(status=None)
         await env['cancel_receipt_wait'](SimpleNamespace(data='purchase:cancel:new-session', message=Message(), from_user=SimpleNamespace(id=101)), completed)

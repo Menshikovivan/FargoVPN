@@ -54,6 +54,9 @@ from itsdangerous import TimestampSigner
 from fastapi.testclient import TestClient
 import psutil
 
+if sys.platform == "win32":
+    import types
+    sys.modules["fcntl"] = types.ModuleType("fcntl")  # no file locks in this HTML-only test
 spec = importlib.util.spec_from_file_location('config', Path(sys.argv[1]) / 'config.example.py')
 config = importlib.util.module_from_spec(spec)
 sys.modules['config'] = config
@@ -86,7 +89,7 @@ for name, suffix in [('compact', ''), ('full', '?all_actions=1')]:
     Path(name+'.html').write_bytes(reply.content)
 '''
     env = dict(os.environ, PYTHONPATH=os.pathsep.join((str(APP), os.getenv("PYTHONPATH", ""))))
-    subprocess.run([sys.executable, "-c", script, str(APP)], env=env, cwd=folder, check=True)
+    subprocess.run([sys.executable, "-B", "-X", "utf8", "-c", script, str(APP)], env=env, cwd=folder, check=True)
     return [(folder / (name + ".html")).read_text(encoding="utf-8") for name in ("compact", "full")]
 
 
