@@ -716,7 +716,7 @@
     pollVisible(refresh, 15000);
   }
 
-  const PANEL_BUILD_VERSION = '5.3.16';
+  const PANEL_BUILD_VERSION = '5.3.17';
 
   function enforceClientVersion() {
     const meta = document.querySelector('meta[name="fargovpn-app-version"]');

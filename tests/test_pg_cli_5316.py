@@ -15,6 +15,15 @@ MARKER = "FixtureMarker5316"
 URI = f"postgresql+psycopg://qa:{MARKER}%3Ax%5Cy%40z@[::1]:5433/demo?sslmode=verify-full&sslrootcert=%2Ftrusted%2Fca.pem"
 
 
+@pytest.mark.parametrize("suffix", ["", "?"])
+def test_queryless_uri_does_not_require_a_dummy_option(suffix):
+    dsn = "postgresql://fixture@localhost/test" + suffix
+    assert connection_options(dsn) == {"user": "fixture", "host": "localhost", "dbname": "test"}
+    with postgres_cli(dsn) as (safe, env):
+        assert conninfo_to_dict(safe) == connection_options(dsn)
+        assert not Path(env["PGPASSFILE"]).read_bytes()
+
+
 @pytest.mark.parametrize("outcome", ["success", "failure", "timeout"])
 def test_credentials_are_short_lived_and_never_reported(monkeypatch, outcome):
     for key in ("PGPASSWORD", "PGPASSFILE", "PGSERVICE", "PGOPTIONS", "DATABASE_URL", "FARGOVPN_DATABASE_URL",
@@ -70,6 +79,7 @@ def test_socket_and_keyword_dsn(dsn):
     f"postgresql://qa:{MARKER}%0Abad@localhost/demo",
     f"postgresql://qa:{MARKER}@localhost:bad/demo",
     f"postgresql://qa:{MARKER}@localhost/demo?sslmode=require&sslmode=disable",
+    f"postgresql://qa:{MARKER}@localhost/demo?sslmode",
     f"bad={MARKER}",
 ])
 def test_bad_inputs_do_not_reach_subprocess_or_diagnostics(dsn, monkeypatch):

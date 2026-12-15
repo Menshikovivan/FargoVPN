@@ -34,10 +34,12 @@ def connection_options(dsn: str) -> dict[str, str]:
             fields = {"user": url.username, "password": url.password, "host": url.hostname,
                       "port": str(url.port) if url.port is not None else None, "dbname": url.path[1:] or None}
             values = {k: unquote(v, errors="strict") for k, v in fields.items() if v is not None}
-            for key, value in parse_qsl(url.query, strict_parsing=True, keep_blank_values=True, errors="strict"):
-                if key not in _OPTIONS or key in values:
-                    raise ValueError
-                values[key] = value
+            # Python 3.10 treats an empty query as a bad field in strict mode.
+            if url.query:
+                for key, value in parse_qsl(url.query, strict_parsing=True, keep_blank_values=True, errors="strict"):
+                    if key not in _OPTIONS or key in values:
+                        raise ValueError
+                    values[key] = value
         else:
             # 3x-ui also supports libpq keyword DSNs. Use libpq's own quoting rules.
             from psycopg.conninfo import conninfo_to_dict

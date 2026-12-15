@@ -180,9 +180,27 @@ def test_logs_page_does_not_read_journal_synchronously_on_initial_render_511():
 
 @pytest.mark.skipif(sync_playwright is None, reason="Playwright is not installed")
 def test_real_browser_github_authorization_button_is_ajax_and_visible_511():
-    html = """<!doctype html><meta name='fargovpn-csrf-token' content='csrf'><body>
-    <form id='github-test-form' action='/updates/github/test'><button id='github-test-button' type='submit'>Проверить авторизацию GitHub</button><span id='github-test-status'></span></form>
-    <script>window.panelToast=(m)=>window.__toast=m;window.fetch=(url,opts)=>{window.__auth={url:String(url),method:opts.method};return Promise.resolve({ok:true,status:200,json:async()=>({ok:true,login:'admin',repository:'Menshikovivan/FargoVPN',detail:'GitHub авторизация подтверждена'})});};</script>
+    html = """<!doctype html><base href="https://panel.example.test/">
+    <meta name="fargovpn-csrf-token" content="csrf"><body>
+    <form id="github-test-form" method="post" action="/updates/github/test">
+        <button id="github-test-button" type="submit">Проверить авторизацию GitHub</button>
+        <span id="github-test-status"></span>
+    </form>
+    <script>
+    window.panelToast = message => window.__toast = message;
+    window.__requests = [];
+    window.fetch = async (url, opts = {}) => {
+        const path = new URL(url, document.baseURI).pathname;
+        window.__requests.push({path, method: opts.method || 'GET',
+            csrf: new Headers(opts.headers).get('X-CSRF-Token')});
+        if (path === '/api/updates/status')
+            return {ok: true, status: 200, json: async () => ({state: 'idle'})};
+        if (path !== '/updates/github/test') throw new Error('Unexpected request: ' + path);
+        return {ok: true, status: 200, json: async () => ({
+            ok: true, login: 'admin', repository: 'Menshikovivan/FargoVPN'
+        })};
+    };
+    </script>
     <script>""" + _updates_script() + """</script></body>"""
     # The updates script also includes other page handlers; provide the minimal
     # DOM they expect so the authorization handler can run independently.
@@ -195,7 +213,15 @@ def test_real_browser_github_authorization_button_is_ajax_and_visible_511():
         page.locator('#github-test-button').click()
         page.wait_for_function("document.getElementById('github-test-status').textContent.includes('admin')", timeout=3000)
         assert page.locator('#github-test-button').is_enabled()
-        assert page.evaluate('window.__auth.method') == 'POST'
+        # A status poll may arrive between the click and the assertions.
+        page.wait_for_function("""() => {
+            const auth = window.__requests.findIndex(r => r.path === '/updates/github/test');
+            return auth >= 0 && window.__requests.slice(auth + 1).some(
+                r => r.path === '/api/updates/status' && r.method === 'GET');
+        }""", timeout=9000)
+        assert page.evaluate("window.__requests.filter(r => r.path === '/updates/github/test')") == [
+            {"path": "/updates/github/test", "method": "POST", "csrf": "csrf"},
+        ]
         assert page.locator('#github-test-form').get_attribute('action') == '/updates/github/test'
         assert not errors
         browser.close()
