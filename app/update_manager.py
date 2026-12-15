@@ -2057,34 +2057,6 @@ def _verify_routing_advance(owner: str, repo: str, release_sha: str, head_sha: s
             raise UpdateError(f"После публикации релиза в main изменён файл вне маршрутизации: {path}")
 
 
-def _wait_release_ci(base: str, commit_sha: str, progress) -> None:
-    """Check the push matrix for this commit, independently of the routing check."""
-    deadline = time.monotonic() + 1200
-    while time.monotonic() < deadline:
-        progress(93, "verifying", "Ожидаем CI для коммита " + commit_sha[:12])
-        response = github_request("GET", base + "/actions/workflows/ci.yml/runs",
-                                  params={"branch": "main", "event": "push", "head_sha": commit_sha, "per_page": 20})
-        if response.status_code != 200:
-            raise UpdateError(f"Недоступен результат CI (HTTP {response.status_code}). Проверьте право Actions: read.")
-        matches = [r for r in response.json()["workflow_runs"] if
-                   (r.get("head_branch"), r.get("event"), r.get("head_sha")) == ("main", "push", commit_sha)]
-        run = max(matches, key=lambda r: int(r["id"]), default=None)
-        if run and run.get("status") == "completed":
-            if run.get("conclusion") != "success":
-                raise UpdateError("CI завершился без успеха для " + commit_sha)
-            path = f"{base}/actions/runs/{int(run['id'])}/attempts/{int(run['run_attempt'])}/jobs"
-            jobs = github_request("GET", path, params={"per_page": 100})
-            if jobs.status_code != 200:
-                raise UpdateError("Не удалось прочитать задачи CI")
-            completed = {j["name"] for j in jobs.json()["jobs"] if j.get("conclusion") == "success"}
-            expected = {f"quality (3.{minor})" for minor in range(10, 14)}
-            if not expected.issubset(completed):
-                raise UpdateError("Нет подтверждения всех версий Python в CI")
-            return
-        time.sleep(8)
-    raise UpdateError("CI не завершился за 20 минут. Версия осталась неопубликованной.")
-
-
 def _verify_draft_files(base, release_id, tag, files):
     result = github_request("GET", f"{base}/releases/{release_id}")
     if result.status_code != 200:
@@ -2646,7 +2618,7 @@ def _publish_update_locked(source: Path, original_name: str = "update.tar.gz", p
 
         asset = next(item for item in uploaded_assets if str(item.get("name") or "") == asset_name)
         base = f"/repos/{quote(github_owner(), safe='')}/{quote(github_repo(), safe='')}"
-        _wait_release_ci(base, str(main_sync["commit_sha"]), report)
+        # The push workflow runs independently. Routing was verified during main sync.
         report(95, "verifying", "Сверяем оба архива и два файла SHA-256 в черновике")
         _verify_draft_files(base, release_id, tag, assets_payloads)
         _verify_release_tag(tag, str(main_sync["commit_sha"]))

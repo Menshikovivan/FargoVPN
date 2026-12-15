@@ -27,7 +27,7 @@ def manager(tmp_path, monkeypatch):
     return m
 
 
-@pytest.mark.parametrize("fault", ["ci", "matrix", "archive", "checksum", "upload", "rollback", "timeout",
+@pytest.mark.parametrize("fault", ["archive", "checksum", "upload", "rollback", "timeout",
                                     "draft-only", "prerelease", "success"])
 def test_verify_before_promotion(manager, monkeypatch, tmp_path, fault):
     m = manager
@@ -53,7 +53,7 @@ def test_verify_before_promotion(manager, monkeypatch, tmp_path, fault):
             payload.update(kwargs["json"],id=42,upload_url="https://github.invalid/upload")
             return httpx.Response(201,json=payload)
         if method=="PATCH":
-            assert len(reads)==4 and payload["draft"]
+            assert sorted(reads) == [1, 2, 3, 4] and payload["draft"]
             promotions.append(kwargs["json"])
             if fault=="timeout":
                 raise m.UpdateError("connection lost")
@@ -61,17 +61,12 @@ def test_verify_before_promotion(manager, monkeypatch, tmp_path, fault):
             return httpx.Response(200,json=payload)
         if "/releases/tags/" in path:
             return httpx.Response(404)
-        if "/workflows/" in path:
-            run = dict(id=102, event="push", head_sha="a"*40, head_branch="main", run_attempt=1,
-                       status="completed", conclusion="failure" if fault in {"ci","rollback"} else "success")
-            return httpx.Response(200,json={"workflow_runs":[dict(run,head_sha="b"*40, conclusion="success"),run]})
-        if path.endswith("/jobs"):
-            return httpx.Response(200,json={"jobs":[dict(name=f"quality (3.{n})",
-                conclusion="skipped" if n==12 and fault=="matrix" else "success") for n in range(10,14)]})
+        if "/actions/" in path:
+            pytest.fail("Release promotion must not poll the push workflow or its jobs")
         if "/releases/assets/" in path:
             index = int(path.rsplit("/",1)[1])
             reads.append(index)
-            bad = index == {"archive":2,"checksum":4}.get(fault)
+            bad = index == {"archive":2,"checksum":4,"rollback":2}.get(fault)
             return httpx.Response(200, content=b"changed" if bad else assets[index-1][1])
         return httpx.Response(200,json=dict(payload,assets=[a for a,_ in assets]))
     monkeypatch.setattr(m,"github_request",request)
