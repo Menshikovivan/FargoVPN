@@ -1,9 +1,9 @@
 {
   "version": 1,
-  "timestamp": "1797200227",
+  "timestamp": "1797344776",
   "profile": {
     "file": "profile.json",
-    "sha256": "552ed25e5909b45ec240a9a7747291cac61c04759dcebcfef7aa7fc87d2c71e1"
+    "sha256": "25775f96e097b134a3a56e7a9fae69cc8466128504abf7c75224a3bbb8ceabdd"
   },
   "geosite": {
     "file": "geosite-f1cfbf91464c06d426624d82223efcb4.dat",
