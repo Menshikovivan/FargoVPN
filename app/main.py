@@ -3126,54 +3126,26 @@ async def broad_proc(call: CallbackQuery, state: FSMContext):
     if match[1] == "cancel":
         await msg.edit_text("Рассылка отменена. Ничего не отправлено.", reply_markup=get_admin_menu())
         return
-    # Reuse the same recipient policy as the web-panel broadcast path: active
-    # PIN status, reachable Telegram chats, and valid family-profile members.
+    # Only a consumed, confirmed draft may enter the same durable queue as the panel.
+    # Do not edit the progress message after launch: the worker may already have finished.
     try:
-        users = await asyncio.to_thread(broadcast_manager._recipients)
-        await msg.edit_text(f"Рассылка запущена. Получателей — {len(users)}.")
+        await msg.edit_text("Передаю рассылку в очередь… Итог появится здесь.")
+        await asyncio.to_thread(
+            broadcast_manager.start_broadcast,
+            actor=f"admin:{call.from_user.id}",
+            message=draft["body"] or "",
+            kind=draft["kind"],
+            telegram_file_id=draft.get("file_id") or "",
+            admin_chat_id=msg.chat.id,
+            admin_message_id=msg.message_id,
+        )
     except Exception:
-        logger.exception("Не удалось запустить рассылку из Telegram")
-        await msg.answer("Рассылка не запущена. Создайте новый черновик.", reply_markup=get_admin_menu())
-        return
-    cnt = 0
-    failed = 0
-    for row in users:
-        try:
-            target_id = int(row["tg_id"])
-            if target_id <= 0:
-                continue
-            with message_journal.service_message():
-                if draft["kind"] == "photo":
-                    result = await bot.send_photo(chat_id=target_id, photo=draft["file_id"], caption=draft["body"])
-                elif draft["kind"] == "document":
-                    result = await bot.send_document(chat_id=target_id, document=draft["file_id"], caption=draft["body"])
-                elif draft["kind"] == "video":
-                    result = await bot.send_video(chat_id=target_id, video=draft["file_id"], caption=draft["body"])
-                else:
-                    result = await bot.send_message(chat_id=target_id, text=draft["body"])
-            if result is None:
-                failed += 1
-            else:
-                cnt += 1
-            await asyncio.sleep(max(0.02, float(getattr(config, "BROADCAST_SEND_DELAY_SECONDS", 0.04))))
-        except Exception as error:
-            failed += 1
-            logger.debug("Рассылка пользователю %s не доставлена: %s", row.get("tg_id"), error)
-    await asyncio.to_thread(
-        user_events.safe_record_event,
-        call.from_user.id,
-        username=call.from_user.username,
-        direction="system",
-        event_type="broadcast_completed",
-        text=f"Рассылка завершена: доставлено {cnt}, ошибок {failed}",
-        actor=f"admin:{call.from_user.id}",
-        metadata={"delivered": cnt, "failed": failed, "total": len(users)},
-        db_path=config.DB_PATH,
-    )
-    await msg.answer(
-        f"☑ Рассылка завершена. Доставлено: {cnt}; ошибок: {failed}.",
-        reply_markup=get_admin_menu(),
-    )
+        logger.exception("Не удалось подтвердить запуск рассылки из Telegram")
+        await msg.edit_text(
+            "Запуск не подтверждён. Перед повторной отправкой проверьте статус в разделе «Рассылка» веб-панели.",
+            reply_markup=get_admin_menu(),
+        )
+
 
 @dp.callback_query(F.data.startswith("crm_page:"))
 async def crm_page_callback(call: CallbackQuery):

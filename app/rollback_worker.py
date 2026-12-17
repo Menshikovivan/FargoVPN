@@ -19,17 +19,18 @@ from maintenance_lock import MaintenanceBusyError, maintenance_lock
 
 SYSTEMD = Path("/etc/systemd/system")
 PREFIXES = ("vpn-service", "fargovpn")
+RESUME_UNIT = "vpn-service-broadcast-resume.service"
 UNIT_NAMES = {
     f"{prefix}-{suffix}" for prefix in PREFIXES
     for suffix in ("bot.service", "web.service", "web.socket", "backup.service", "backup.timer",
                    "reminders.service", "reminders.timer")
 } | {
-    "vpn-service-update@.service", "vpn-service-broadcast@.service", "vpn-service-nginx-guard.service",
+    "vpn-service-update@.service", "vpn-service-broadcast@.service", "vpn-service-nginx-guard.service", RESUME_UNIT,
     "vpn-bot-backup.timer", "vpn-bot-backup.service", "vpn_bot_backup.timer", "vpn_bot_backup.service",
 }
 HEALTH_ATTEMPTS = 15
 TEMPLATES = {"vpn-service-update@.service", "vpn-service-broadcast@.service"}
-ENABLED_SUFFIXES = ("web.socket", "web.service", "bot.service", ".timer", "nginx-guard.service")
+ENABLED_SUFFIXES = ("web.socket", "web.service", "bot.service", ".timer", "nginx-guard.service", RESUME_UNIT)
 
 
 def failure_message(error: Exception) -> str:
@@ -142,7 +143,7 @@ def require_idle_broadcasts():
     active = subprocess.run(
         ["systemctl", "list-units", "--plain", "--no-legend",
          "--state=activating,active,reloading,deactivating",
-         "vpn-service-broadcast@*.service", "fargovpn-broadcast@*.service"],
+         "vpn-service-broadcast@*.service", "fargovpn-broadcast@*.service", RESUME_UNIT],
         stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, check=False, timeout=15,
     )
     if active.returncode or active.stdout.strip():
@@ -189,6 +190,9 @@ def bot_configured(target: Path) -> bool:
 def restart_services(units, expected):
     prefix, path = profile(units)
     systemctl("daemon-reload")
+    if RESUME_UNIT in units:
+        # Boot only. A rollback must not initiate any deliveries.
+        systemctl("enable", RESUME_UNIT)
     mandatory = [prefix + "-bot.service"] if not path or bot_configured(update_manager.APP_DIR) else []
     if path:
         mandatory += [prefix + "-web.socket", prefix + "-web.service"]
@@ -242,6 +246,12 @@ def _run_locked(job_id, backup):
         work.chmod(0o700)
         staged, old = work / "staged", work / "current"
         prepare_files(backup, target, staged)
+        if not incoming and RESUME_UNIT in original and not (staged / "broadcast_checkpoint.py").is_file():
+            # A legacy snapshot without a sidecar would otherwise inherit
+            # a boot command its worker cannot handle.
+            selected = {name: data for name, data in original.items() if name != RESUME_UNIT}
+            retired.add(RESUME_UNIT)
+            touched.add(RESUME_UNIT)
         version_file = staged / "VERSION"
         expected = version_file.read_text(encoding="utf-8").strip() if version_file.is_file() else ""
         if (socket_path or expected) and not re.fullmatch(r"[0-9A-Za-z._+-]{1,64}", expected):

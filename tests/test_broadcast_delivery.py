@@ -33,10 +33,11 @@ def test_telegram_admin_broadcast_reuses_filtered_family_recipient_selector():
     main = read("main.py")
     manager = read("broadcast_manager.py")
     start = main.index("async def broad_proc(")
-    end = main.index("@dp.message", start)
+    end = main.index("@dp.", start)
     handler = main[start:end]
 
-    assert "broadcast_manager._recipients" in handler
+    assert "broadcast_manager.start_broadcast" in handler
+    assert "_recipients()" in manager[manager.index("def start_broadcast("):]
     assert 'cursor.execute("SELECT tg_id FROM users")' not in handler
     assert "WHERE u.tg_id>0 AND COALESCE(u.telegram_available,1)<>0" in manager
     assert "COALESCE(u.registration_status,'active')='active'" in manager
@@ -46,10 +47,12 @@ def test_telegram_admin_broadcast_reuses_filtered_family_recipient_selector():
     assert "AND (l.telegram_id IS NULL OR l.profile_tg_id=u.tg_id OR EXISTS (" in manager
 
 
-def test_telegram_admin_broadcast_reads_recipient_id_from_shared_selector_record():
+def test_telegram_admin_broadcast_delegates_all_sends_to_the_durable_worker():
     main = read("main.py")
     start = main.index("async def broad_proc(")
-    end = main.index("@dp.message", start)
+    end = main.index("@dp.", start)
     handler = main[start:end]
 
-    assert 'target_id = int(row["tg_id"])' in handler
+    assert "broadcast_manager.start_broadcast" in handler
+    assert "bot.send_" not in handler
+    assert "telegram_file_id=" in handler and "admin_message_id=" in handler

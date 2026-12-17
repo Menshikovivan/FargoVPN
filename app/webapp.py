@@ -4922,11 +4922,33 @@ def message_user(
     set_flash(request, "Сообщение отправлено пользователю")
     return RedirectResponse(public_path(f"/users/id/{tg_id}"), 303)
 
+def _broadcast_panel_status(status: dict[str, Any]) -> dict[str, Any]:
+    """Keep internal delivery data and administrator identities out of browser responses."""
+    from log_security import redact
+
+    def safe_detail(value: Any) -> str:
+        # Older workers stored the Telegram ID before the error description.
+        detail = re.sub(r"^\s*-?\d+:\s*", "", str(value or ""))
+        detail = re.sub(r"(?i)\bTG ID:\s*\S+", "TG ID", detail)
+        return redact(detail) if detail else ""
+
+    fields = ("job_id", "revision", "kind", "total", "processed", "delivered", "failed",
+              "progress", "uncertain", "resume_count", "started_at", "updated_at", "finished_at")
+    public = {key: status[key] for key in fields if key in status}
+    public.update(state=str(status.get("state") or "idle"), message=safe_detail(status.get("message")),
+                  error=safe_detail(status.get("error")))
+    failures = status.get("failure_examples")
+    if isinstance(failures, list):
+        public["failure_examples"] = [safe_detail(item) for item in failures[:10]]
+    return public
+
+
 @app.get("/broadcast", response_class=HTMLResponse)
 def broadcast_page(request: Request):
     require_auth(request)
-    status = broadcast_manager.read_status()
-    busy = broadcast_manager.broadcast_busy(status)
+    current = broadcast_manager.read_status()
+    busy = broadcast_manager.broadcast_busy(current)
+    status = _broadcast_panel_status(current)
     state = str(status.get("state") or "idle")
     labels = {
         "idle": "Ожидание",
@@ -4936,17 +4958,14 @@ def broadcast_page(request: Request):
         "failed": "Ошибка",
     }
     progress = max(0, min(100, int(status.get("progress") or 0)))
-    state_class = "bad" if state == "failed" else ("warn" if busy else "good")
-    failures = status.get("failure_examples") if isinstance(status.get("failure_examples"), list) else []
-    failure_html = "".join(f"<li>{html.escape(str(item))}</li>" for item in failures[:10])
-    detail_html = (
-        f'<details class="broadcast-errors"><summary>Показать примеры ошибок</summary><ul>{failure_html}</ul></details>'
-        if failure_html else ""
-    )
+    uncertain = int(status.get("uncertain") or 0)
+    resumed = int(status.get("resume_count") or 0) > 0
+    state_class = "bad" if state == "failed" else ("warn" if busy or uncertain else "good")
+    failure_html = "".join(f"<li>{html.escape(item)}</li>" for item in status.get("failure_examples", []))
     media_limit = max(1, int(getattr(config, "BROADCAST_MEDIA_MAX_MB", 45)))
     body = f'''<header><div><h1>Массовая рассылка</h1><div class="subtitle">Единый редактор: текст можно отправить отдельно или вместе с фотографией, видео либо файлом</div></div><a class="button secondary" href="/users">К пользователям</a></header>
 <div class="grid"><div class="card half"><h2>Новое сообщение</h2><p class="muted">Поддерживаются: Текст, Фотография, Видео и Документ. Добавьте текст и при необходимости одно вложение: Telegram отправит их одним сообщением, а текст станет подписью к файлу.</p>
-<form id="broadcast-form" data-broadcast-form method="post" action="/broadcast/start" enctype="multipart/form-data">
+<form id="broadcast-form" data-broadcast-form data-broadcast-bound="1" method="post" action="/broadcast/start" enctype="multipart/form-data">
 <div class="setting"><label id="broadcast-message-label">Текст сообщения</label><textarea id="broadcast-message" name="message" maxlength="4096" rows="7" placeholder="Введите текст сообщения"></textarea><div id="broadcast-limit" class="muted">До 4096 символов без вложения; до 1024 символов с вложением.</div></div>
 <div class="setting broadcast-composer-file"><label>Фотография, видео или файл (необязательно)</label><input id="broadcast-file" type="file" name="media"><div id="broadcast-file-hint" class="muted">Можно прикрепить изображение, видео, PDF, архив или другой документ. Максимальный размер: {media_limit} МБ.</div></div>
 <label class="check-row"><input type="checkbox" name="confirm" value="1" required> Подтверждаю отправку всем пользователям с положительным Telegram ID</label>
@@ -4955,8 +4974,13 @@ def broadcast_page(request: Request):
 </form></div>
 <div class="card half"><div class="section-title"><h2>Текущий результат</h2><span id="broadcast-state" class="badge {state_class}">{html.escape(labels.get(state, state))}</span></div>
 <div class="status-panel"><div class="progress large"><span id="broadcast-progress-bar" style="width:{progress}%"></span></div><div class="progress-meta"><span id="broadcast-message-status">{html.escape(str(status.get('message') or 'Рассылка ещё не запускалась'))}</span><strong id="broadcast-progress-value">{progress}%</strong></div>
-<div class="broadcast-counters"><span>Всего: <strong id="broadcast-total">{int(status.get('total') or 0)}</strong></span><span>Обработано: <strong id="broadcast-processed">{int(status.get('processed') or 0)}</strong></span><span>Доставлено: <strong id="broadcast-delivered">{int(status.get('delivered') or 0)}</strong></span><span>Ошибок: <strong id="broadcast-failed">{int(status.get('failed') or 0)}</strong></span></div>
-<div id="broadcast-error" class="notice" style="{'display:block' if status.get('error') else 'display:none'};margin-top:14px">{html.escape(str(status.get('error') or ''))}</div>{detail_html}</div>
+<div class="broadcast-counters"><span>Всего: <strong id="broadcast-total">{int(status.get('total') or 0)}</strong></span><span>Обработано: <strong id="broadcast-processed">{int(status.get('processed') or 0)}</strong></span><span>Telegram принял: <strong id="broadcast-delivered">{int(status.get('delivered') or 0)}</strong></span><span>Ошибок: <strong id="broadcast-failed">{int(status.get('failed') or 0)}</strong></span>
+<span id="broadcast-uncertain-tag" class="badge warn" style="{'display:none' if not uncertain else ''}">Без подтверждения: <strong id="broadcast-uncertain">{uncertain}</strong></span></div>
+<p id="broadcast-resume" class="muted" {'' if resumed else 'hidden'}>После перерыва рассылка продолжилась автоматически. Уже обработанные получатели пропущены.</p>
+<p id="broadcast-uncertain-note" class="muted" {'' if uncertain else 'hidden'}>Часть сообщений могла дойти без ответа Telegram. Чтобы избежать дублей, мы не отправляем их повторно.</p>
+<p id="broadcast-stale" class="muted" role="status" hidden>Не удалось обновить статус. Повторим проверку автоматически.</p>
+<div id="broadcast-error" class="notice" style="{'display:block' if status.get('error') else 'display:none'};margin-top:14px">{html.escape(status['error'])}</div>
+<details class="broadcast-errors" id="broadcast-errors" {'' if failure_html else 'hidden'}><summary>Показать примеры ошибок</summary><ul id="broadcast-examples">{failure_html}</ul></details></div>
 <p><a class="button secondary small" href="/api/broadcast/log">Открыть журнал рассылки</a></p></div></div>'''
     initial = json.dumps(status, ensure_ascii=False, default=str).replace("<", "\\u003c")
     script = r'''<script>
@@ -4967,11 +4991,94 @@ const csrfMeta=document.querySelector('meta[name="fargovpn-csrf-token"]');const 
 const file=document.getElementById('broadcast-file');const message=document.getElementById('broadcast-message');const messageLabel=document.getElementById('broadcast-message-label');const limit=document.getElementById('broadcast-limit');const fileHint=document.getElementById('broadcast-file-hint');
 function updateFields(){const attached=Boolean(file.files&&file.files.length);message.required=!attached;message.maxLength=attached?1024:4096;messageLabel.textContent=attached?'Текст сообщения / подпись к вложению':'Текст сообщения';limit.textContent=attached?'Текст и вложение будут отправлены одним сообщением. Подпись — до 1024 символов.':'До 4096 символов. Можно добавить фотографию, видео или файл.';if(attached){const selected=file.files[0];const type=String(selected.type||'');const kind=type.startsWith('image/')?'фотография':(type.startsWith('video/')?'видео':'файл');fileHint.textContent='Выбрано: '+selected.name+' ('+kind+'). Тип отправки будет определён автоматически.';}else{fileHint.textContent='Можно прикрепить изображение, видео, PDF, архив или другой документ.';}}
 file.addEventListener('change',updateFields);updateFields();
-function render(data){data=data||{};const state=data.state||'idle';const progress=Math.max(0,Math.min(100,Number(data.progress||0)));document.getElementById('broadcast-progress-bar').style.width=progress+'%';document.getElementById('broadcast-progress-value').textContent=Math.round(progress)+'%';document.getElementById('broadcast-message-status').textContent=data.message||'Ожидание запуска';const badge=document.getElementById('broadcast-state');badge.textContent=labels[state]||state;badge.className='badge '+(state==='failed'?'bad':(busyStates.has(state)?'warn':'good'));document.getElementById('broadcast-error').textContent=data.error||'';document.getElementById('broadcast-error').style.display=data.error?'block':'none';['total','processed','delivered','failed'].forEach((name)=>{document.getElementById('broadcast-'+name).textContent=Number(data[name]||0);});document.getElementById('broadcast-start').disabled=busyStates.has(state);return state;}
-let lastState=render(initial);
-async function poll(){try{const response=await fetch('/api/broadcast/status',{cache:'no-store'});if(response.ok)lastState=render(await response.json());}catch(_e){}finally{setTimeout(poll,busyStates.has(lastState)?700:3000);}}
-document.getElementById('broadcast-form').addEventListener('submit',(event)=>{event.preventDefault();const hasFile=Boolean(file.files&&file.files.length);const textValue=(message.value||'').trim();if(!hasFile&&!textValue){alert('Введите текст сообщения или прикрепите файл');return;}if(hasFile&&textValue.length>1024){alert('При наличии вложения текст должен быть не длиннее 1024 символов');return;}if(!window.confirm('Запустить массовую рассылку всем пользователям?'))return;const form=event.currentTarget;const xhr=new XMLHttpRequest();const upload=document.getElementById('broadcast-upload');const bar=document.getElementById('broadcast-upload-bar');const statusText=document.getElementById('broadcast-upload-text');const button=document.getElementById('broadcast-start');upload.classList.add('visible');button.disabled=true;statusText.textContent='Передача данных на сервер…';xhr.open('POST',form.action);xhr.setRequestHeader('Accept','application/json');if(csrfToken)xhr.setRequestHeader('X-CSRF-Token',csrfToken);xhr.upload.onprogress=(e)=>{if(e.lengthComputable){const p=Math.round(e.loaded/e.total*100);bar.style.width=p+'%';statusText.textContent='Загружено '+p+'%';}};xhr.onload=()=>{let data={};try{data=JSON.parse(xhr.responseText)}catch(_e){}if(xhr.status>=200&&xhr.status<300){bar.style.width='100%';statusText.textContent='Сообщение принято, рассылка запущена';lastState=render(data.status||data);}else{button.disabled=false;statusText.textContent='Ошибка: '+(data.detail||data.error||'HTTP '+xhr.status);}};xhr.onerror=()=>{button.disabled=false;statusText.textContent='Соединение прервано. Статус будет проверен автоматически.';};xhr.send(new FormData(form));});
-setTimeout(poll,600);
+const get=name=>document.getElementById('broadcast-'+name);
+const form=get('form'), button=get('start'), uploadText=get('upload-text');
+let latest={}, submitting=false, generation=0, refresh;
+function render(data){
+  if(latest.job_id && (!data.job_id || (data.job_id===latest.job_id && Number(data.revision||0)<Number(latest.revision||0))))return;
+  latest=data;
+  const state=data.state||'idle', busy=busyStates.has(state), uncertain=Number(data.uncertain||0)>0;
+  const progress=Math.max(0,Math.min(100,Number(data.progress||0)));
+  get('progress-bar').style.width=progress+'%';
+  get('progress-value').textContent=Math.round(progress)+'%';
+  get('message-status').textContent=data.message||'Рассылка ещё не запускалась';
+  get('state').textContent=labels[state]||state;
+  get('state').className='badge '+(state==='failed'?'bad':(busy||uncertain?'warn':'good'));
+  get('error').textContent=data.error||'';
+  get('error').style.display=data.error?'block':'none';
+  const examples=data.failure_examples||[];
+  get('errors').hidden=!examples.length;
+  get('examples').replaceChildren(...examples.map(text=>{const li=document.createElement('li');li.textContent=text;return li;}));
+  for(const name of ['total','processed','delivered','failed','uncertain'])get(name).textContent=Number(data[name]||0);
+  get('uncertain-tag').style.display=uncertain?'':'none';
+  get('uncertain-note').hidden=!uncertain;
+  get('resume').hidden=!(Number(data.resume_count)>0);
+  get('stale').hidden=true;
+  button.disabled=submitting||busy;
+}
+render(initial);
+async function poll(signal){
+  if(submitting)return;
+  const before=generation;
+  try{
+    const response=await fetch('/api/broadcast/status',{cache:'no-store',signal});
+    if(!response.ok)throw new Error();
+    const data=await response.json();
+    if(!data?.state)throw new Error();
+    if(before===generation&&!signal.aborted)render(data);
+  }catch(_err){
+    if(before===generation&&(!signal.aborted||signal.reason?.name==='TimeoutError')){
+      get('stale').hidden=false;
+      button.disabled=true;
+    }
+  }
+}
+document.addEventListener('DOMContentLoaded',()=>{
+  refresh=window.panelPollVisible(poll,()=>busyStates.has(latest.state)?700:3000,600);
+},{once:true});
+form.addEventListener('submit',event=>{
+  event.preventDefault();
+  event.stopImmediatePropagation();
+  if(submitting||button.disabled)return;
+  const hasFile=Boolean(file.files&&file.files.length), textValue=(message.value||'').trim();
+  if(!hasFile&&!textValue){alert('Введите текст сообщения или прикрепите файл');return;}
+  if(hasFile&&textValue.length>1024){alert('При наличии вложения текст должен быть не длиннее 1024 символов');return;}
+  if(!window.confirm('Запустить массовую рассылку всем пользователям?'))return;
+  // A poll started before this POST can finish after the new job has been accepted.
+  generation++;
+  submitting=true;
+  button.disabled=true;
+  get('upload').classList.add('visible');
+  const bar=get('upload-bar'), xhr=new XMLHttpRequest();
+  bar.style.width='0%';
+  uploadText.textContent='Передача данных на сервер…';
+  xhr.open('POST',form.action);
+  xhr.timeout=120000;
+  xhr.setRequestHeader('Accept','application/json');
+  if(csrfToken)xhr.setRequestHeader('X-CSRF-Token',csrfToken);
+  xhr.upload.onprogress=e=>{
+    if(!e.lengthComputable)return;
+    const percent=Math.round(e.loaded/e.total*100);
+    bar.style.width=percent+'%';
+    uploadText.textContent='Загружено '+percent+'%';
+  };
+  xhr.onload=xhr.onerror=xhr.ontimeout=xhr.onabort=()=>{
+    submitting=false;
+    let data;
+    try{data=JSON.parse(xhr.responseText);}catch(_err){}
+    if(xhr.status>=200&&xhr.status<300&&data?.ok&&data.status?.job_id){
+      bar.style.width='100%';
+      uploadText.textContent='Сервер принял рассылку.';
+      form.elements.confirm.checked=false;
+      render(data.status);
+    }else{
+      uploadText.textContent=data?.detail||data?.error||'Запуск не подтверждён. Проверьте статус перед повторной отправкой.';
+      // Keep submission disabled until a fresh GET confirms the current state.
+    }
+    refresh?.();
+  };
+  xhr.send(new FormData(form));
+});
 })();
 </script>'''.replace('__INITIAL__', initial)
     return page(request, "Массовая рассылка", body, "broadcast", script)
@@ -4980,8 +5087,7 @@ setTimeout(poll,600);
 @app.get("/api/broadcast/status")
 def broadcast_status_api(request: Request):
     require_auth(request)
-    status = broadcast_manager.read_status()
-    return {**status, "state": str(status.get("state") or "idle")}
+    return _broadcast_panel_status(broadcast_manager.read_status())
 
 
 @app.get("/api/broadcast/log")
@@ -5039,7 +5145,7 @@ def broadcast_start(
             content_type=str(media.content_type or "") if media is not None else "",
         )
         audit(actor, "web_broadcast_started", result["job_id"])
-        return JSONResponse({"ok": True, **result}, status_code=202)
+        return JSONResponse({"ok": True, "job_id": result["job_id"], "status": _broadcast_panel_status(result["status"])}, status_code=202)
     except broadcast_manager.BroadcastError as error:
         return JSONResponse({"ok": False, "detail": str(error)}, status_code=409)
     finally:

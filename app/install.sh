@@ -251,6 +251,7 @@ preflight() {
   bash -n "$SRC/scripts/setup_postgresql.sh"
   [[ -f "$SRC/postgresql_rollback.py" ]] || { echo 'Неполный пакет: отсутствует postgresql_rollback.py' >&2; exit 1; }
   [[ -f "$SRC/pg_cli.py" ]] || { echo 'Неполный пакет: отсутствует pg_cli.py' >&2; exit 1; }
+  [[ -f "$SRC/broadcast_worker.py" && -f "$SRC/broadcast_checkpoint.py" ]] || { echo 'Неполный пакет для возобновления рассылок' >&2; exit 1; }
 
   python3 - <<'PY'
 import sys
@@ -597,6 +598,7 @@ INSTALL_UNITS=(
   vpn-service-backup.service vpn-service-backup.timer
   vpn-service-reminders.service vpn-service-reminders.timer
   vpn-service-update@.service vpn-service-broadcast@.service
+  vpn-service-broadcast-resume.service
   vpn-service-nginx-guard.service
   fargovpn-bot.service fargovpn-web.service fargovpn-web.socket
   fargovpn-backup.service fargovpn-backup.timer
@@ -626,6 +628,9 @@ restore_previous_units() {
       cp -a --remove-destination -- "$PREUPDATE_SYSTEMD_DIR/$unit" "$SYSTEMD_DIR/" || return 1
       cmp -s -- "$PREUPDATE_SYSTEMD_DIR/$unit" "$SYSTEMD_DIR/$unit" || return 1
     else
+      if [[ $unit == vpn-service-broadcast-resume.service && -f $SYSTEMD_DIR/$unit ]]; then
+        run_with_timeout 15 systemctl disable "$unit" || return 1
+      fi
       rm -f -- "$SYSTEMD_DIR/$unit" || return 1
     fi
   done
@@ -678,6 +683,9 @@ restart_existing_services() {
   restart_unit_family optional vpn-service-nginx-guard.service || return 1
   restart_unit_family optional vpn-service-backup.timer fargovpn-backup.timer vpn-bot-backup.timer vpn_bot_backup.timer || return 1
   restart_unit_family optional vpn-service-reminders.timer fargovpn-reminders.timer || return 1
+  if [[ -f $SYSTEMD_DIR/vpn-service-broadcast-resume.service ]]; then
+    run_with_timeout 15 systemctl enable vpn-service-broadcast-resume.service || return 1
+  fi
   [[ $bot_required == 0 ]] || systemctl is-active --quiet vpn-service-bot.service || systemctl is-active --quiet fargovpn-bot.service
 }
 
@@ -702,6 +710,7 @@ quiesce_application() {
     vpn-bot-backup.timer vpn_bot_backup.timer
     vpn-service-reminders.timer fargovpn-reminders.timer
     vpn-service-web.service fargovpn-web.service
+    vpn-service-broadcast-resume.service
     vpn-service-bot.service fargovpn-bot.service
     vpn-service-backup.service fargovpn-backup.service
     vpn-bot-backup.service vpn_bot_backup.service
@@ -2233,7 +2242,7 @@ EOF_UNIT
   if ! cat > /etc/systemd/system/vpn-service-broadcast@.service <<EOF_UNIT
 [Unit]
 Description=Массовая Telegram-рассылка VPN Service (%i)
-After=network-online.target
+After=network-online.target postgresql.service
 Wants=network-online.target
 
 [Service]
@@ -2241,6 +2250,9 @@ Type=oneshot
 User=root
 WorkingDirectory=$TARGET
 ExecStart=$TARGET/.venv/bin/python $TARGET/broadcast_worker.py --job-id %i --startup-delay 1
+KillSignal=SIGTERM
+TimeoutStopSec=30
+UMask=0077
 Nice=10
 IOSchedulingClass=best-effort
 TimeoutStartSec=infinity
@@ -2251,9 +2263,49 @@ EOF_UNIT
     echo "Не удалось записать /etc/systemd/system/vpn-service-broadcast@.service" >&2
     exit 1
   fi
+
+  # A separate boot unit also works before the first panel visit. Never start
+  # it while installing, updating or rolling back application files.
+  if ! cat > /etc/systemd/system/vpn-service-broadcast-resume.service <<EOF_UNIT
+[Unit]
+Description=Возобновление прерванной рассылки FargoVPN
+After=network-online.target postgresql.service
+Wants=network-online.target
+ConditionPathExists=$TARGET/broadcast_checkpoint.py
+StartLimitIntervalSec=180
+StartLimitBurst=3
+
+[Service]
+Type=exec
+User=root
+WorkingDirectory=$TARGET
+ExecStart=$TARGET/.venv/bin/python $TARGET/broadcast_worker.py --resume
+KillSignal=SIGTERM
+TimeoutStopSec=30
+UMask=0077
+Nice=10
+IOSchedulingClass=best-effort
+# Retry only a temporary startup failure. Never retry a terminal job.
+Restart=no
+RestartForceExitStatus=75
+RestartSec=20
+Environment=PYTHONUNBUFFERED=1
+Environment=TZ=Asia/Almaty
+
+[Install]
+WantedBy=multi-user.target
+EOF_UNIT
+  then
+    echo "Не удалось записать /etc/systemd/system/vpn-service-broadcast-resume.service" >&2
+    exit 1
+  fi
 else
+  if [[ -f /etc/systemd/system/vpn-service-broadcast-resume.service ]]; then
+    run_with_timeout 15 systemctl disable vpn-service-broadcast-resume.service
+  fi
   rm -f \
     /etc/systemd/system/vpn-service-update@.service \
+    /etc/systemd/system/vpn-service-broadcast-resume.service \
     /etc/systemd/system/vpn-service-broadcast@.service
 fi
 
@@ -2358,6 +2410,7 @@ if [[ $PROFILE == full ]]; then
     /etc/systemd/system/vpn-service-web.socket
     /etc/systemd/system/vpn-service-update@.service
     /etc/systemd/system/vpn-service-broadcast@.service
+    /etc/systemd/system/vpn-service-broadcast-resume.service
   )
   [[ ! -f /etc/systemd/system/vpn-service-nginx-guard.service ]] || VERIFY_UNITS+=(/etc/systemd/system/vpn-service-nginx-guard.service)
 fi
@@ -2386,6 +2439,7 @@ if [[ "$BOT_READY_FOR_RESTART" == "1" ]]; then
   fi
 fi
 if [[ $PROFILE == full ]]; then
+  run_with_timeout 15 systemctl enable vpn-service-broadcast-resume.service
   run_with_timeout 15 systemctl enable vpn-service-web.socket
   run_with_timeout 15 systemctl enable vpn-service-web.service
   # Чистая socket-activation транзакция: старый listener закрывается полностью,

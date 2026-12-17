@@ -15,11 +15,13 @@ import subprocess
 import sys
 import threading
 import time
+from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
 import config
+import broadcast_checkpoint as checkpoint
 from detached_jobs import DetachedJobError, launch_detached
 from services.media import detect_image_media_type, detect_media_type, media_kind
 
@@ -62,17 +64,16 @@ def log_path(job_id: str) -> Path:
     return job_dir(job_id) / "broadcast.log"
 
 
-def _atomic_json(path: Path, payload: dict[str, Any]) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    temp = path.with_name(
-        f".{path.name}.{os.getpid()}.{threading.get_ident()}.{secrets.token_hex(4)}.tmp"
-    )
-    try:
-        temp.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
-        os.chmod(temp, 0o600)
-        temp.replace(path)
-    finally:
-        temp.unlink(missing_ok=True)
+@contextmanager
+def worker_lock():
+    """Only one process can send, including detached and boot-time workers."""
+    with (broadcast_dir() / "worker.lock").open("a+") as handle:
+        try:
+            fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            yield False
+        else:
+            yield True
 
 
 def read_status(job_id: str | None = None) -> dict[str, Any]:
@@ -142,8 +143,10 @@ def write_status(job_id: str, state: str, **details: Any) -> dict[str, Any]:
             data["progress"] = max(0, min(100, int(data.get("progress") or 0)))
         except (TypeError, ValueError):
             data["progress"] = 0
-        _atomic_json(job_status_path(job_id), data)
-        _atomic_json(latest_status_path(), data)
+        # Running counters are a projection. The cursor is fsynced separately.
+        durable = state != "running"
+        checkpoint.atomic_json(job_status_path(job_id), data, durable=durable)
+        checkpoint.atomic_json(latest_status_path(), data, durable=durable)
         return data
 
 
@@ -151,6 +154,9 @@ def broadcast_busy(status: dict[str, Any] | None = None) -> bool:
     current = status if isinstance(status, dict) else read_status()
     if str(current.get("state") or "") not in BUSY_STATES:
         return False
+    if current.get("resume_version") == 1:
+        # A long outage must not allow replacing the pending job on boot.
+        return True
     value = str(current.get("updated_at") or "")
     try:
         timestamp = datetime.fromisoformat(value.replace("Z", "+00:00"))
@@ -261,13 +267,21 @@ def start_broadcast(
     source: Path | None = None,
     original_name: str = "",
     content_type: str = "",
+    telegram_file_id: str = "",
+    admin_chat_id: int = 0,
+    admin_message_id: int = 0,
 ) -> dict[str, Any]:
     kind = str(kind or "auto").strip().lower()
     if kind not in ALLOWED_KINDS:
         raise BroadcastError("Неизвестный тип рассылки")
     message = str(message or "").strip()
     safe_name = Path(original_name or "broadcast.bin").name[:180]
-    kind = _validate_payload(kind, source, content_type, safe_name)
+    telegram_file_id = str(telegram_file_id or "").strip()
+    if telegram_file_id:
+        if source is not None or kind not in {"photo", "video", "document"}:
+            raise BroadcastError("Неверный тип вложения Telegram")
+    else:
+        kind = _validate_payload(kind, source, content_type, safe_name)
     max_text = 4096 if kind == "text" else 1024
     if len(message) > max_text:
         raise BroadcastError(f"Текст превышает ограничение {max_text} символов")
@@ -282,11 +296,15 @@ def start_broadcast(
     lock_path = root / "start.lock"
     with _START_LOCK, lock_path.open("a+") as lock_handle:
         fcntl.flock(lock_handle.fileno(), fcntl.LOCK_EX)
-        if broadcast_busy():
-            raise BroadcastError("Другая массовая рассылка уже выполняется")
+        with worker_lock() as available:
+            if not available or broadcast_busy():
+                raise BroadcastError("Другая массовая рассылка уже выполняется")
+        # Workers also pass through start.lock before taking worker.lock.
+        recipients = list({row["tg_id"]: row for row in recipients}.values())
         job_id = f"mail-{int(time.time())}-{secrets.token_hex(4)}"
         current_dir = job_dir(job_id)
-        current_dir.mkdir(parents=True, exist_ok=False)
+        current_dir.mkdir(mode=0o700, parents=True, exist_ok=False)
+        checkpoint.sync_directory(current_dir.parent)
         payload_path = ""
         if source is not None:
             extension = "".join(Path(safe_name).suffixes[-2:])[:20] or ".bin"
@@ -294,10 +312,17 @@ def start_broadcast(
             temp = target.with_suffix(target.suffix + ".part")
             shutil.copy2(source, temp)
             os.chmod(temp, 0o600)
+            with temp.open("r+b") as media:
+                os.fsync(media.fileno())
             temp.replace(target)
             payload_path = str(target)
         manifest = {
             "job_id": job_id,
+            "resume_version": 1,
+            "telegram_file_id": telegram_file_id,
+            "admin_chat_id": int(admin_chat_id or 0),
+            "admin_message_id": int(admin_message_id or 0),
+            "payload_sha256": checkpoint.file_digest(target) if source is not None else "",
             "actor": str(actor)[:100],
             "created_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
             "kind": kind,
@@ -307,7 +332,8 @@ def start_broadcast(
             "content_type": str(content_type or "application/octet-stream")[:120],
             "recipients": recipients,
         }
-        _atomic_json(manifest_path(job_id), manifest)
+        checkpoint.atomic_json(manifest_path(job_id), manifest)
+        checkpoint.Cursor(checkpoint.fingerprint(manifest), file_id=telegram_file_id).save(current_dir)
         write_status(
             job_id,
             "queued",
@@ -316,6 +342,9 @@ def start_broadcast(
             processed=0,
             delivered=0,
             failed=0,
+            uncertain=0,
+            resume_count=0,
+            resume_version=1,
             kind=kind,
             message="Рассылка поставлена в очередь",
             actor=str(actor)[:100],

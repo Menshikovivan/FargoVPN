@@ -7,7 +7,9 @@ import db as database_adapter
 import argparse
 import json
 import os
-import sqlite3
+import re
+import signal
+import math
 import time
 import traceback
 from datetime import datetime, timezone
@@ -17,6 +19,7 @@ from typing import Any
 import httpx
 
 import broadcast_manager
+from broadcast_checkpoint import Cursor, file_digest
 import config
 import message_journal
 
@@ -39,6 +42,7 @@ def _telegram_call(
     *,
     data: dict[str, Any],
     files: dict[str, Any] | None = None,
+    retry=None,
 ) -> tuple[bool, dict[str, Any], str]:
     endpoint = f"https://api.telegram.org/bot{config.BOT_TOKEN}/{method}"
     last_error = "Неизвестная ошибка Telegram"
@@ -57,8 +61,12 @@ def _telegram_call(
                 payload = response.json()
             except ValueError:
                 payload = {}
-            if response.status_code == 200 and payload.get("ok"):
+            if not isinstance(payload, dict) or response.status_code >= 500:
+                return False, {"_uncertain": True}, "Ответ Telegram не подтверждён"
+            if response.status_code == 200 and payload.get("ok") is True:
                 return True, payload, "OK"
+            if payload.get("ok") is not False or not 400 <= response.status_code < 500:
+                return False, {"_uncertain": True}, "Ответ Telegram не подтверждён"
             description = str(payload.get("description") or f"Telegram HTTP {response.status_code}")
             if isinstance(payload, dict):
                 payload["_http_status"] = int(response.status_code)
@@ -75,14 +83,19 @@ def _telegram_call(
                 # excessive wait rather than silently shortening it.
                 if retry_after > 3600:
                     return False, payload, description + " (retry_after превышает час; повтор отложен)"
-                time.sleep(max(1, retry_after))
+                (retry or time.sleep)(max(1, retry_after))
                 continue
             return False, payload, description
         except httpx.RequestError as error:
-            last_error = str(error)
+            # A read/write failure may occur after Telegram accepted the POST.
+            # Only pre-send failures are safe to retry.
+            if not isinstance(error, (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout)):
+                return False, {"_uncertain": True}, "Нет подтверждения Telegram"
+            last_error = "Не удалось подключиться к Telegram"
             if attempt < 3:
-                time.sleep(1.0 + attempt)
+                (retry or time.sleep)(1 + attempt)
                 continue
+            return False, {"_offline": True}, last_error
     return False, {}, last_error
 
 
@@ -126,9 +139,9 @@ def _set_telegram_delivery_state(tg_id: int, *, available: bool, reason: str = "
         traceback.print_exc()
 
 
-def _record_result(manifest: dict[str, Any], delivered_ids: list[int], failed: int) -> None:
+def _record_result(manifest: dict[str, Any], cursor: Cursor) -> None:
     """Write one compact broadcast audit row; per-recipient message rows are journalled inline."""
-    if not delivered_ids and failed <= 0:
+    if not cursor.processed:
         return
     job_id = str(manifest.get("job_id") or "")
     try:
@@ -136,7 +149,7 @@ def _record_result(manifest: dict[str, Any], delivered_ids: list[int], failed: i
         try:
             connection.execute(
                 "INSERT INTO audit_log(actor,action,details) VALUES(?,?,?)",
-                (str(manifest.get("actor") or "web"), "broadcast_finished", json.dumps({"job_id": job_id, "delivered": len(delivered_ids), "failed": failed}, ensure_ascii=False)[:4000]),
+                (str(manifest.get("actor") or "web"), "broadcast_finished", json.dumps({"job_id": job_id, "delivered": cursor.delivered, "failed": cursor.failed, "uncertain": cursor.uncertain}, ensure_ascii=False)[:4000]),
             )
             connection.commit()
         finally:
@@ -165,158 +178,273 @@ def _journal_message_id(payload: dict[str, Any]) -> int | None:
     return None
 
 
-def run(job_id: str, startup_delay: float = 0.0) -> int:
-    manifest = broadcast_manager.read_manifest(job_id)
-    if not manifest:
-        broadcast_manager.write_status(job_id, "failed", error="Манифест рассылки не найден", message="Рассылка не выполнена")
-        return 1
-    recipients = manifest.get("recipients") if isinstance(manifest.get("recipients"), list) else []
-    total = len(recipients)
-    kind = str(manifest.get("kind") or "text")
-    message = str(manifest.get("message") or "")
-    payload_path = Path(str(manifest.get("payload_path") or "")) if manifest.get("payload_path") else None
-    delivered_ids: list[int] = []
-    failures: list[str] = []
-    reusable_file_id = ""
-    broadcast_manager.write_status(
-        job_id,
-        "queued",
-        progress=2,
-        total=total,
-        processed=0,
-        delivered=0,
-        failed=0,
-        message=f"Команда принята фоновым процессом; подготовлено получателей: {total}",
-        error="",
-        worker_pid=os.getpid(),
-        started_at=datetime.now(timezone.utc).isoformat(timespec="seconds"),
-    )
-    if startup_delay > 0:
-        time.sleep(min(10.0, max(0.0, startup_delay)))
-    broadcast_manager.write_status(
-        job_id,
-        "running",
-        progress=3,
-        total=total,
-        processed=0,
-        delivered=0,
-        failed=0,
-        message=f"Начата рассылка по {total} пользователям",
-        error="",
-    )
+_stopping = False
+
+
+class _Paused(Exception):
+    """Stop before taking the next recipient when systemd shuts down."""
+
+
+def _stop(signum, frame) -> None:
+    global _stopping
+    _stopping = True
+
+
+def _wait(seconds: float) -> None:
+    while seconds > 0 and not _stopping:
+        part = min(1.0, seconds)
+        time.sleep(part)
+        seconds -= part
+    if _stopping:
+        raise _Paused
+
+
+def _send(client, manifest, cursor: Cursor, directory: Path, tg_id: int):
+    kind = manifest["kind"]
+    text = manifest["message"]
+    data = {"chat_id": tg_id}
+
+    def begin():
+        _wait(max(0, cursor.retry_at - time.time()))
+        cursor.retry_at = 0
+        cursor.in_flight = True
+        cursor.save(directory)
+        if _stopping:
+            cursor.in_flight = False
+            cursor.save(directory)
+            raise _Paused
+
+    def retry(seconds):
+        # A confirmed rate-limit rejection (or pre-connect failure) leaves
+        # this recipient pending. A restart must also respect the cooldown.
+        cursor.in_flight = False
+        cursor.retry_at = math.ceil(time.time() + seconds)
+        cursor.save(directory)
+        begin()
+
+    if kind == "text":
+        data["text"] = text
+        begin()
+        return _telegram_call(client, "sendMessage", data=data, retry=retry)
+    method = {"photo": "sendPhoto", "video": "sendVideo", "document": "sendDocument"}[kind]
+    if text:
+        data["caption"] = text
+    if cursor.file_id:
+        data[kind] = cursor.file_id
+        begin()
+        return _telegram_call(client, method, data=data, retry=retry)
+    attachment = Path(manifest["payload_path"])
+    if (attachment.parent != directory or attachment.is_symlink()
+            or file_digest(attachment) != manifest["payload_sha256"]):
+        raise ValueError("Invalid broadcast attachment")
+    with attachment.open("rb") as handle:
+        files = {kind: (manifest["filename"], handle, manifest["content_type"] or "application/octet-stream")}
+        begin()
+        return _telegram_call(client, method, data=data, files=files, retry=retry)
+
+
+def _observe(manifest, item, outcome, payload, detail):
+    """Observers cannot roll back a recorded send or cause another POST."""
+    tg_id = int(item["tg_id"])
+    ok = outcome == "delivered"
+    if ok:
+        _set_telegram_delivery_state(tg_id, available=True)
+    elif outcome == "failed" and _is_terminal_recipient_error(payload.get("_http_status", 0), detail):
+        _set_telegram_delivery_state(tg_id, available=False, reason=detail)
     try:
-        with httpx.Client(timeout=httpx.Timeout(120.0, connect=20.0)) as client:
-            for index, item in enumerate(recipients, start=1):
-                try:
-                    tg_id = int(item.get("tg_id") if isinstance(item, dict) else item)
-                except (TypeError, ValueError):
-                    failures.append(f"Некорректный TG ID: {item}")
-                    continue
-                if kind == "text":
-                    ok, response_payload, detail = _telegram_call(
-                        client,
-                        "sendMessage",
-                        data={"chat_id": tg_id, "text": message},
-                    )
-                else:
-                    method = {"photo": "sendPhoto", "video": "sendVideo", "document": "sendDocument"}[kind]
-                    data: dict[str, Any] = {"chat_id": tg_id}
-                    if message:
-                        data["caption"] = message
-                    if reusable_file_id:
-                        data[kind] = reusable_file_id
-                        ok, response_payload, detail = _telegram_call(client, method, data=data)
-                    else:
-                        if payload_path is None or not payload_path.is_file():
-                            raise RuntimeError("Файл рассылки не найден")
-                        with payload_path.open("rb") as handle:
-                            files = {
-                                kind: (
-                                    str(manifest.get("filename") or payload_path.name),
-                                    handle,
-                                    str(manifest.get("content_type") or "application/octet-stream"),
-                                )
-                            }
-                            ok, response_payload, detail = _telegram_call(client, method, data=data, files=files)
-                        if ok:
-                            reusable_file_id = _extract_file_id(kind, response_payload)
-                username = str(item.get("username") or "") if isinstance(item, dict) else ""
-                journal_text = _journal_text(manifest)
-                if ok:
-                    _set_telegram_delivery_state(tg_id, available=True)
-                    delivered_ids.append(tg_id)
-                    message_journal.record_outgoing_sync(
-                        tg_id, username=username, event_type="broadcast_message", text=journal_text,
-                        actor=str(manifest.get("actor") or "web"), success=True,
-                        message_kind="service", delivery_status="delivered",
-                        metadata={"broadcast_job": str(manifest.get("job_id") or ""), "kind": kind},
-                        telegram_message_id=_journal_message_id(response_payload),
-                    )
-                else:
-                    http_status = int(response_payload.get("_http_status") or 0) if isinstance(response_payload, dict) else 0
-                    if _is_terminal_recipient_error(http_status, detail):
-                        _set_telegram_delivery_state(tg_id, available=False, reason=detail)
-                    failures.append(f"{tg_id}: {detail}")
-                    message_journal.record_outgoing_sync(
-                        tg_id, username=username, event_type="broadcast_message", text=journal_text,
-                        actor=str(manifest.get("actor") or "web"), success=False,
-                        message_kind="service", delivery_status="failed", delivery_error=detail,
-                        metadata={"broadcast_job": str(manifest.get("job_id") or ""), "kind": kind},
-                    )
-                processed = index
-                failed_count = processed - len(delivered_ids)
-                progress = max(2, min(99, int(processed * 100 / max(1, total))))
-                broadcast_manager.write_status(
-                    job_id,
-                    "running",
-                    progress=progress,
-                    total=total,
-                    processed=processed,
-                    delivered=len(delivered_ids),
-                    failed=failed_count,
-                    message=f"Обработано {processed} из {total}; доставлено {len(delivered_ids)}",
-                    error="",
-                    last_error=failures[-1] if failures else "",
-                )
-                time.sleep(max(0.02, float(getattr(config, "BROADCAST_SEND_DELAY_SECONDS", 0.04))))
-        _record_result(manifest, delivered_ids, len(failures))
-        final_message = f"Рассылка завершена: доставлено {len(delivered_ids)} из {total}, ошибок {len(failures)}"
-        broadcast_manager.write_status(
-            job_id,
-            "completed",
-            progress=100,
-            total=total,
-            processed=total,
-            delivered=len(delivered_ids),
-            failed=len(failures),
-            message=final_message,
-            error="",
-            failure_examples=failures[:20],
-            finished_at=datetime.now(timezone.utc).isoformat(timespec="seconds"),
+        message_journal.record_outgoing_sync(
+            tg_id, username=str(item.get("username") or ""), event_type="broadcast_message",
+            text=_journal_text(manifest), actor=manifest.get("actor") or "web", success=ok,
+            message_kind="service", delivery_status="unknown" if outcome == "uncertain" else outcome,
+            delivery_error="" if ok else detail,
+            metadata={"broadcast_job": manifest["job_id"], "kind": manifest["kind"]},
+            telegram_message_id=_journal_message_id(payload) if ok else None,
         )
-        if payload_path is not None:
-            payload_path.unlink(missing_ok=True)
+    except Exception:
+        print("Не удалось дополнить журнал рассылки", flush=True)
+
+
+def _report_to_admin(manifest, text, counts):
+    """Update the confirmation message only. Never send another broadcast."""
+    chat = manifest.get("admin_chat_id")
+    message = manifest.get("admin_message_id")
+    if not chat or not message:
+        return
+    try:
+        with httpx.Client(timeout=8.0) as client:
+            client.post(f"https://api.telegram.org/bot{config.BOT_TOKEN}/editMessageText",
+                        data={"chat_id": chat, "message_id": message, "text": text + "\n\nМеню — /admin"})
+    except Exception:
+        print("Не удалось обновить сообщение администратора", flush=True)
+    if counts:
+        try:
+            import user_events
+            actor = manifest["actor"]
+            user_events.safe_record_event(
+                int(actor.removeprefix("admin:")), direction="system", event_type="broadcast_completed",
+                text=text, actor=actor, metadata=counts, db_path=config.DB_PATH,
+            )
+        except Exception:
+            print("Не удалось дополнить журнал администратора", flush=True)
+
+
+def _counts(cursor, total):
+    return dict(total=total, processed=cursor.processed, delivered=cursor.delivered,
+                failed=cursor.failed, uncertain=cursor.uncertain, resume_count=cursor.resume_count)
+
+
+def _progress(cursor, total, message):
+    return dict(progress=max(3, min(99, cursor.processed * 100 // total)),
+                message=message, **_counts(cursor, total))
+
+def _deliver(job_id, manifest, status, *, resume):
+    directory = broadcast_manager.job_dir(job_id)
+    recipients = manifest["recipients"]
+    total = len(recipients)
+    cursor = Cursor.load(directory, manifest, status)
+    if resume or status["state"] == "running":
+        cursor.resume_count += 1
+        cursor.save(directory)
+
+    if cursor.in_flight:
+        # A POST was possible. Retrying could duplicate it, even if the
+        # previous process died before recording an entry in the DB.
+        item = recipients[cursor.processed]
+        cursor.in_flight = False
+        cursor.uncertain += 1
+        cursor.save(directory)
+        _observe(manifest, item, "uncertain", {}, "Перезагрузка во время отправки")
+
+    broadcast_manager.write_status(
+        job_id, "running", **_progress(cursor, total, f"Обработано {cursor.processed} из {total}"),
+        worker_pid=os.getpid(), started_at=status.get("started_at") or _now(), error="",
+    )
+    with httpx.Client(timeout=httpx.Timeout(120.0, connect=20.0)) as client:
+        for item in recipients[cursor.processed:]:
+            _wait(0)
+            ok, payload, detail = _send(client, manifest, cursor, directory, int(item["tg_id"]))
+            cursor.in_flight = False
+            if payload.get("_offline"):
+                # The boot unit allows at most three starts. Do not lose one
+                # recipient per retry or leave the panel blocked at its limit.
+                if resume and cursor.outages < 2:
+                    cursor.outages += 1
+                    cursor.save(directory)
+                    broadcast_manager.write_status(job_id, "running", message="Ждём подключения к Telegram")
+                    return 75
+                cursor.save(directory)
+                message = "Рассылка остановлена. Нет соединения с Telegram."
+                broadcast_manager.write_status(job_id, "failed", message=message, finished_at=_now(),
+                    error="Проверьте журнал. Повторный запуск всей рассылки может создать дубли.")
+                return 1
+            if ok:
+                cursor.delivered += 1
+                cursor.file_id = cursor.file_id or _extract_file_id(manifest["kind"], payload)
+                outcome = "delivered"
+            elif payload.get("_uncertain"):
+                cursor.uncertain += 1
+                outcome = "uncertain"
+            else:
+                cursor.failed += 1
+                outcome = "failed"
+            cursor.save(directory)
+            _observe(manifest, item, outcome, payload, detail)
+            message = f"Обработано {cursor.processed} из {total}. Доставлено {cursor.delivered}"
+            broadcast_manager.write_status(job_id, "running", **_progress(cursor, total, message))
+            if cursor.processed < total:
+                _wait(max(0.02, float(getattr(config, "BROADCAST_SEND_DELAY_SECONDS", 0.04))))
+
+    text = (f"Рассылка завершена. Доставлено {cursor.delivered} из {total}. "
+            f"Ошибок {cursor.failed}. Без подтверждения {cursor.uncertain}.")
+    counts = _counts(cursor, total)
+    broadcast_manager.write_status(job_id, "completed", progress=100, **counts,
+                                   message=text, error="", finished_at=_now())
+    _record_result(manifest, cursor)
+    _report_to_admin(manifest, text, counts)
+    if manifest.get("payload_path"):
+        path = Path(manifest["payload_path"])
+        if path.parent == directory and path.name.startswith("payload"):
+            try:
+                path.unlink(missing_ok=True)
+            except OSError:
+                print("Вложение будет очищено вместе с историей рассылки", flush=True)
+    return 0
+
+
+def _now():
+    return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+
+def _run_locked(job_id: str | None, startup_delay: float) -> int:
+    latest = broadcast_manager.read_status()
+    resume = job_id is None
+    if latest.get("state") not in broadcast_manager.BUSY_STATES:
+        return 0
+    selected = str(latest.get("job_id") or "")
+    if not re.fullmatch(r"mail-\d+-[a-f0-9]{8}", selected) or (not resume and selected != job_id):
+        return 0
+    status = broadcast_manager.read_status(selected)
+    if status.get("job_id") == selected and status.get("state") in {"failed", "completed"}:
+        # Interrupted between replacing the per-job and the public snapshot.
+        broadcast_manager.checkpoint.atomic_json(broadcast_manager.latest_status_path(), status)
+        return 0
+    manifest = broadcast_manager.read_manifest(selected)
+    if latest.get("resume_version") != 1:
+        # Upgrading must never replay a legacy announcement.
+        if resume:
+            broadcast_manager.write_status(selected, "failed", finished_at=_now(),
+                message="Старая рассылка остановлена. У неё нет безопасной точки продолжения.",
+                error="Проверьте журнал перед созданием новой рассылки.")
+        return 0
+    try:
+        if (status.get("job_id") != selected or status.get("state") not in broadcast_manager.BUSY_STATES
+                or status.get("revision", 0) < latest.get("revision", 0)
+                or manifest.get("job_id") != selected or manifest.get("resume_version") != 1):
+            raise ValueError("Invalid job state")
+        _wait(min(10.0, max(0.0, startup_delay)))
+        return _deliver(selected, manifest, status, resume=resume)
+    except _Paused:
+        # Keep the queue live for the boot unit. No new POST after SIGTERM.
         return 0
     except Exception as error:
-        with broadcast_manager.log_path(job_id).open("a", encoding="utf-8") as log:
-            log.write(traceback.format_exc() + "\n")
-        broadcast_manager.write_status(
-            job_id,
-            "failed",
-            progress=int(broadcast_manager.read_status(job_id).get("progress") or 1),
-            message="Рассылка остановлена из-за ошибки",
-            error=str(error),
-            finished_at=datetime.now(timezone.utc).isoformat(timespec="seconds"),
-        )
+        # Do not log request URLs (they contain the token), captions or chat IDs.
+        message = "Рассылка остановлена. Проверьте сохранённое состояние и вложение."
+        broadcast_manager.write_status(selected, "failed", message=message, finished_at=_now(),
+                                       error="Автоматический повтор остановлен для защиты от дублей.")
+        with broadcast_manager.log_path(selected).open("a", encoding="utf-8") as log:
+            log.write(f"{_now()} {type(error).__name__}\n")
         return 1
+
+
+def run(job_id: str | None, startup_delay: float = 0.0) -> int:
+    from contextlib import ExitStack
+    import fcntl
+
+    root = broadcast_manager.broadcast_dir()
+    if not root.is_dir():
+        return 0
+    # Wait for the launcher's final acknowledgement, but never block the web
+    # form while another sender holds worker.lock over the network call.
+    with ExitStack() as locks:
+        with (root / "start.lock").open("a+") as gate:
+            fcntl.flock(gate.fileno(), fcntl.LOCK_EX)
+            if not locks.enter_context(broadcast_manager.worker_lock()):
+                return 0
+        return _run_locked(job_id, startup_delay)
 
 
 def main() -> int:
     parser = argparse.ArgumentParser(description="Фоновая массовая рассылка Telegram")
-    parser.add_argument("--job-id", required=True)
+    mode = parser.add_mutually_exclusive_group(required=True)
+    mode.add_argument("--job-id")
+    mode.add_argument("--resume", action="store_true")
     parser.add_argument("--startup-delay", type=float, default=0.0)
     args = parser.parse_args()
-    return run(args.job_id, args.startup_delay)
+    previous = signal.signal(signal.SIGTERM, _stop)
+    try:
+        return run(args.job_id, args.startup_delay)
+    finally:
+        signal.signal(signal.SIGTERM, previous)
 
 
 if __name__ == "__main__":

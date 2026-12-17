@@ -43,7 +43,8 @@ def bot_nav():
                now_local=Mock(return_value=datetime(2026, 12, 24)), ensure_referral_code=lambda _: "0000",
                _broadcast_claim_lock=asyncio.Lock(),
                message_journal=NS(service_message=nullcontext, suppress=nullcontext),
-               broadcast_manager=NS(_recipients=Mock(return_value=[{"tg_id": 41}, {"tg_id": 42}])),
+               broadcast_manager=NS(start_broadcast=Mock(return_value={"job_id":"sample","status":{"total":2}})),
+               logger=Mock(),
                user_events=NS(safe_record_event=Mock()),
                bot=NS(send_message=AsyncMock(), send_photo=AsyncMock(), send_video=AsyncMock(), send_document=AsyncMock()),
                MANUAL_USER_REQUEST_ID=2704, get_messages_panel_url=lambda: "https://example.org/messages",
@@ -120,7 +121,7 @@ async def _draft(nav, state, kind="message", body="Важно <1> & тест"):
     assert "Черновик" in preview.args[0] and html.escape(body[:360]) in preview.args[0]
     buttons = preview.kwargs["reply_markup"].inline_keyboard[0]
     assert len(buttons) == 2 and all(len(b.callback_data.encode()) <= 64 for b in buttons)
-    reply = NS(chat=msg.chat, edit_text=AsyncMock(), answer=AsyncMock())
+    reply = NS(chat=msg.chat, message_id=30, edit_text=AsyncMock(), answer=AsyncMock())
     return [NS(data=b.callback_data, message=reply, from_user=actor) for b in buttons]
 
 
@@ -130,20 +131,48 @@ async def _tap(nav, state, event):
 
 
 @pytest.mark.parametrize("kind", ["message", "photo", "document", "video"])
-def test_broadcast_double_tap_delivers_original_once(bot_nav, kind):
+def test_broadcast_double_tap_queues_original_once(bot_nav, kind):
     async def run():
         state = FSMContext(MemoryStorage(), StorageKey(bot_id=1, user_id=7, chat_id=7))
         await bot_nav.prompt_admin_broadcast(NS(answer=AsyncMock()), state)
         body = "🔥<&\">" * 90
         _, send = await _draft(bot_nav, state, kind, body)
-        bot_nav.broadcast_manager._recipients.assert_not_called()
+        start = bot_nav.broadcast_manager.start_broadcast
+        start.assert_not_called()
+        # A deferred acknowledgement could overwrite the worker's final edit.
+        start.side_effect = lambda **_: send.message.edit_text.assert_awaited_once()
         await asyncio.gather(_tap(bot_nav, state, send), _tap(bot_nav, state, send))
         assert await state.get_state() is None and not await state.get_data()
-        bot_nav.broadcast_manager._recipients.assert_called_once_with()
-        api = getattr(bot_nav.bot, "send_" + kind)
-        payload = {"text": body} if kind == "message" else {kind: "full", "caption": body}
-        assert [c.kwargs for c in api.await_args_list] == [dict(chat_id=i, **payload) for i in (41, 42)]
-        bot_nav.user_events.safe_record_event.assert_called_once()
+        start.assert_called_once_with(
+            actor="admin:7", message=body, kind="text" if kind == "message" else kind,
+            telegram_file_id="" if kind == "message" else "full", admin_chat_id=7, admin_message_id=30,
+        )
+        send.message.edit_text.assert_awaited_once()
+        send.message.answer.assert_not_awaited()
+        getattr(bot_nav.bot, "send_" + kind).assert_not_awaited()
+        bot_nav.user_events.safe_record_event.assert_not_called()
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("stage", ["preview", "queue"])
+def test_broadcast_failed_launch_does_not_replay_confirmed_draft(bot_nav, stage):
+    async def run():
+        state = FSMContext(MemoryStorage(), StorageKey(bot_id=1, user_id=7, chat_id=7))
+        await bot_nav.prompt_admin_broadcast(NS(answer=AsyncMock()), state)
+        _, send = await _draft(bot_nav, state)
+        start = bot_nav.broadcast_manager.start_broadcast
+        if stage == "queue":
+            start.side_effect = RuntimeError("internal detail")
+        else:
+            send.message.edit_text.side_effect = [RuntimeError("internal detail"), None]
+        await _tap(bot_nav, state, send)
+        await _tap(bot_nav, state, send)
+        assert start.call_count == (1 if stage == "queue" else 0)
+        assert await state.get_state() is None and not await state.get_data()
+        notice = send.message.edit_text.await_args.args[0]
+        assert "проверьте статус" in notice and "internal detail" not in notice
+        send.message.answer.assert_not_awaited()
+        bot_nav.bot.send_message.assert_not_awaited()
     asyncio.run(run())
 
 
@@ -177,7 +206,7 @@ def test_broadcast_stale_confirmation_never_sends(bot_nav, reason):
         elif reason == "restart":
             state = FSMContext(MemoryStorage(), state.key)
         await _tap(bot_nav, state, send)
-        bot_nav.broadcast_manager._recipients.assert_not_called()
+        bot_nav.broadcast_manager.start_broadcast.assert_not_called()
         bot_nav.bot.send_message.assert_not_awaited()
         bot_nav.user_events.safe_record_event.assert_not_called()
     asyncio.run(run())
@@ -198,7 +227,7 @@ def test_legacy_cancel_does_not_consume_new_preview(bot_nav):
         assert await state.get_state() == bot_nav.FSMStates.confirm_broadcast.state
         await _tap(bot_nav, state, cancel)
         await _tap(bot_nav, state, send)
-        bot_nav.broadcast_manager._recipients.assert_not_called()
+        bot_nav.broadcast_manager.start_broadcast.assert_not_called()
     asyncio.run(run())
 
 @pytest.mark.parametrize("when, expected", [

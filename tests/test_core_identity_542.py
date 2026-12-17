@@ -2,12 +2,11 @@
 import ast
 import logging
 import sqlite3
-import traceback
-import types
 from contextlib import contextmanager
-from datetime import datetime, timezone
 from pathlib import Path
 import pytest
+
+from test_broadcast_resume import outbox
 
 APP=Path(__file__).resolve().parents[1]/'app'
 def node(file,name):
@@ -35,20 +34,22 @@ def test_release_cleanup_failure_does_not_abort_success():
         exec(compile(ast.Module(body=assignments+[n], type_ignores=[]), "cleanup", "exec"), env)
     assert sorted(attempted) == ["guard", "release-backup", "sync-backup"]
 
-@pytest.mark.parametrize('success',[True,False])
-def test_broadcast_records_each_success_and_terminal_failure(tmp_path,success):
-    statuses=[];sent=[];journals=[]
-    manager=types.SimpleNamespace(read_manifest=lambda j:{'job_id':j,'kind':'text','message':'synthetic','recipients':[{'tg_id':910001},{'tg_id':910002}]},write_status=lambda *a,**kw:statuses.append({'state':a[1],**kw}),log_path=lambda j:tmp_path/'broadcast.log',read_status=lambda j:{'progress':3})
-    class Client:
-        def __init__(self,*a,**kw):pass
-        def __enter__(self):return self
-        def __exit__(self,*a):pass
-    payload={'result':{'message_id':123}} if success else {'_http_status':403}
-    env={'Any':object,'Path':Path,'datetime':datetime,'timezone':timezone,'os':__import__('os'),'time':types.SimpleNamespace(sleep=lambda _:None),'traceback':traceback,'broadcast_manager':manager,'httpx':types.SimpleNamespace(Client=Client,Timeout=lambda *a,**kw:None),'config':types.SimpleNamespace(),'message_journal':types.SimpleNamespace(record_outgoing_sync=lambda *a,**kw:journals.append(kw)),'_telegram_call':lambda c,m,**kw:(sent.append(kw['data']['chat_id']) or (success,payload,'synthetic')),'_set_telegram_delivery_state':lambda *a,**kw:None,'_journal_text':lambda m:m['message'],'_journal_message_id':lambda p:123,'_record_result':lambda *a:None,'_is_terminal_recipient_error':lambda *a:True}
-    assert function('broadcast_worker.py','run',env)('synthetic')==0
-    assert sent==[910001,910002]
-    assert len(journals)==2
-    assert statuses[-1]['state']=='completed'
+@pytest.mark.parametrize('success', [True, False])
+def test_broadcast_records_each_success_and_terminal_failure(outbox, success):
+    targets = [910001, 910002]
+    job = outbox.enqueue(targets)
+    outbox.reject = not success
+    assert outbox.worker.run(job) == 0
+    assert outbox.calls == targets
+    assert [target for target, _ in outbox.events] == targets
+    for _, event in outbox.events:
+        assert event["success"] is success
+        assert event["delivery_status"] == ("delivered" if success else "failed")
+    status = outbox.manager.read_status(job)
+    assert status["state"] == "completed"
+    assert (status["delivered"], status["failed"]) == ((2, 0) if success else (0, 2))
+    recipients = outbox.manager._recipients()
+    assert [row["tg_id"] for row in recipients] == (targets if success else [])
 
 @pytest.mark.parametrize('trusted,expected',[({123456:'verified_handle'},'verified_handle'),({123456:''},None),({},None)])
 def test_identity_normalization_is_idempotent(trusted,expected):
