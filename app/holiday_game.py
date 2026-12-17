@@ -1,0 +1,190 @@
+"""Festive game. A Telegram player owns the turn, the shared profile owns the bonus."""
+from __future__ import annotations
+
+import hashlib
+import json
+import logging
+import secrets
+
+import config
+import db
+from holiday_calendar import greeting
+from services import holiday_reward, subscriptions
+from time_utils import now_local
+
+log = logging.getLogger(__name__)
+
+
+def _enabled(now):
+    return bool(greeting(getattr(config, "BOT_NEW_YEAR_THEME", "auto"), now.date()))
+
+
+def _candidate(conn, player_id, now):
+    row = conn.execute(
+        """SELECT owner.tg_id,owner.uuid,owner.email,owner.sub_id,owner.expiry_time
+             FROM users player
+             LEFT JOIN telegram_profile_links link ON link.telegram_id=player.tg_id
+             JOIN users owner ON owner.tg_id=COALESCE(link.profile_tg_id,player.tg_id)
+             LEFT JOIN telegram_profile_links parent ON parent.telegram_id=owner.tg_id
+            WHERE player.tg_id=? AND player.tg_id>0 AND owner.tg_id>0
+              AND COALESCE(player.registration_status,'active')='active'
+              AND COALESCE(owner.registration_status,'active')='active'
+              AND COALESCE(parent.profile_tg_id,owner.tg_id)=owner.tg_id
+              AND owner.enable=1 AND (owner.expiry_time=0 OR owner.expiry_time>?)""",
+        (player_id, int(now.timestamp() * 1000)),
+    ).fetchone()
+    if not row or not all(str(value or "").strip() for value in tuple(row)[1:4]):
+        return None
+    owner, uid, email, sub_id, expiry = tuple(row)
+    fingerprint = hashlib.sha256(json.dumps((owner, uid, email, sub_id)).encode()).hexdigest()
+    return int(owner), fingerprint, "vip" if expiry == 0 else "reward"
+
+
+def _profile(conn, player_id, now):
+    """Only finite subscriptions can enter the award queue."""
+    candidate = _candidate(conn, player_id, now)
+    return candidate[:2] if candidate and candidate[2] == "reward" else None
+
+
+def _turn(conn, player_id, day):
+    row = conn.execute("SELECT * FROM holiday_plays WHERE player_id=? AND play_date=?",
+                       (player_id, day)).fetchone()
+    return dict(row) if row else None
+
+
+def offer(player_id: int, db_path=None) -> str:
+    """One local menu lookup. A zero expiry means a VIP game without a prize."""
+    now = now_local()
+    if not _enabled(now):
+        return ""
+    with db.connect(db_path) as conn:
+        candidate = _candidate(conn, player_id, now)
+        if not candidate or _turn(conn, player_id, now.date().isoformat()):
+            return ""
+        return candidate[2]
+
+
+def available(player_id: int, db_path=None) -> bool:
+    return bool(offer(player_id, db_path))
+
+
+def _settle(row, db_path):
+    key = (row["player_id"], row["play_date"], row["owner_id"], row["profile_hash"])
+    identity = (row["owner_id"], row["profile_hash"])
+
+    def save_plan(plan):
+        # Commit before calling 3x-ui. A saved plan is never a license to
+        # retry a POST, even if the previous process died before the reply.
+        with db.connect(db_path) as conn:
+            if _profile(conn, row["player_id"], now_local()) != identity:
+                raise RuntimeError("Профиль участника изменился")
+            updated = conn.execute(
+                """UPDATE holiday_plays SET plan=? WHERE player_id=? AND play_date=?
+                     AND owner_id=? AND profile_hash=? AND state='pending' AND plan IS NULL""",
+                (json.dumps(plan, separators=(",", ":")), *key),
+            )
+            if updated.rowcount != 1:
+                raise RuntimeError("Повторная выдача приза запрещена")
+
+    try:
+        if not row["plan"]:
+            with db.connect(db_path) as conn:
+                if _profile(conn, row["player_id"], now_local()) != identity:
+                    return False
+        plan = json.loads(row["plan"]) if row["plan"] is not None else None
+        if row["plan"] is not None and not isinstance(plan, dict):
+            return False
+        target = holiday_reward.grant_day_sync(row["owner_id"], plan, save_plan, db_path)
+        with db.connect(db_path) as conn:
+            updated = conn.execute(
+                """UPDATE holiday_plays SET state='won',expiry_time=?
+                     WHERE player_id=? AND play_date=? AND owner_id=? AND profile_hash=?
+                     AND state='pending' AND plan IS NOT NULL""",
+                (target, *key),
+            )
+            return updated.rowcount == 1
+    except Exception as error:
+        log.warning("Новогодний бонус ожидает сверки (%s)", type(error).__name__)
+        return False
+
+
+def _settle_queue(identity, db_path, *, verify_only=False):
+    """Call only under the same advisory lock as payments and renewals."""
+    with db.connect(db_path) as conn:
+        pending = conn.execute(
+            """SELECT * FROM holiday_plays WHERE owner_id=? AND profile_hash=? AND state='pending'
+                ORDER BY CASE WHEN plan IS NOT NULL THEN 0 ELSE 1 END,play_date,created_at,player_id
+                LIMIT 20""", identity,
+        ).fetchall()
+    for item in pending:
+        row = dict(item)
+        if not row["plan"]:
+            if verify_only:
+                break
+            with db.connect(db_path) as conn:
+                if _profile(conn, row["player_id"], now_local()) != identity:
+                    continue
+        if not _settle(row, db_path):
+            # Two unresolved plans for the same profile could claim one
+            # extension twice. Keep later winners safely recorded instead.
+            break
+
+
+def recheck_pending(db_path=None):
+    """Boot reconciliation is read-only on 3x-ui. Never replay a draw."""
+    if not _enabled(now_local()):
+        return
+    with db.connect(db_path) as conn:
+        rows = conn.execute(
+            """SELECT DISTINCT owner_id,profile_hash FROM holiday_plays
+                WHERE state='pending' AND plan IS NOT NULL ORDER BY owner_id,profile_hash LIMIT 20"""
+        ).fetchall()
+    for row in rows:
+        with subscriptions._subscription_identity_lock_sync(row[0], db_path):
+            _settle_queue(tuple(row), db_path, verify_only=True)
+
+
+def play(player_id: int, guess: int, expected_day: str, db_path=None, *,
+         expected_mode: str | None = None) -> dict:
+    if type(guess) is not int or not 1 <= guess <= 9:
+        return {"status": "invalid"}
+    now = now_local()
+    if not _enabled(now):
+        return {"status": "off"}
+    if now.date().isoformat() != expected_day:
+        return {"status": "stale"}
+    with db.connect(db_path) as conn:
+        candidate = _candidate(conn, player_id, now)
+    if not candidate or (expected_mode is not None and candidate[2] != expected_mode):
+        return {"status": "ineligible"}
+    owner_id, fingerprint, mode = candidate
+    profile = (owner_id, fingerprint)
+    with subscriptions._subscription_identity_lock_sync(owner_id, db_path):
+        now = now_local()
+        if not _enabled(now):
+            return {"status": "off"}
+        if now.date().isoformat() != expected_day:
+            return {"status": "stale"}
+        with db.connect(db_path) as conn:
+            if _candidate(conn, player_id, now) != candidate:
+                return {"status": "ineligible"}
+            row = _turn(conn, player_id, expected_day)
+            repeat = row is not None
+            if row is None:
+                drawn = secrets.randbelow(9) + 1
+                created = conn.execute(
+                    """INSERT INTO holiday_plays(player_id,play_date,owner_id,guess,drawn,state,profile_hash)
+                       VALUES(?,?,?,?,?,?,?) ON CONFLICT(player_id,play_date) DO NOTHING""",
+                    (player_id, expected_day, owner_id, guess, drawn,
+                     "vip" if mode == "vip" else ("pending" if guess == drawn else "lost"), fingerprint),
+                )
+                repeat = created.rowcount != 1
+                row = _turn(conn, player_id, expected_day)
+            if not row or (row["owner_id"], row["profile_hash"]) != profile:
+                return {"status": "ineligible"}
+        if row["state"] == "pending":
+            _settle_queue(profile, db_path)
+            with db.connect(db_path) as conn:
+                row = _turn(conn, player_id, expected_day)
+        return dict(status=row["state"], guess=row["guess"], drawn=row["drawn"],
+                    expiry_time=row["expiry_time"], repeat=repeat)

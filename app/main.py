@@ -38,6 +38,7 @@ from sqlalchemy.exc import DBAPIError
 
 import config as config
 import whitelist_help
+import holiday_ui
 from update_manager import current_version
 import cabinet_service
 import bot_devices
@@ -645,6 +646,10 @@ class EventJournalMiddleware(BaseMiddleware):
                 event_type, text, metadata = "admin_broadcast_input", "Подготовка рассылки", {}
             elif is_callback and str(source.data or "").startswith("broadcast:"):
                 event_type, text, metadata = "admin_broadcast_action", "Проверка рассылки", {}
+            elif (is_message and data.get("raw_state") == FSMStates.wait_for_holiday_guess.state
+                  and re.fullmatch(r"[1-9]", (source.text or "").strip())):
+                # Game moves are not new messages to support.
+                event_type, text, metadata = "holiday_guess", "Ход в новогодней игре", {}
             else:
                 event_type, text, metadata = incoming_event_payload(event, source)
             # Conversation history is useful but must not delay every Telegram
@@ -766,6 +771,7 @@ def _schedule_event_record(function: Callable[..., Any], *args: Any, **kwargs: A
     task.add_done_callback(_event_journal_tasks.discard)
 
 class FSMStates(StatesGroup):
+    wait_for_holiday_guess = State()
     wait_for_receipt = State()
     wait_for_admin_msg = State()
     wait_for_user_support_msg = State()
@@ -962,14 +968,8 @@ def register_referral_user(
 
 def new_year_greeting() -> str:
     """Resolve the current service-local theme on each screen, including after midnight."""
-    mode = str(getattr(config, "BOT_NEW_YEAR_THEME", "auto") or "auto").strip().lower()
-    if mode == "off":
-        return ""
-    today = now_local().date()
-    in_season = (today.month == 12 and today.day >= 15) or (today.month == 1 and today.day <= 10)
-    if mode != "on" and not in_season:
-        return ""
-    return "С наступающим Новым годом!" if today.month == 12 else "С Новым годом!"
+    from holiday_calendar import greeting
+    return greeting(getattr(config, "BOT_NEW_YEAR_THEME", "auto"), now_local().date())
 
 
 def new_year_garland() -> str:
@@ -995,6 +995,13 @@ def get_user_menu(user_id: int, user: dict | None = None, *, festive: bool | Non
     else:
         builder.button(text="💳 Купить подписку", style="primary", callback_data="menu:buy")
         builder.button(text=subscription_label, style="success" if festive else None, callback_data="menu:stats")
+    # The subscription can belong to a family, but the daily turn is personal.
+    game_mode = ""
+    if festive and active and user and user.get("expiry_time") not in (None, "") and int(user["expiry_time"]) >= 0:
+        game_mode = holiday_ui.offer(user_id)
+        if game_mode:
+            label = "🎄 Угадай число · VIP" if game_mode == "vip" else "🎁 Угадай число · +1 день"
+            builder.button(text=label, callback_data=f"holiday:start:{now_local().date().isoformat()}")
     builder.button(text="📘 Подключение", callback_data="menu:faq")
     builder.button(text="🛜 Белые списки", callback_data="menu:whitelist")
     show_devices = bool(user and has_subscription(user))
@@ -1016,7 +1023,7 @@ def get_user_menu(user_id: int, user: dict | None = None, *, festive: bool | Non
     optional = int(show_devices) + int(bool(personal_cabinet_url)) + int(user_id in config.ADMIN_IDS)
     first = 2 if active else 1
     pairs, single = divmod(5 - first + 2 * bool(user) + optional, 2)
-    builder.adjust(first, *([2] * pairs + [1] * (single + bool(community_url))))
+    builder.adjust(first, *([1] if game_mode else []), *([2] * pairs + [1] * (single + bool(community_url))))
     return builder.as_markup()
 
 
@@ -1738,6 +1745,14 @@ async def process_referral_code(msg: Message, state: FSMContext):
 
     await send_registration_prompt(bot, int(msg.chat.id))
 
+@dp.callback_query(F.data.startswith("holiday:"))
+async def holiday_button(call: CallbackQuery, state: FSMContext):
+    if await holiday_ui.handle_button(
+        call, state, FSMStates.wait_for_holiday_guess, safe_callback_answer, new_year_greeting,
+    ):
+        await send_home(call.message, call.from_user.id)
+
+
 @dp.callback_query(F.data.startswith("menu:"))
 async def dynamic_user_menu(call: CallbackQuery, state: FSMContext):
     if not call.message:
@@ -2110,6 +2125,8 @@ async def leave_admin_form(handler, event: CallbackQuery, data: dict):
     action = event.data or ""
     navigation = ("admin:", "menu:", "crm_page:", "crmv_", "faq:", "connect:",
                   "whitelist:", "device:", "family:", "show_instruction")
+    if raw_state == FSMStates.wait_for_holiday_guess.state and action.startswith(navigation):
+        await data["state"].clear()
     if (
         raw_state in {FSMStates.wait_for_broadcast_msg.state, FSMStates.confirm_broadcast.state, FSMStates.wait_for_manual_username.state}
         and event.from_user.id in config.ADMIN_IDS and event.message
@@ -2122,9 +2139,12 @@ async def leave_admin_form(handler, event: CallbackQuery, data: dict):
 
 
 async def clear_admin_form(msg: Message, state: FSMContext) -> None:
+    current = await state.get_state()
+    if current == FSMStates.wait_for_holiday_guess.state:
+        await state.clear()
+        return
     if msg.from_user.id not in config.ADMIN_IDS:
         return
-    current = await state.get_state()
     if current in {FSMStates.wait_for_broadcast_msg.state, FSMStates.confirm_broadcast.state, FSMStates.wait_for_manual_username.state}:
         await state.clear()
         if current == FSMStates.wait_for_manual_username.state:
@@ -2132,6 +2152,12 @@ async def clear_admin_form(msg: Message, state: FSMContext) -> None:
 
 
 # Register commands and old reply buttons before free-text form handlers.
+@dp.message(FSMStates.wait_for_holiday_guess, Command("cancel"), F.chat.type == "private")
+async def cancel_holiday_guess(msg: Message, state: FSMContext):
+    await state.clear()
+    await send_home(msg, msg.from_user.id)
+
+
 @dp.message(Command("cancel"), F.from_user.id.in_(config.ADMIN_IDS))
 @dp.message(F.text.in_({"✖ Отменить выдачу", "❌ Отмена рассылки"}), F.from_user.id.in_(config.ADMIN_IDS))
 async def cancel_admin_input(msg: Message, state: FSMContext):
@@ -2361,7 +2387,7 @@ class ActivePurchaseReceiptFilter(BaseFilter):
         if not msg.from_user or msg.chat.type != "private":
             return False
         active_state = await state.get_state()
-        if active_state not in (None, FSMStates.wait_for_receipt.state):
+        if active_state not in (None, FSMStates.wait_for_receipt.state, FSMStates.wait_for_holiday_guess.state):
             return False
         quote_data = await asyncio.to_thread(
             get_purchase_quote_sync, int(msg.from_user.id), config.DB_PATH,
@@ -3450,6 +3476,19 @@ async def manual_grant_process(msg: Message, state: FSMContext):
         reply_markup=get_admin_menu(),
     )
 
+@dp.message(FSMStates.wait_for_holiday_guess, F.chat.type == "private", F.text, ~F.text.startswith("/"))
+async def holiday_guess(msg: Message, state: FSMContext):
+    await holiday_ui.handle_guess(msg, state, FSMStates.wait_for_holiday_guess, new_year_greeting)
+
+
+async def recheck_holiday_awards():
+    try:
+        import holiday_game
+        await asyncio.to_thread(holiday_game.recheck_pending)
+    except Exception as error:
+        logger.warning("Не удалось сверить новогодние выигрыши (%s)", type(error).__name__)
+
+
 async def main():
     global bot
     token = str(getattr(config, "BOT_TOKEN", "") or "").strip()
@@ -3559,9 +3598,13 @@ async def main():
     except Exception:
         logger.exception("Не удалось сбросить кнопку Telegram Mini App")
     await bot.delete_webhook(drop_pending_updates=True)
+    # Keep one strong reference for the lifetime of polling. There is no periodic retry.
+    awards = asyncio.create_task(recheck_holiday_awards()) if new_year_greeting() else None
     try:
         await dp.start_polling(bot)
     finally:
+        if awards is not None:
+            await awards
         await message_journal.shutdown()
         await bot.session.close()
 
