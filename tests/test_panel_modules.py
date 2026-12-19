@@ -80,15 +80,19 @@ def test_bot_and_panel_use_same_payer_notice(approved):
     notice = load("services/payment_notifications").payer_notice
     api, send = AsyncMock(), Mock()
     help_markup = Mock(return_value=object())
+    events = []
     scope = dict(payer_notice=notice, bot=api, telegram_send=send, payment_help_markup=help_markup,
+                 push_service=SimpleNamespace(schedule_event=events.append),
                  message_journal=SimpleNamespace(service_message=nullcontext))
     for file, name in (("main.py", "notify_payment_payer"), ("webapp.py", "_notify_payment_payer")):
         tree = ast.parse((APP / file).read_text(encoding="utf-8"))
         tree.body = [node for node in tree.body if getattr(node, "name", "") == name]
         exec(compile(tree, file, "exec"), scope)
-    for payer in (None, 0, -1, 12345, 99):
+    payers = (None, 0, -1, 12345, 99)
+    for payer in payers:
         asyncio.run(scope["notify_payment_payer"](payer, 12345, 17, approved))
         scope["_notify_payment_payer"](payer, 12345, 17, approved)
+    assert events == ["payment-approved" if approved else "payment-declined"] * (2 * len(payers))
     send.assert_called_once()
     api.send_message.assert_awaited_once_with(
         chat_id=99, text=send.call_args.args[1],

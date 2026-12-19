@@ -16,15 +16,34 @@ DAY = 86400000
 START = 2000000000000
 
 
-@pytest.fixture
-def model(monkeypatch, tmp_path):
-    # Avoid loading live configuration and DB engines, including in an isolated run.
+@pytest.fixture(scope="module")
+def subscription_modules():
+    # Other suites may evict xui_api after subscriptions has bound its functions.
+    # Isolate the package and its adapters together, then restore the caller's modules.
     root = Path(__file__).resolve().parents[1] / "app"
-    config = SimpleNamespace(DB_PATH=str(tmp_path / "model.sqlite"), PAYMENT_PRICE=100)
-    monkeypatch.syspath_prepend(str(root))
-    monkeypatch.setitem(sys.modules, "config", config)
-    from services import subscriptions as s, xui_api as x
-    monkeypatch.setattr(s, "config", config)
+    local = {"services", "config", "db", "db_transaction", "user_events", "referral_rewards", "time_utils"}
+    with pytest.MonkeyPatch.context() as patch:
+        patch.syspath_prepend(str(root))
+        for name in list(sys.modules):
+            if name.split(".")[0] in local:
+                patch.delitem(sys.modules, name)
+        sys.modules["config"] = SimpleNamespace(DB_PATH=None, PAYMENT_PRICE=100)
+        try:
+            from services import subscriptions as s, xui_api as x
+            assert s.get_client_record_sync is x.get_client_record_sync
+            assert s.database_adapter is x.database_adapter is x.user_events.database_adapter
+            yield s, x
+        finally:
+            for name in list(sys.modules):
+                if name.split(".")[0] in local:
+                    sys.modules.pop(name)
+
+
+@pytest.fixture
+def model(subscription_modules, monkeypatch, tmp_path):
+    s, x = subscription_modules
+    config = s.config
+    monkeypatch.setattr(config, "DB_PATH", str(tmp_path / "model.sqlite"))
     monkeypatch.setattr(x, "time", SimpleNamespace(time=lambda: START / 1000 - 20 * 86400,
                                                    sleep=lambda _: None))
     lock = threading.Lock()

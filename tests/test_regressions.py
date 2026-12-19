@@ -95,8 +95,13 @@ def test_new_user_menu_and_stats():
     menu = ns['get_user_menu'](1, {'enable': 1, 'expiry_time': 0})
     assert len(menu.inline_keyboard[0]) == 1
     assert menu.inline_keyboard[0][0].text == '💳 Купить подписку'
-    active = ns['get_user_menu'](1, {'uuid': 'paid', 'enable': 1, 'expiry_time': 0})
-    assert any('Продлить' in b.text for row in active.inline_keyboard for b in row)
+    active = ns['get_user_menu'](1, {'uuid': 'paid', 'enable': 1, 'expiry_time': 4_000_000_000_000})
+    assert any('Продлить' in b.text and b.callback_data == 'menu:buy' for row in active.inline_keyboard for b in row)
+    for expiry in (0, -86_400_000):  # VIP and term pending first connection
+        special = ns['get_user_menu'](1, {'uuid': 'paid', 'enable': 1, 'expiry_time': expiry})
+        assert special.inline_keyboard[0][0].callback_data == 'menu:stats'
+        assert all(b.callback_data != 'menu:buy' and 'Продлить' not in b.text
+                   for row in special.inline_keyboard for b in row)
     answer = AsyncMock()
     asyncio.run(ns['send_user_stats'](types.SimpleNamespace(answer=answer), 1, 'alice'))
     assert 'Активной подписки нет' in answer.call_args.args[0]
@@ -110,6 +115,7 @@ def test_expired_subscription_stats_uses_the_shared_warning_color():
         import pytest
         pytest.skip("aiogram is not installed in this isolated QA environment")
     from aiogram.utils.keyboard import InlineKeyboardBuilder
+    from services.subscription_status import has_active_subscription, has_subscription
     billing_stub = types.SimpleNamespace(
         payment_profile_id=lambda tg_id, _path: tg_id,
         subscription_label=lambda _user: 'Подписка истекла',
@@ -118,7 +124,7 @@ def test_expired_subscription_stats_uses_the_shared_warning_color():
     ns = functions('main.py', ['send_user_stats'], {
         'Message': object, 'InlineKeyboardBuilder': InlineKeyboardBuilder, 'asyncio': asyncio,
         'billing': billing_stub, 'config': types.SimpleNamespace(DB_PATH='unused'),
-        'has_active_subscription': lambda _user: False,
+        'has_active_subscription': has_active_subscription, 'has_subscription': has_subscription,
         'refresh_telegram_identity': lambda *_args: None,
         'logger': types.SimpleNamespace(debug=lambda *_args: None),
         'resolve_user': AsyncMock(return_value={'enable': 1, 'expiry_time': 1, 'email': 'expired@example.test'}),

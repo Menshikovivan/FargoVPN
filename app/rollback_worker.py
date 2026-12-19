@@ -69,6 +69,53 @@ def prepare_files(backup: Path, target: Path, staged: Path) -> None:
         raise RuntimeError("Скопированное окружение не содержит исполняемого Python")
 
 
+def require_compatible_holiday_game(target: Path, staged: Path) -> None:
+    """A file rollback cannot restore the old one-play-per-day unique key."""
+    game = staged / "holiday_game.py"
+    if not game.is_file():
+        return
+    # Inspect literal SQL without importing archived modules or trusting VERSION.
+    # Older games also update awards by player/day, so checking row counts or
+    # the configured daily limit would not establish compatibility.
+    insert = re.compile(r"\binsert\s+into\s+(?:public\.)?holiday_plays\s*\(([^)]*)\)", re.I)
+    tree = ast.parse(game.read_bytes())
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Constant) and isinstance(node.value, str):
+            match = insert.search(node.value.replace('"', ''))
+            if match and not re.search(r"\battempt_no\b", match[1], re.I):
+                break
+    else:
+        return
+
+    # Only the installed configuration is trusted. Avoid db.engine(), whose
+    # connect hook also attempts CREATE SCHEMA. Never include a DSN in status.
+    try:
+        import psycopg
+        from pg_cli import connection_options
+        from postgresql_rollback import configured_dsn
+        options = connection_options(configured_dsn(target))
+        options.update(connect_timeout=5, options="-c default_transaction_read_only=on -c statement_timeout=5000")
+        with psycopg.connect(**options) as conn:
+            multiple = conn.execute("""
+                SELECT EXISTS (
+                    SELECT 1 FROM pg_catalog.pg_constraint c
+                    JOIN pg_catalog.pg_attribute a
+                      ON a.attrelid=c.conrelid AND a.attnum=ANY(c.conkey)
+                    WHERE c.conrelid=pg_catalog.to_regclass('public.holiday_plays')
+                      AND c.contype='p' AND a.attname='attempt_no'
+                )
+            """).fetchone()[0]
+    except Exception:
+        raise RuntimeError("Не удалось проверить совместимость старой игры с PostgreSQL. "
+                           "Службы не остановлены. Проверьте подключение к БД и повторите откат.") from None
+    if multiple:
+        raise RuntimeError(
+            "Старая игра несовместима с несколькими попытками в текущей БД. Службы не остановлены. "
+            "Выберите снимок с поддержкой нескольких попыток (с 5.4.1). Для возврата старой версии "
+            "восстановите её с парной копией БД на отдельном стенде и сверьте новые оплаты и призы."
+        )
+
+
 def read_units(sidecar: Path) -> dict[str, tuple[bytes, int]]:
     units = {}
     if sidecar.is_symlink():
@@ -246,6 +293,7 @@ def _run_locked(job_id, backup):
         work.chmod(0o700)
         staged, old = work / "staged", work / "current"
         prepare_files(backup, target, staged)
+        require_compatible_holiday_game(target, staged)
         if not incoming and RESUME_UNIT in original and not (staged / "broadcast_checkpoint.py").is_file():
             # A legacy snapshot without a sidecar would otherwise inherit
             # a boot command its worker cannot handle.

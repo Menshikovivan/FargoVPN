@@ -42,7 +42,7 @@ def _list(rows, url, *, profile=False):
             family = f'<small>Владелец подписки · {owner}</small>'
         if row["state"] == "vip":
             family += "<small>Без начисления дней</small>"
-        head = _date(row["play_date"])
+        head = _date(row["play_date"]) + f" · Попытка {int(row['attempt_no'])}"
         if not profile:
             head = player + f"<small>{head}</small>"
         items.append(f"""<li class="holiday-turn"><div>{head}{family}</div>
@@ -68,13 +68,13 @@ def render(connection, url, player=None, page=1, *, profile=False):
     if profile and not totals["played"]:
         return ""
     rows = connection.execute(
-        """SELECT h.play_date,h.player_id,h.owner_id,h.state,h.guess,h.drawn,
+        """SELECT h.play_date,h.attempt_no,h.player_id,h.owner_id,h.state,h.guess,h.drawn,
                   COALESCE(NULLIF(u.username,''),u.display_name) AS player_name,
                   COALESCE(NULLIF(o.username,''),o.display_name) AS owner_name
            FROM holiday_plays h
            LEFT JOIN users u ON h.player_id=u.tg_id
            LEFT JOIN users o ON h.owner_id=o.tg_id""" + where +
-        " ORDER BY h.play_date DESC, h.created_at DESC, h.player_id DESC LIMIT ? OFFSET ?",
+        " ORDER BY h.play_date DESC, h.created_at DESC, h.player_id DESC, h.attempt_no DESC LIMIT ? OFFSET ?",
         (*params, size, offset)).fetchall()
     links = []
     def link(label, number=1, account=player):

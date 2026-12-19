@@ -47,3 +47,222 @@
   #cascade-speed-table thead th { font-size: 12px; }
   #cascade-speed-table tbody th, #cascade-speed-table tbody td { font-size: 14px; }
 }
+
+/* These two tables used to inherit the column widths of the audit log. */
+.monitoring-grid > .table-wrap > table {
+  width: 100% !important;
+  min-width: 0 !important;
+  table-layout: auto;
+  font-variant-numeric: tabular-nums;
+}
+.monitoring-grid > .table-wrap > table th { width: auto; }
+.monitoring-grid > .table-wrap > table :is(th, td) { vertical-align: middle; }
+.monitoring-grid > .table-wrap:not(#mon-xui-nodes-card) :is(th, td):not(:nth-child(2)),
+#mon-xui-nodes-card :is(th, td):nth-child(n+5) {
+  white-space: nowrap;
+  text-align: right;
+}
+.monitoring-grid > .table-wrap:not(#mon-xui-nodes-card) :is(th, td):first-child { text-align: left; }
+.monitoring-grid > .table-wrap:not(#mon-xui-nodes-card) th:not(:nth-child(2)) { width: 18%; }
+#mon-xui-nodes-card[hidden] { display: none !important; }
+#mon-xui-nodes-card .badge { max-width: 100%; white-space: normal; }
+#mon-xui-nodes-card td:nth-child(2) { color: var(--muted); }
+@media (max-width: 700px) {
+  .monitoring-grid > .table-wrap:not(#mon-xui-nodes-card) th:not(:nth-child(2)) { width: 1%; }
+  .monitoring-grid > .table-wrap:not(#mon-xui-nodes-card) :is(th, td) {
+    padding: 10px clamp(4px, 1.4vw, 8px);
+    font-size: 13px;
+    line-height: 1.4;
+    word-break: normal !important;
+  }
+}
+@media (max-width: 1090px) {
+  /* Keep the same cells and headings before and after the telemetry refresh. */
+  #mon-xui-nodes-card :is(table, tbody) { display: block; }
+  #mon-xui-nodes-card thead {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip-path: inset(50%);
+    white-space: nowrap;
+  }
+  #mon-xui-nodes tr {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    grid-template-areas: "name name status" "address address version" "down up ping";
+    align-items: center;
+    gap: 5px 8px;
+    border-top: 1px solid var(--line-soft);
+    padding: 14px 0;
+  }
+  #mon-xui-nodes tr:last-child { padding-bottom: 0; }
+  #mon-xui-nodes-card #mon-xui-nodes td {
+    min-width: 0;
+    padding: 0;
+    border: 0;
+    text-align: left;
+    line-height: 1.4;
+    font-size: 13px;
+    word-break: normal !important;
+  }
+  #mon-xui-nodes-card #mon-xui-nodes td:first-child { grid-area: name; font-size: 15px; font-weight: 650; }
+  #mon-xui-nodes td:nth-child(2) { grid-area: address; }
+  #mon-xui-nodes-card #mon-xui-nodes td:nth-child(3) { grid-area: status; text-align: right; }
+  #mon-xui-nodes-card #mon-xui-nodes td:nth-child(4) { grid-area: version; text-align: right; color: var(--muted); }
+  #mon-xui-nodes td:nth-child(5) { grid-area: down; }
+  #mon-xui-nodes td:nth-child(6) { grid-area: up; }
+  #mon-xui-nodes-card #mon-xui-nodes td:nth-child(7) { grid-area: ping; text-align: right; }
+  #mon-xui-nodes td:nth-child(n+5)::before {
+    display: block;
+    margin-top: 5px;
+    font-size: 12px;
+    color: var(--muted);
+    font-weight: 400;
+  }
+  #mon-xui-nodes td:nth-child(5)::before { content: '↓ Приём'; }
+  #mon-xui-nodes td:nth-child(6)::before { content: '↑ Отдача'; }
+  #mon-xui-nodes td:nth-child(7)::before { content: 'Ping'; }
+}
+
+/* Time series share a scale inside each plot, never across different units. */
+#mon-history {
+  --line-a: var(--cyan);
+  --line-b: var(--yellow);
+  font-variant-numeric: tabular-nums;
+  container-type: inline-size;
+}
+#mon-history [hidden], #mon-history .history-status:empty { display: none; }
+#mon-history h2 { margin: 0; }
+#mon-history .history-head, #mon-history .history-caption, #mon-history figcaption {
+  display: flex;
+  gap: 6px 12px;
+  align-items: baseline;
+  flex-wrap: wrap;
+  justify-content: space-between;
+}
+#mon-history .history-head { align-items: center; }
+#mon-history .history-periods {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  border: 1px solid var(--line-soft);
+  border-radius: var(--radius-sm);
+  padding: 3px;
+  background: var(--surface-3);
+}
+#mon-history .history-periods button {
+  --action-bg: transparent;
+  --action-text: var(--muted);
+  min-height: 40px;
+  padding: 5px 12px !important;
+  white-space: nowrap !important;
+}
+#mon-history .history-periods button:hover { --action-text: var(--text); --action-bg: var(--surface-2); }
+#mon-history .history-periods button[aria-pressed=true] { --action-text: var(--primary-ink); --action-bg: var(--blue); }
+#mon-history :is(button, .history-graph):focus-visible { outline: 2px solid var(--blue); outline-offset: 3px; }
+#mon-history .history-detail, #mon-history .history-status {
+  margin: 10px 0 0;
+  font-size: 13px;
+  line-height: 1.45;
+  color: var(--muted);
+}
+#mon-history .history-status { color: var(--yellow); }
+#mon-history .history-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px;
+  margin-top: 16px;
+}
+#mon-history .history-panel {
+  margin: 0;
+  min-width: 0;
+  padding: 14px 16px;
+  border: 1px solid var(--line-soft);
+  border-radius: var(--radius-sm);
+  background: var(--surface-3);
+}
+#mon-history figcaption strong { color: var(--text); font-size: 16px; }
+#mon-history figcaption, #mon-history .history-caption, #mon-history .history-empty {
+  font-size: 13px;
+  line-height: 1.4;
+  color: var(--muted);
+}
+#mon-history .history-empty { margin: 14px 0 0; }
+#mon-history .history-legend {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 20px;
+  margin: 8px 0 12px;
+  font-size: 13px;
+  color: var(--muted);
+}
+#mon-history .history-legend span { display: flex; align-items: center; gap: 6px; }
+#mon-history .history-legend span::before {
+  content: '';
+  border-top: 2px solid var(--line-a);
+  width: 14px;
+}
+#mon-history .history-legend strong { color: var(--line-a); font-size: 16px; }
+#mon-history .history-legend span + span::before { border-color: var(--line-b); border-top-style: dashed; }
+#mon-history .history-legend span + span strong { color: var(--line-b); }
+#mon-history .history-plot {
+  display: grid;
+  grid-template-columns: max-content minmax(0, 1fr);
+  grid-template-rows: 106px auto;
+  gap: 6px 10px;
+  margin: 18px 4px 8px 0;
+  color: var(--muted);
+  font-size: 12px;
+}
+#mon-history .history-graph {
+  position: relative;
+  min-width: 0;
+  cursor: crosshair;
+  touch-action: pan-y;
+  border-block: 1px solid var(--line-soft);
+  background: linear-gradient(var(--line-soft), var(--line-soft)) center / 100% 1px no-repeat;
+}
+#mon-history .history-graph svg { display: block; width: 100%; height: 100%; overflow: visible; }
+#mon-history .history-graph path {
+  stroke: var(--line-a);
+  stroke-width: 2;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+  vector-effect: non-scaling-stroke;
+  fill: none;
+}
+#mon-history .history-graph path + path { stroke: var(--line-b); stroke-dasharray: 5 4; }
+#mon-history .history-y, #mon-history .history-x { display: flex; justify-content: space-between; line-height: 16px; }
+#mon-history .history-y { flex-direction: column; text-align: right; margin-block: -7px; }
+#mon-history .history-x { grid-column: 2; }
+#mon-history .history-caption span { color: var(--yellow); }
+#mon-history .history-cursor {
+  position: absolute;
+  top: 0;
+  height: 100%;
+  width: 1px;
+  background: var(--line);
+  pointer-events: none;
+}
+#mon-history .history-cursor i {
+  position: absolute;
+  transform: translate(-50%, -50%);
+  width: 9px;
+  height: 9px;
+  border-radius: 50%;
+  border: 2px solid var(--surface-3);
+  background: var(--line-a);
+}
+#mon-history .history-cursor i + i { background: var(--line-b); }
+@container (max-width: 685px) {
+  #mon-history .history-grid { grid-template-columns: minmax(0, 1fr); gap: 8px; }
+}
+@container (max-width: 480px) {
+  #mon-history .history-periods { flex: 1 1 100%; }
+  #mon-history .history-periods button { padding: 5px !important; min-height: 42px; }
+  #mon-history .history-panel { padding: 12px; }
+  #mon-history .history-legend { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
+  #mon-history .history-legend span { display: grid; grid-template-columns: auto 1fr; gap: 2px 6px; }
+  #mon-history .history-legend strong { grid-column: 2; }
+  #mon-history .history-plot { grid-template-rows: 88px auto; }
+}

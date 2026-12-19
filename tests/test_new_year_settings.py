@@ -130,6 +130,42 @@ assert "XUI_PANEL_URL" in saved[-1]
 assert "BOT_NEW_YEAR_THEME" not in saved[-1]
 assert "BOT_WELCOME_TEXT" not in saved[-1]
 assert "Новое приветствие" in check_page("off")
+# Authenticated administration: old forms preserve the limit and invalid input cannot restart the bot.
+for daily in (1, 3, 9, 2):
+    response = client.post("/settings", data={**form, "holiday_attempts": str(daily)})
+    assert response.status_code == 303
+    assert saved[-1]["BOT_HOLIDAY_ATTEMPTS"] == daily
+    output = check_page("off").split('name="holiday_attempts"', 1)[1].split('</select>', 1)[0]
+    assert f'<option value="{daily}" selected>' in output and output.count("<option") == 9
+for invalid in ("0", "10", "", "2.5", "-1", "two"):
+    before = len(saved), len(restarts)
+    response = client.post("/settings", data={**form, "holiday_attempts": invalid})
+    assert response.status_code == 303 and before == (len(saved), len(restarts))
+response = client.post("/settings", data=form)
+assert response.status_code == 303 and "BOT_HOLIDAY_ATTEMPTS" not in saved[-1]
+assert config.BOT_HOLIDAY_ATTEMPTS == 2
+
+# The separate connection save, monitoring and user card must keep their authorization boundaries.
+from services import monitor_history, car_memes
+monitor_history.history = lambda hours: dict(hours=hours, speed=[], disk=[])
+for h in (24, 168, 720):
+    response = client.get("/api/monitoring/history", params={"hours": h})
+    assert response.json()["hours"] == h and "no-store" in response.headers["cache-control"]
+assert client.get("/api/monitoring/history?hours=1").status_code == 400
+assert TestClient(web.app).get("/api/monitoring/history").status_code in (401, 303)
+assert "push-cascade-health" in check_page("off")
+car_memes._known = lambda uid: "example_driver"
+car_memes.recipient = lambda: (11,"example_driver")
+car_memes.ROOT = __import__("pathlib").Path.cwd()
+path = "/users/id/11/car-memes"
+assert client.post(path, data={"mode": "on"}).status_code == 403
+assert client.post("/users/id/12/car-memes", data={"mode": "on", "csrf_token": form["csrf_token"]}).status_code == 404
+assert client.post(path, data={"mode": "maybe", "csrf_token": form["csrf_token"]}).status_code == 400
+with __import__("tempfile").TemporaryDirectory() as work:
+    car_memes.ROOT = __import__("pathlib").Path(work)
+    for mode in ("on","off"):
+        assert client.post(path, data={"mode": mode, "csrf_token": form["csrf_token"]}).status_code == 303
+        assert car_memes.status(11)["enabled"] == (mode == "on")
 print("Seasonal setting HTTP checks passed")
 '''
     result = subprocess.run(

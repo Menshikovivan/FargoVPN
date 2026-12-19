@@ -36,12 +36,15 @@ def test_payment_queue_controls(status, minutes, actions):
 
 def test_payer_not_notified_twice_or_given_owner_details():
     send = Mock()
+    events = []
     notice = load_functions("app/services/payment_notifications.py", {"payer_notice"})
-    scope = load_functions("app/webapp.py", {"_notify_payment_payer"}, telegram_send=send, payer_notice=notice.payer_notice)
+    scope = load_functions("app/webapp.py", {"_notify_payment_payer"}, telegram_send=send,
+                           payer_notice=notice.payer_notice, push_service=SimpleNamespace(schedule_event=events.append))
     for payer in (None, 0, -5, 123456):
         scope._notify_payment_payer(payer, 123456, 7, True)
     send.assert_not_called()
     scope._notify_payment_payer(9, 123456, 7, True)
+    assert events == ["payment-approved"] * 5
     send.assert_called_once()
     assert send.call_args.args[0] == 9
     assert "123456" not in send.call_args.args[1]

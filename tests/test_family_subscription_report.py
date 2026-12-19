@@ -309,7 +309,7 @@ def test_home_menu_passes_current_telegram_identity_to_cabinet_link():
     asyncio.run(namespace["send_home"](message, 10, "alice", "Alice Example"))
 
     resolve_user.assert_awaited_once_with(10, None)
-    get_user_menu.assert_awaited_once_with(10, None, "alice", "Alice Example")
+    get_user_menu.assert_awaited_once_with(10, None, "alice", "Alice Example", menu_client={})
 
 
 def test_subscription_report_recovers_same_id_telegram_handles_and_links_by_username():

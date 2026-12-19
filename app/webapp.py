@@ -3448,6 +3448,104 @@ def holiday_log(request: Request, player: int = 0, page_number: int = 1):
     return page(request, "Новогодняя игра", header + stats, "logs")
 
 
+def _profile_connections(extra):
+    from datetime import datetime
+    import ipaddress
+    rows = []
+    for item in (extra.get("ips") or [])[-20:]:
+        data = item if isinstance(item, dict) else {"ip": item}
+        try:
+            ip = str(ipaddress.ip_address(str(data.get("ip") or "").strip()))
+        except ValueError:
+            continue
+        node = data.get("node")
+        stamp = data.get("time")
+        when = ""
+        if isinstance(stamp, str):
+            try:
+                when = datetime.fromisoformat(stamp.replace("Z", "+00:00")).strftime("%d.%m.%Y %H:%M:%S")
+            except ValueError:
+                pass
+        label = f"<span>{when}</span>" if when else ""
+        if isinstance(node, (int, str)) and str(node).strip():
+            label += f"<small>Узел {html.escape(str(node)[:80])}</small>"
+        rows.append((when, f"<li><code>{html.escape(ip)}</code>{label}</li>"))
+    if rows and all(t for t, _ in rows):
+        rows.sort(key=lambda pair: datetime.strptime(pair[0], "%d.%m.%Y %H:%M:%S"), reverse=True)
+    def group(part):
+        return '<ul class="profile-ip-list">' + "".join(row for _, row in part) + '</ul>'
+    out = '<section id="client-traffic" class="card profile-connections"><h3>Последние подключения</h3>'
+    out += group(rows[:3]) if rows else '<p class="muted">Нет данных об адресах подключений.</p>'
+    if len(rows) > 3:
+        out += f'<details><summary>Ещё {len(rows)-3}</summary>{group(rows[3:])}</details>'
+    transfer = extra.get("traffic") or {}
+    def amount(key):
+        try:
+            n = int(transfer.get(key))
+            return n if n >= 0 else None
+        except (ValueError, TypeError, OverflowError):
+            return None
+    up, down = amount("up"), amount("down")
+    total = up + down if up is not None and down is not None else None
+    out += '<h3>Трафик 3x-ui</h3><dl class="profile-transfer">'
+    for title, size in (("↑ Отправлено", up), ("↓ Получено", down), ("Всего", total)):
+        value = fmt_bytes(size) if size is not None else "—"
+        out += f"<div><dt>{title}</dt><dd>{html.escape(value)}</dd></div>"
+    out += "</dl>"
+    if extra.get("error"):
+        out += '<p class="muted">Часть данных 3x-ui временно недоступна.</p>'
+    return out + "</section>"
+
+
+def _car_meme_card(request, tg_id):
+    from services import car_memes
+    try:
+        info = car_memes.status(tg_id)
+    except (OSError, KeyError, TypeError, ValueError):
+        return '<section class="card"><h2>Автомемы</h2><p>Хранилище недоступно. Отправка приостановлена.</p></section>'
+    if not info:
+        return ""
+    state, command, caption = (("Включено", "off", "Отключить мемы") if info["enabled"]
+                               else ("Выключено", "on", "Включить мемы"))
+    hint = {
+        "sent": "Последний мем отправлен.",
+        "unknown": "Доставка не подтверждена. Повторять этот мем не будем.",
+        "reserved": "Мем отмечен для отправки. Доставка пока не подтверждена.",
+        "check": "Не удалось проверить адресата в Telegram.",
+        "identity": "Данные адресата изменились. Отправка остановлена.",
+        "empty": "Ищем новые мемы. Повторять старые не будем.",
+    }.get(info["result"], "")
+    due = max(0, int(info["due"]) - int(time.time()))
+    if info["enabled"]:
+        hint += (" Следующая отправка в течение минуты." if not due
+                 else f" До следующей отправки около {(due+59)//60} мин.")
+    else:
+        hint += " После включения первый доступный мем уйдёт автоматически."
+    action = html.escape(public_path(f"/users/id/{tg_id}/car-memes"), quote=True)
+    token = html.escape(session_csrf_token(request), quote=True)
+    return f"""<section class="card car-meme-card"><div class="section-title">
+<h2>Автомемы</h2><span class="badge">{state}</span></div>
+<p>VW Polo и Škoda Rapid · одно фото каждые 4 часа без звука.</p>
+<p>В запасе <b>{info['count']} из {car_memes.CAPACITY}</b> · из интернета {info['ready']}</p>
+<p class="muted">{hint}</p>
+<form action="{action}" method="post">
+<input type="hidden" name="csrf_token" value="{token}">
+<button type="submit" name="mode" value="{command}">{caption}</button></form></section>"""
+
+
+@app.post("/users/id/{tg_id}/car-memes")
+def toggle_car_memes(request: Request, tg_id: int, mode: str = Form(), csrf_token: str = Form("")):
+    require_auth(request, csrf_token)
+    from services import car_memes
+    if mode not in ("on", "off"):
+        raise HTTPException(400)
+    if not car_memes.toggle(tg_id, car_memes._known(tg_id), mode == "on", int(time.time())):
+        raise HTTPException(404)
+    audit(str(request.session.get("user", "web")), "car_memes", mode)
+    set_flash(request, "Автомемы включены" if mode == "on" else "Автомемы отключены", "ok")
+    return RedirectResponse(public_path(f"/users/id/{tg_id}"), 303)
+
+
 @app.get("/users/id/{tg_id}", response_class=HTMLResponse)
 def user_detail_page(request: Request, tg_id: int):
     require_auth(request)
@@ -3488,8 +3586,8 @@ def user_detail_page(request: Request, tg_id: int):
         for x in linked_rows
     ) or '<li>Дополнительных аккаунтов нет</li>'
     price_value = "" if row.get("custom_payment_price") is None else str(row["custom_payment_price"])
-    family_link_html = f'<div class="setting"><label>Семейные Telegram аккаунты</label><p>Каждый аккаунт должен самостоятельно открыть одноразовую ссылку и пройти проверку PIN. Аккаунт с собственной VPN подпиской привязать нельзя.</p><ul>{linked_html}</ul><form method="post" action="/users/id/{int(tg_id)}/family-link"><input type="hidden" name="csrf_token" value="{html.escape(session_csrf_token(request), quote=True)}"><button class="secondary" type="submit">Создать ссылку привязки на 30 минут</button></form></div>'
-    billing_html = f'<div class="card" style="margin-top:14px"><h2>Оплата и семейный тариф</h2><p>Статус: <b>{html.escape(profile_status)}</b> · Telegram аккаунтов: <b>{profile_links}</b> · сумма за период: <b>{profile_price} ₽</b></p><p>Индивидуальная сумма заменяет автоматический тариф. Пустое поле снова включает расчёт по числу аккаунтов.</p><form method="post" action="/users/id/{int(tg_id)}/payment-price"><div class="setting"><label for="custom-payment-price">Индивидуальная сумма, ₽</label><input id="custom-payment-price" name="amount" type="number" min="{0 if row.get("custom_payment_price") == 0 else 1}" max="100000000" step="1" value="{html.escape(price_value, quote=True)}" placeholder="Автоматически"></div><button>Сохранить сумму</button></form></div>' + family_link_html
+    family_link_html = f'<div class="card profile-family"><h2>Семейные аккаунты Telegram</h2><p>Каждый аккаунт должен самостоятельно открыть одноразовую ссылку и пройти проверку PIN. Аккаунт с собственной VPN подпиской привязать нельзя.</p><ul>{linked_html}</ul><form method="post" action="/users/id/{int(tg_id)}/family-link"><input type="hidden" name="csrf_token" value="{html.escape(session_csrf_token(request), quote=True)}"><button class="secondary" type="submit">Создать ссылку привязки на 30 минут</button></form></div>'
+    billing_html = f'<div class="card profile-payment"><h2>Оплата и семейный тариф</h2><p>Статус: <b>{html.escape(profile_status)}</b> · Telegram аккаунтов: <b>{profile_links}</b> · сумма за период: <b>{profile_price} ₽</b></p><p>Индивидуальная сумма заменяет автоматический тариф. Пустое поле снова включает расчёт по числу аккаунтов.</p><form method="post" action="/users/id/{int(tg_id)}/payment-price"><div class="setting"><label for="custom-payment-price">Индивидуальная сумма, ₽</label><input id="custom-payment-price" name="amount" type="number" min="{0 if row.get("custom_payment_price") == 0 else 1}" max="100000000" step="1" value="{html.escape(price_value, quote=True)}" placeholder="Автоматически"></div><button>Сохранить сумму</button></form></div>' + family_link_html
     # Opening the conversation is the read action. Clear the compact counter
     # before rendering even if an imported/older database contains a stale
     # cursor. A message committed after this transaction is counted normally.
@@ -3530,17 +3628,7 @@ def user_detail_page(request: Request, tg_id: int):
         except Exception as error:
             LOGGER.warning("Не удалось получить комментарий клиента 3x-ui TG ID %s: %s", tg_id, error)
     xui_extra = fetch_client_extra_sync(str(row.get("email") or "")) if str(row.get("email") or "").strip() else {"traffic": {}, "ips": [], "error": ""}
-    xui_ips = xui_extra.get("ips") if isinstance(xui_extra.get("ips"), list) else []
-    xui_traffic = xui_extra.get("traffic") if isinstance(xui_extra.get("traffic"), dict) else {}
-    xui_ip_tags = " ".join(f'<span>{html.escape(str(ip))}</span>' for ip in xui_ips)
-    if not xui_ip_tags:
-        xui_ip_tags = '<span class="muted">3x-ui пока не вернула IP</span>'
-    xui_extra_html = (
-        f'<div class="setting"><label>Последние IP подключения (3x-ui)</label><div class="compact-tags">{xui_ip_tags}</div></div>'
-        f'<div class="setting"><label>Сводка трафика 3x-ui</label><div class="detail-inline-stats"><span>↑ {fmt_bytes(xui_traffic.get("up"))}</span><span>↓ {fmt_bytes(xui_traffic.get("down"))}</span><span>Всего {fmt_bytes(int(xui_traffic.get("up") or 0)+int(xui_traffic.get("down") or 0))}</span></div></div>'
-    )
-    if xui_extra.get("error"):
-        xui_extra_html += f'<div class="muted">Дополнительные данные 3x-ui недоступны: {html.escape(str(xui_extra["error"]))}</div>'
+    xui_extra_html = _profile_connections(xui_extra)
     xui_bind_url = public_path(f"/users/{tg_id}/bind-3xui")
     xui_clients_url = public_path(f"/api/users/{tg_id}/xui-clients")
     try:
@@ -3571,17 +3659,25 @@ def user_detail_page(request: Request, tg_id: int):
     )
     display_label_html = _panel_user_link(tg_id, display_label, username=row.get("username"))
     hwid_url = public_path(f"/api/users/{int(tg_id)}/hwids")
-    expiry_caption = fmt_date(int(row.get('expiry_time') or 0)) if billing.has_subscription(row) and profile_status != 'Не зарегистрирован' else 'Нет подписки'
+    expiry_ms = int(row.get("expiry_time") or 0)
+    expiry_caption = "Нет подписки"
+    if billing.has_subscription(row) and profile_status != "Не зарегистрирован":
+        expiry_caption = fmt_date(expiry_ms)
+        if expiry_ms > 0:
+            expiry_caption = ("Истекла " if expiry_ms <= time.time()*1000 else "До ") + expiry_caption
     body = f'''<header><div><h1>{display_label_html}</h1><div class="subtitle">Карточка, Telegram-привязка, переписка и журнал действий</div></div><a class="button secondary" href="/users">Назад</a></header>
+<nav class="quick-profile" aria-label="Разделы карточки">
+<a href="#client-chat">Чат</a><a href="#client-traffic">Трафик</a><a href="#client-devices">Устройства</a><a href="#client-data">Данные</a></nav>
 <div class="profile-overview"><div class="profile-overview-subscription"><section class="card profile-subscription-card"><div class="section-title"><h2>Подписка</h2><span class="badge">{html.escape(profile_status)}</span></div><p class="profile-expiry">{html.escape(expiry_caption)}</p><form method="post" action="/users/{int(tg_id)}/days" class="profile-days-form"><input type="hidden" name="csrf_token" value="{html.escape(session_csrf_token(request), quote=True)}"><input type="hidden" name="return_to" value="detail"><label for="profile-days">Изменить срок в днях</label><div class="actions"><input id="profile-days" name="days" type="number" min="-3650" max="3650" step="1" value="30" required><button type="submit">Изменить срок</button></div><small class="muted">Отрицательное значение сокращает срок подписки.</small></form></section>{billing_html}</div>
-<section class="card profile-hwids" aria-labelledby="profile-hwids-title"><div class="section-title"><h2 id="profile-hwids-title">Устройства</h2><span id="profile-hwids-count" class="badge"></span></div><p class="muted">Зарегистрированные устройства по данным 3x-ui. Приложения не всегда передают модель устройства.</p><div id="profile-hwids-list" aria-live="polite">Загрузка…</div><p class="muted">Удаляется запись 3x-ui; устройство может появиться снова. Это не гарантирует отключение VPN.</p></section></div>
+<section id="client-devices" class="card profile-hwids" aria-labelledby="profile-hwids-title"><div class="section-title"><h2 id="profile-hwids-title">Устройства</h2><span id="profile-hwids-count" class="badge"></span></div><p class="muted">Зарегистрированные устройства по данным 3x-ui. Приложения не всегда передают модель устройства.</p><div id="profile-hwids-list" aria-live="polite">Загрузка…</div><p class="muted">Удаление записи в 3x-ui не отключает VPN. Устройство может появиться снова.</p></section>{xui_extra_html}</div>
 {_holiday_summary(tg_id)}
-<div class="chat-layout"><div class="profile-left-column"><div class="card"><div class="section-title"><h2>Чат с пользователем</h2><span class="badge {'warn' if disabled else 'good'}">{'Нет TG ID' if disabled else 'Telegram подключён'}</span></div>
+{_car_meme_card(request, tg_id)}
+<div class="chat-layout" id="client-chat"><div class="profile-left-column"><div class="card"><div class="section-title"><h2>Чат с пользователем</h2><span class="badge {'warn' if disabled else 'good'}">{'Нет TG ID' if disabled else 'Telegram подключён'}</span></div>
 {('<div class="notice">Сначала восстановите или укажите положительный Telegram ID. Ник сам по себе не позволяет боту написать пользователю.</div>' if disabled else '')}
 <p id="profile-chat-sync" class="muted" role="status" hidden></p><div id="chat-window" class="chat-window">{event_html or '<div class="empty-state">История пока пуста. Новые сообщения и действия появятся здесь.</div>'}</div>
-<form id="chat-form" class="chat-compose" method="post" action="/users/{tg_id}/message" enctype="multipart/form-data"><div class="chat-compose-main"><textarea name="message" maxlength="4096" {'disabled' if disabled else ''} placeholder="Сообщение или подпись к фото/видео"></textarea><label class="chat-attachment"><span>＋ Фото или видео</span><input name="media" type="file" accept="image/*,video/*" {'disabled' if disabled else ''}><small>До {media_limit} МБ; для медиа подпись — до 1024 символов.</small></label></div><button {'disabled' if disabled else ''}>Отправить</button></form></div>{referral_html}</div>
-<div class="card"><h2>Идентификация</h2><div class="setting"><label>Проверка Telegram по нику</label><div class="actions"><button type="button" class="secondary" id="telegram-lookup-button">🔎 Найти Telegram ID по @username</button>{('<button type="button" class="secondary" id="telegram-link-button">🔗 Запросить привязку через Telegram</button>' if tg_id <= 0 else '')}</div><div id="telegram-lookup-result" class="muted" style="margin-top:10px;white-space:pre-wrap"></div><div id="telegram-link-result" class="notice" style="display:none;margin-top:10px;word-break:break-all"></div></div><form method="post" action="/users/id/{tg_id}/identity"><div class="setting"><label for="identity-tg-id">Telegram ID</label><input name="new_tg_id" type="number" id="identity-tg-id" min="1" value="{tg_id if tg_id > 0 else ''}" required></div><div class="setting"><label for="identity-username">Telegram @username</label><input name="username" id="identity-username" value="{html.escape(str(row.get('username') or ''))}" maxlength="100"></div><label class="check-row"><input type="checkbox" name="overwrite_positive" value="1"> Подтверждаю замену существующего положительного ID</label><button>Сохранить и синхронизировать 3x-ui</button></form>
-<hr style="border:0;border-top:1px solid var(--line);margin:14px 0">{xui_extra_html}<hr style="border:0;border-top:1px solid var(--line);margin:14px 0"><div class="card" style="margin-bottom:14px"><div class="section-title"><h2>Комментарий пользователя</h2><span class="badge">Синхронизируется с 3x-ui</span></div><p class="muted">Введите имя или произвольный комментарий. Telegram ID, @username и привязка остаются отдельными и не изменяются.</p><form method="post" action="/users/id/{tg_id}/comment"><div class="setting"><label for="profile-comment">Комментарий</label><input name="comment" id="profile-comment" value="{html.escape(xui_comment, quote=True)}" maxlength="255" placeholder="Например, семейная подписка" autocomplete="off"></div><button>Сохранить комментарий</button></form></div><div class="setting"><label>Email 3x-ui</label><div class="code">{html.escape(str(row.get('email') or '—'))}</div></div><div class="setting"><label>UUID</label><div class="code">{html.escape(str(row.get('uuid') or '—'))}</div></div><div class="setting"><label>Источник привязки</label><div>{html.escape(identity_source)}</div></div><div class="setting"><label>Ключ регистрации</label><div class="code">{html.escape(str(row.get('referred_by_code') or '—'))}</div></div><div class="setting"><label>Зарегистрирован по приглашению</label><div>{_panel_user_link(row.get("referred_by_tg_id"), _panel_user_label(int(row.get("referred_by_tg_id") or 0), row.get("referred_by_username"), comment=row.get("referred_by_notes"))) if row.get("referred_by_tg_id") else "Нет данных"}</div></div><div class="setting"><label>Собственный ключ приглашения</label><div class="code">{html.escape(str(row.get('referral_code') or '—'))}</div></div><div class="setting"><label>Дата регистрации</label><div>{html.escape(str(row.get('registered_at') or '—'))}</div></div><div class="setting"><label>Последнее обновление</label><div>{html.escape(str(row.get('identity_updated_at') or '—'))}</div></div><div class="card" style="margin-top:14px"><div class="section-title"><h2>Назначить существующий клиент 3x-ui</h2><span class="badge warn">Администратор</span></div><p class="muted">Выберите локального пользователя FargoVPN и существующий клиент 3x-ui. Новый client не создаётся: UUID, subId, срок и текущая подписка выбранного client сохраняются. Если у обоих пользователей уже есть самостоятельные профили, назначение останавливается для проверки администратора; автоматического объединения нет.</p><div class="two"><div class="setting"><label for="bind-target-user">Пользователь FargoVPN</label><select id="bind-target-user">{bind_user_options or f'<option value="{tg_id}">{html.escape(str(row.get("username") or "Без имени"))} · TG {tg_id}</option>'}</select></div><div class="setting"><label for="bind-xui-search">Поиск клиента 3x-ui</label><input id="bind-xui-search" type="search" placeholder="Email, UUID, имя или TG ID" inputmode="search" autocomplete="off" autocapitalize="none" autocorrect="off" spellcheck="false" aria-autocomplete="none" enterkeyhint="search" data-1p-ignore="true" data-lpignore="true" data-bwignore="true" data-form-type="other"></div></div><div class="actions"><button type="button" class="secondary" id="bind-xui-search-button">Найти клиентов</button></div><div id="bind-xui-result" class="xui-bind-results muted" style="margin-top:10px">Нажмите «Найти клиентов», чтобы получить актуальный список из 3x-ui.</div><form id="bind-xui-form" method="post" action="{html.escape(xui_bind_url, quote=True)}" style="display:none;margin-top:12px"><input type="hidden" name="email" id="bind-xui-email"><input type="hidden" name="new_tg_id" id="bind-xui-target"><input type="hidden" name="username" id="bind-xui-username" value="{html.escape(str(row.get('username') or ''), quote=True)}"><input type="hidden" name="confirm" value="1"><div class="notice" id="bind-xui-confirm-text"></div><button type="submit">Подтвердить назначение подписки</button></form></div></div></div>'''
+<form id="chat-form" class="chat-compose" method="post" action="/users/{tg_id}/message" enctype="multipart/form-data"><div class="chat-compose-main"><textarea aria-label="Сообщение или подпись к фото или видео" name="message" maxlength="4096" {'disabled' if disabled else ''} placeholder="Сообщение или подпись к фото/видео"></textarea><label class="chat-attachment"><span>＋ Фото или видео</span><input name="media" type="file" accept="image/*,video/*" {'disabled' if disabled else ''}><small>До {media_limit} МБ; для медиа подпись — до 1024 символов.</small></label></div><button {'disabled' if disabled else ''}>Отправить</button></form></div>{referral_html}</div>
+<div id="client-data" class="card profile-identity"><h2>Идентификация</h2><div class="setting"><p class="muted">Проверка Telegram по нику</p><div class="actions"><button type="button" class="secondary" id="telegram-lookup-button">🔎 Найти Telegram ID по @username</button>{('<button type="button" class="secondary" id="telegram-link-button">🔗 Запросить привязку через Telegram</button>' if tg_id <= 0 else '')}</div><div id="telegram-lookup-result" class="muted" style="margin-top:10px;white-space:pre-wrap"></div><div id="telegram-link-result" class="notice" style="display:none;margin-top:10px;word-break:break-all"></div></div><form method="post" action="/users/id/{tg_id}/identity"><div class="setting"><label for="identity-tg-id">Telegram ID</label><input name="new_tg_id" type="number" id="identity-tg-id" min="1" value="{tg_id if tg_id > 0 else ''}" required></div><div class="setting"><label for="identity-username">Telegram @username</label><input name="username" id="identity-username" value="{html.escape(str(row.get('username') or ''))}" maxlength="100"></div><label class="check-row"><input type="checkbox" name="overwrite_positive" value="1"> Подтверждаю замену существующего положительного ID</label><button>Сохранить и синхронизировать 3x-ui</button></form>
+<div class="card" style="margin-bottom:14px"><div class="section-title"><h2>Комментарий пользователя</h2><span class="badge">Синхронизируется с 3x-ui</span></div><p class="muted">Введите имя или произвольный комментарий. Telegram ID, @username и привязка остаются отдельными и не изменяются.</p><form method="post" action="/users/id/{tg_id}/comment"><div class="setting"><label for="profile-comment">Комментарий</label><input name="comment" id="profile-comment" value="{html.escape(xui_comment, quote=True)}" maxlength="255" placeholder="Например, семейная подписка" autocomplete="off"></div><button>Сохранить комментарий</button></form></div><div class="profile-facts"><div class="setting"><label>Email 3x-ui</label><div class="code">{html.escape(str(row.get('email') or '—'))}</div></div><div class="setting"><label>UUID</label><div class="code">{html.escape(str(row.get('uuid') or '—'))}</div></div><div class="setting"><label>Источник привязки</label><div>{html.escape(identity_source)}</div></div><div class="setting"><label>Ключ регистрации</label><div class="code">{html.escape(str(row.get('referred_by_code') or '—'))}</div></div><div class="setting"><label>Зарегистрирован по приглашению</label><div>{_panel_user_link(row.get("referred_by_tg_id"), _panel_user_label(int(row.get("referred_by_tg_id") or 0), row.get("referred_by_username"), comment=row.get("referred_by_notes"))) if row.get("referred_by_tg_id") else "Нет данных"}</div></div><div class="setting"><label>Собственный ключ приглашения</label><div class="code">{html.escape(str(row.get('referral_code') or '—'))}</div></div><div class="setting"><label>Дата регистрации</label><div>{html.escape(str(row.get('registered_at') or '—'))}</div></div><div class="setting"><label>Последнее обновление</label><div>{html.escape(str(row.get('identity_updated_at') or '—'))}</div></div></div><div class="card" style="margin-top:14px"><div class="section-title"><h2>Назначить существующий клиент 3x-ui</h2><span class="badge warn">Администратор</span></div><p class="muted">Выберите локального пользователя FargoVPN и существующий клиент 3x-ui. Новый client не создаётся: UUID, subId, срок и текущая подписка выбранного client сохраняются. Если у обоих пользователей уже есть самостоятельные профили, назначение останавливается для проверки администратора; автоматического объединения нет.</p><div class="two"><div class="setting"><label for="bind-target-user">Пользователь FargoVPN</label><select id="bind-target-user">{bind_user_options or f'<option value="{tg_id}">{html.escape(str(row.get("username") or "Без имени"))} · TG {tg_id}</option>'}</select></div><div class="setting"><label for="bind-xui-search">Поиск клиента 3x-ui</label><input id="bind-xui-search" type="search" placeholder="Email, UUID, имя или TG ID" inputmode="search" autocomplete="off" autocapitalize="none" autocorrect="off" spellcheck="false" aria-autocomplete="none" enterkeyhint="search" data-1p-ignore="true" data-lpignore="true" data-bwignore="true" data-form-type="other"></div></div><div class="actions"><button type="button" class="secondary" id="bind-xui-search-button">Найти клиентов</button></div><div id="bind-xui-result" class="xui-bind-results muted" style="margin-top:10px">Нажмите «Найти клиентов», чтобы получить актуальный список из 3x-ui.</div><form id="bind-xui-form" method="post" action="{html.escape(xui_bind_url, quote=True)}" style="display:none;margin-top:12px"><input type="hidden" name="email" id="bind-xui-email"><input type="hidden" name="new_tg_id" id="bind-xui-target"><input type="hidden" name="username" id="bind-xui-username" value="{html.escape(str(row.get('username') or ''), quote=True)}"><input type="hidden" name="confirm" value="1"><div class="notice" id="bind-xui-confirm-text"></div><button type="submit">Подтвердить назначение подписки</button></form></div></div></div>'''
     script = f'''<script>
 (function(){{
 const base={json.dumps(hwid_url)}, list=document.getElementById('profile-hwids-list'), count=document.getElementById('profile-hwids-count');
@@ -3693,6 +3789,7 @@ if(bindSearchButton)bindSearchButton.addEventListener('click',async()=>{{
 }});
 }})();</script>'''
     body += f'<section class="card" style="margin-top:14px"><h2>Удаление персональных данных</h2><p>Отдельное действие удаляет текущие локальные данные и отзывает доступ VPN. Обычное удаление сохраняет историю.</p><a class="button danger" href="/users/id/{int(tg_id)}/privacy">Просмотреть условия и подтвердить ID</a></section>'
+    body = '<div class="client-profile-541">' + body + "</div>"
     return page(request, "Пользователь", body, "users", script)
 
 
@@ -4831,6 +4928,8 @@ def _erase_profile_confirmed(tg_id: int, confirmed_tg_id: int, actor: str) -> di
             except Exception as error:
                 raise HTTPException(502, "Не удалось подтвердить отзыв VPN. Локальные данные сохранены; проверьте 3x-ui и повторите") from error
             try:
+                from services import car_memes
+                car_memes.forget(tg_id)
                 return privacy.erase_user_data(tg_id, confirmed_tg_id=confirmed_tg_id, actor=actor,
                                                vpn_revoked=True, identity_snapshot=row, allow_current_credentials=True)
             except Exception as error:
@@ -5655,6 +5754,15 @@ def reset_payment_processing(request: Request, payment_id: int, csrf_token: str 
     return RedirectResponse(_payment_url(request), 303)
 
 
+@app.get("/api/monitoring/history")
+def monitoring_history(request: Request, hours: int = 24):
+    require_auth(request)
+    if hours not in (24, 168, 720):
+        raise HTTPException(400, "Выберите сутки, неделю или 30 дней")
+    from services import monitor_history
+    return JSONResponse(monitor_history.history(hours=hours), headers={"Cache-Control": "no-store"})
+
+
 @app.get("/api/monitoring/cascades")
 def monitoring_cascades(request: Request):
     require_auth(request)
@@ -6276,6 +6384,10 @@ def _bot_community_url_from_form(form) -> str:
 
 
 def _bot_new_year_field() -> str:
+    from services import holiday_limit
+    maximum = holiday_limit.read()
+    limits = "".join(f'<option value="{i}"{" selected" if maximum == i else ""}>{i}</option>'
+                     for i in range(1, 10))
     mode = str(getattr(config, "BOT_NEW_YEAR_THEME", "auto")).strip().lower()
     choices = (("auto", "По календарю"), ("on", "Всегда"), ("off", "Выключено"))
     options = "".join(
@@ -6288,7 +6400,7 @@ def _bot_new_year_field() -> str:
         f'<select name="bot_new_year_theme" id="setting-bot_new_year_theme" aria-describedby="season-help">{options}</select>'
         '<div class="muted" id="season-help">По календарю — с 15 декабря по 10 января включительно, по времени сервиса. '
         'Оформление появится при следующем открытии меню пользователем или администратором. '
-        'Вместе с темой включается игра «Угадай число». У каждого участника с активной подпиской одна попытка в день. '
+        'Вместе с темой включается игра «Угадай число». Играть могут участники с действующей подпиской. '
         'За совпадение добавляется 1 день. В семье выигрыши складываются. При бессрочной подписке доступна VIP-игра без начисления дней.</div>'
         f'<details class="bot-season-example"{" hidden" if mode == "off" else ""}>'
         '<summary>Пример праздничного меню</summary>'
@@ -6303,6 +6415,9 @@ def _bot_new_year_field() -> str:
         '<div class="bot-season-keys"><span>❄️ Сводка</span><span>👥 Пользователи</span></div></div>'
         '</div><div class="muted">Показаны первые кнопки меню. Цвета зависят от приложения Telegram.</div>'
         '</details></div>'
+        '<div class="setting"><label for="setting-holiday-limit">Попыток в день на игрока</label>'
+        f'<select id="setting-holiday-limit" name="holiday_attempts" aria-describedby="attempts-info">{limits}</select>'
+        '<div class="muted" id="attempts-info">Новый день начинается в полночь по времени сервиса. Уже сделанные ходы учитываются. Если увеличить лимит с 1 до 3, после первого хода останется ещё два.</div></div>'
     )
 
 
@@ -6901,6 +7016,11 @@ def _save_settings(request: Request, form):
     support_prompt = text_value("bot_support_prompt")
     bot_community_url = _bot_community_url_from_form(form)
     new_year_settings = {}
+    if "holiday_attempts" in form:
+        attempts = text_value("holiday_attempts")
+        if attempts not in tuple("123456789"):
+            raise HTTPException(400, "Число попыток должно быть целым от 1 до 9")
+        new_year_settings["BOT_HOLIDAY_ATTEMPTS"] = int(attempts)
     if "bot_new_year_theme" in form:
         mode = text_value("bot_new_year_theme")
         if mode not in {"auto", "on", "off"}:

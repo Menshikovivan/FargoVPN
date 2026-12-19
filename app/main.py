@@ -3562,6 +3562,17 @@ async def recheck_holiday_awards():
         logger.warning("Не удалось сверить новогодние выигрыши (%s)", type(error).__name__)
 
 
+async def monitoring_loop():
+    from services import monitor_history
+    while True:
+        try:
+            for event in await asyncio.to_thread(monitor_history.collect):
+                push_service.schedule_event("cascade-health", event["title"] + ". " + event["text"])
+        except Exception as exc:
+            logger.warning("Сбор истории мониторинга отложен (%s)", type(exc).__name__)
+        await asyncio.sleep(monitor_history.INTERVAL_SECONDS)
+
+
 async def main():
     global bot
     token = str(getattr(config, "BOT_TOKEN", "") or "").strip()
@@ -3673,9 +3684,14 @@ async def main():
     await bot.delete_webhook(drop_pending_updates=True)
     # Keep one strong reference for the lifetime of polling. There is no periodic retry.
     awards = asyncio.create_task(recheck_holiday_awards()) if new_year_greeting() else None
+    from services import car_memes
+    workers = [asyncio.create_task(monitoring_loop()), asyncio.create_task(car_memes.run(bot))]
     try:
         await dp.start_polling(bot)
     finally:
+        for task in workers:
+            task.cancel()
+        await asyncio.gather(*workers, return_exceptions=True)
         if awards is not None:
             await awards
         await message_journal.shutdown()

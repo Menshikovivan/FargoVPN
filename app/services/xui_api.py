@@ -1263,7 +1263,7 @@ def fetch_client_extra_sync(email: str) -> dict[str, Any]:
         payload = request_json_sync("POST", f"panel/api/clients/ips/{quote(clean_email, safe='')}", timeout=6.0)
         obj = payload.get("obj")
         if isinstance(obj, list):
-            result["ips"] = [str(item) for item in obj if str(item).strip()][-20:]
+            result["ips"] = [item for item in obj if isinstance(item, (dict, str)) and item][-20:]
     except Exception as exc:
         errors.append(f"ips: {exc}")
     result["error"] = "; ".join(errors)[:800]

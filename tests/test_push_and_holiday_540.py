@@ -99,10 +99,10 @@ def test_season_activity_is_attributed_to_player():
         CREATE TABLE users(tg_id INTEGER,username TEXT,display_name TEXT);
         INSERT INTO users VALUES (1,'<script>',NULL),(2,'Family',NULL);
         CREATE TABLE holiday_plays(player_id INTEGER,owner_id INTEGER,play_date TEXT,guess INT,
-            drawn INT,state TEXT,created_at TEXT);
+            drawn INT,state TEXT,created_at TEXT,attempt_no INTEGER DEFAULT 1);
         INSERT INTO holiday_plays VALUES
-        (1,2,'2026-12-17',5,5,'won',''),(1,2,'2026-12-18',6,6,'pending',''),
-        (2,2,'2026-12-18',5,5,'vip',''),(2,2,'2026-12-19',8,7,'lost','');
+        (1,2,'2026-12-17',5,5,'won','',1),(1,2,'2026-12-18',6,6,'pending','',1),
+        (2,2,'2026-12-18',5,5,'vip','',1),(2,2,'2026-12-19',8,7,'lost','',1);
         """)
         everyone = holiday_panel.render(c, str)
         assert "<script>" not in everyone and "&lt;script&gt;" in everyone

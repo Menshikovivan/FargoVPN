@@ -216,7 +216,10 @@ CREATE TABLE IF NOT EXISTS holiday_plays (
     state TEXT NOT NULL CHECK (state IN ('pending', 'won', 'lost', 'vip')),
     plan TEXT, expiry_time BIGINT, profile_hash TEXT NOT NULL,
     created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
-    PRIMARY KEY (player_id, play_date),
+    attempt_no SMALLINT NOT NULL DEFAULT 1 CHECK (attempt_no BETWEEN 1 AND 9),
+    message_id BIGINT CHECK (message_id > 0),
+    PRIMARY KEY (player_id, play_date, attempt_no),
+    CONSTRAINT uq_holiday_player_message UNIQUE (player_id, message_id),
     CHECK ((guess = drawn AND state IN ('pending','won')) OR (guess <> drawn AND state = 'lost')
            OR (state = 'vip' AND plan IS NULL AND expiry_time IS NULL)),
     CHECK (state <> 'won' OR (plan IS NOT NULL AND expiry_time IS NOT NULL AND expiry_time > 0))
@@ -475,6 +478,36 @@ def _migrate_family_foreign_keys(conn) -> None:
         conn.execute(f'ALTER TABLE "{table}" ADD CONSTRAINT "{table}_{column}_fkey" FOREIGN KEY ("{column}") REFERENCES users(tg_id) ON UPDATE CASCADE ON DELETE CASCADE')
 
 
+def _migrate_holiday_plays(conn) -> None:
+    """Keep 5.4.0 draws and any in-flight plans in place as attempt one.
+
+    The ALTER locks the table until the enclosing migration commits. Read the
+    primary key after taking that lock so two upgraders cannot race the change.
+    Old rows have no Telegram message id. PostgreSQL permits multiple NULLs.
+    """
+    conn.execute("""
+        ALTER TABLE holiday_plays
+          ADD COLUMN IF NOT EXISTS attempt_no SMALLINT NOT NULL DEFAULT 1 CHECK (attempt_no BETWEEN 1 AND 9),
+          ADD COLUMN IF NOT EXISTS message_id BIGINT CHECK (message_id > 0)
+    """)
+    pk = conn.execute("""
+        SELECT c.conname, string_agg(a.attname, ',' ORDER BY k.pos)
+          FROM pg_constraint c
+          JOIN LATERAL unnest(c.conkey) WITH ORDINALITY AS k(num,pos) ON TRUE
+          JOIN pg_attribute a ON a.attrelid=c.conrelid AND a.attnum=k.num
+         WHERE c.conrelid=to_regclass('holiday_plays') AND c.contype='p'
+         GROUP BY c.conname
+    """).fetchone()
+    if pk and pk[1] == "player_id,play_date":
+        name = str(pk[0]).replace('"', '""')
+        conn.execute(f'ALTER TABLE holiday_plays DROP CONSTRAINT "{name}", '
+                     'ADD PRIMARY KEY (player_id,play_date,attempt_no)')
+    elif not pk or pk[1] != "player_id,play_date,attempt_no":
+        raise RuntimeError("Неожиданный первичный ключ истории игры")
+    conn.execute("CREATE UNIQUE INDEX IF NOT EXISTS uq_holiday_player_message "
+                 "ON holiday_plays(player_id,message_id)")
+
+
 def migrate() -> None:
     with database_adapter.connect() as conn:
         # Execute each statement independently so a prior partially-initialized
@@ -483,6 +516,7 @@ def migrate() -> None:
             conn.execute(statement)
         _ensure_columns(conn, "xui_sync_state", {"full_applied": "BIGINT NOT NULL DEFAULT 0"})
         # add columns that appeared in later 4.x releases
+        _migrate_holiday_plays(conn)
         _migrate_registration_access(conn)
         _migrate_telegram_delivery(conn)
         _ensure_columns(conn,"users",{

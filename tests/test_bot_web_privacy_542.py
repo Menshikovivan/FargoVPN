@@ -110,8 +110,13 @@ def test_secondary_telegram_id_fallback_requires_verified_positive_id():
 @pytest.mark.parametrize('name',['get_user_menu_async','get_cabinet_markup_async'])
 def test_async_menu_builders_offload_blocking_builder(name):
     calls=[]
-    def builder(*args):return 'synthetic keyboard'
-    async def to_thread(fn,*args):calls.append(fn);return fn(*args)
+    def builder(user_id,user,**kwargs):
+        assert (user_id,user)==(123,{'tg_id':123})
+        assert kwargs==({'speed_allowed':False} if name=='get_user_menu_async' else {})
+        return 'synthetic keyboard'
+    async def to_thread(fn,*args,**kwargs):
+        calls.append(fn)
+        return fn(*args,**kwargs)
     env={'Any':object,'asyncio':NS(to_thread=to_thread),'get_user_menu':builder,'get_cabinet_markup':builder}
     load('main.py',{name},env)
     assert immediate(env[name](123,{'tg_id':123}))=='synthetic keyboard'

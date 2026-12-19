@@ -10,8 +10,8 @@
     while (n >= 1024 && i < units.length - 1) { n /= 1024; i++; }
     return n.toFixed(i ? 1 : 0) + ' ' + units[i];
   };
-  const read = async path => {
-    const controller = new AbortController(); controllers.add(controller);
+  const read = async (path, controller = new AbortController()) => {
+    controllers.add(controller);
     const timeout = setTimeout(() => controller.abort(), 15000);
     try {
       const response = await fetch(api(path), {cache: 'no-store', credentials: 'same-origin', signal: controller.signal});
@@ -57,6 +57,15 @@
     try { const d = await read('/api/online-metrics'); text('mon-online', d.stale ? '—' : Math.max(0, number(d.count))); }
     catch (_) { text('mon-online', '—'); }
   };
+  // CSS changes the table's display on small screens. Preserve its semantics
+  // for accessibility trees that would otherwise flatten grid rows.
+  const nodeTable = document.querySelector('#mon-xui-nodes-card table');
+  if (nodeTable) {
+    const roles = {table: 'table', thead: 'rowgroup', tbody: 'rowgroup', tr: 'row', th: 'columnheader', td: 'cell'};
+    nodeTable.setAttribute('role', roles.table);
+    nodeTable.querySelectorAll('thead,tbody,tr,th,td').forEach(el => el.setAttribute('role', roles[el.localName]));
+    ['Приём', 'Отдача'].forEach((label, i) => nodeTable.rows[0]?.cells[i + 4]?.setAttribute('aria-label', label));
+  }
   const telemetry = async () => {
     try {
       const d = await read('/api/xui-telemetry');
@@ -76,20 +85,34 @@
       if (badge) badge.className = 'badge ' + (s.xray_state === 'running' ? 'good' : 'warn');
       const nodes = Array.isArray(d.nodes) ? d.nodes : [];
       const target = document.getElementById('mon-xui-nodes');
+      const onlineNode = n => ['online', 'running', 'ok', 'active'].includes(String(n.status).toLowerCase());
       if (target) {
-        target.replaceChildren();
-        for (const node of nodes.slice(0, 50)) {
-          const row = document.createElement('tr');
-          [node.name || 'Без имени', node.address || '—', node.status || 'unknown', node.version || '—',
-            bytes(node.net_down) + '/с', bytes(node.net_up) + '/с', number(node.latency_ms) + ' мс'].forEach(value => {
-            const cell = document.createElement('td'); cell.textContent = String(value); row.appendChild(cell);
-          });
-          target.appendChild(row);
-        }
+        const rows = nodes.slice(0, 50).map(node => {
+          const row = element('tr');
+          row.setAttribute('role', 'row');
+          const state = String(node.status || 'unknown');
+          const badge = element('span', state);
+          const down = ['offline', 'error', 'failed', 'disabled'].includes(state.toLowerCase());
+          badge.className = 'badge ' + (onlineNode(node) ? 'good' : down ? 'bad' : 'warn');
+          for (const value of [node.name || 'Без имени', node.address || '—', badge, node.version || '—',
+            bytes(node.net_down) + '/с', bytes(node.net_up) + '/с', number(node.latency_ms) + ' мс']) {
+            const cell = element('td');
+            cell.setAttribute('role', 'cell');
+            if (row.cells.length === 1 && typeof value === 'string') {
+              for (const part of value.split(/(?<=[.:])/)) {
+                if (cell.firstChild) cell.append(element('wbr'));
+                cell.append(part);
+              }
+            } else cell.append(value);
+            row.appendChild(cell);
+          }
+          return row;
+        });
+        target.replaceChildren(...rows);
       }
       const card = document.getElementById('mon-xui-nodes-card');
       if (card) card.hidden = !nodes.length;
-      text('mon-xui-nodes-count', `${nodes.filter(n => ['online', 'running', 'ok', 'active'].includes(n.status)).length}/${nodes.length} онлайн`);
+      text('mon-xui-nodes-count', `${nodes.filter(onlineNode).length}/${nodes.length} онлайн`);
     } catch (e) { text('mon-xui-error', 'Телеметрия 3x-ui недоступна: ' + e.message); }
   };
   const decimal = new Intl.NumberFormat('ru-RU', {maximumFractionDigits: 1});
@@ -230,6 +253,228 @@
     stamp.textContent = mode === 'unavailable' || mode === 'unconfigured' ? '' : sampleStamp(data);
     stamp.hidden = !stamp.textContent;
   };
+  // Hourly speeds and five-minute disk samples have separate clocks. The x
+  // coordinate is always elapsed time, so gaps never shrink into an interval.
+  const historySettings = [
+    ['by', 'Беларусь'], ['lv', 'Латвия'], ['de', 'Германия'], ['disk', 'Задержка диска']
+  ];
+  const sampleTime = new Intl.DateTimeFormat('ru-RU', {
+    day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit'
+  });
+  const hourTick = new Intl.DateTimeFormat('ru-RU', {hour: '2-digit', minute: '2-digit'});
+  const dayTick = new Intl.DateTimeFormat('ru-RU', {day: '2-digit', month: '2-digit'});
+  const scaleLabel = new Intl.NumberFormat('ru-RU', {maximumFractionDigits: 3});
+  const maxTick = peak => {
+    if (!peak) return 1;
+    const step = 10 ** Math.floor(Math.log10(peak));
+    return Math.ceil(peak / step * 2) * step / 2;
+  };
+  const make = (tag, cls, value) => {
+    const node = element(tag, value);
+    node.className = cls;
+    return node;
+  };
+  const sampleSeries = (data, key, start, end) => {
+    const disk = key === 'disk';
+    const rows = disk ? data.disk : data.speed;
+    const series = [];
+    for (const row of rows) {
+      const t = row?.measured_at;
+      if (!Number.isSafeInteger(t) || t < start || t > end) continue;
+      const node = !disk && Array.isArray(row.nodes) ? row.nodes.find(item => item?.key === key) : null;
+      const values = disk ? [row.write_ms, row.flush_ms] : [node?.to_exit_mbps, node?.to_moscow_mbps];
+      series.push({t, values: values.map(n => valid(n) ? n : null)});
+    }
+    return series;
+  };
+  function historyPlot(key, title, data, hours) {
+    const disk = key === 'disk';
+    const unit = disk ? 'мс' : 'Мбит/с';
+    const names = disk ? ['Запись', 'Сброс (flush)'] : ['Из Москвы', 'В Москву'];
+    const interval = disk ? data.interval_seconds : 3600;
+    const state = disk ? data.disk_state : data.speed_state;
+    const end = data.generated_at, span = hours * 3600, start = end - span;
+    const points = sampleSeries(data, key, start, end);
+    const card = make('figure', 'history-panel');
+    card.dataset.series = key;
+    const heading = element('figcaption');
+    heading.append(element('strong', title), element('span', unit));
+    card.append(heading);
+    let peak = -1;
+    for (const p of points) {
+      for (const v of p.values) if (v !== null) peak = Math.max(peak, v);
+    }
+    const note = {
+      off: 'Замеры выключены', stale: 'Нет свежих замеров', unavailable: 'Данные недоступны',
+      warming: 'Ожидаем первый интервал', idle: 'Нет операций', partial: 'Частичные данные'
+    }[state];
+    if (peak < 0) {
+      card.append(make('p', 'history-empty', note || 'За этот период замеров нет'));
+      return card;
+    }
+    const ceiling = maxTick(peak);
+    const plot = make('div', 'history-plot');
+    const y = v => 100 - 100 * v / ceiling;
+    const x = t => (t - start) / span;
+    const graph = make('div', 'history-graph');
+    const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+    svg.setAttribute('viewBox', '0 0 1000 100');
+    svg.setAttribute('preserveAspectRatio', 'none');
+    svg.setAttribute('aria-hidden', 'true');
+    const yLabels = make('div', 'history-y');
+    const xLabels = make('div', 'history-x');
+    const tickFormat = hours === 24 ? hourTick : dayTick;
+    for (const fraction of [0, 0.5, 1]) {
+      yLabels.append(element('span', scaleLabel.format(ceiling * (1 - fraction))));
+      xLabels.append(element('span', tickFormat.format((start + span * fraction) * 1000)));
+    }
+    const legend = make('div', 'history-legend');
+    const cursor = make('div', 'history-cursor');
+    const indicators = names.map((name, i) => {
+      const path = document.createElementNS(svg.namespaceURI, 'path');
+      let last = null, line = '';
+      for (const p of points) {
+        const value = p.values[i];
+        if (value === null) { last = null; continue; }
+        const move = last === null || p.t - last > interval * 1.5;
+        // A zero length line with a round cap keeps isolated samples visible.
+        line += (move ? 'M' : 'L') + (1000 * x(p.t)).toFixed(2) + ' ' + y(value).toFixed(2) + (move ? 'h0' : '');
+        last = p.t;
+      }
+      path.setAttribute('d', line);
+      svg.appendChild(path);
+      const mark = element('i'), label = element('span', name), number = element('strong');
+      label.append(number);
+      legend.append(label);
+      cursor.append(mark);
+      return {mark, number};
+    });
+    const caption = make('div', 'history-caption');
+    const selected = element('time');
+    caption.append(selected);
+    if (note) caption.append(element('span', note));
+    const format = v => v === null ? '—' : disk ? scaleLabel.format(v) : speedValue(v);
+    const show = index => {
+      const p = points[index];
+      selected.dateTime = new Date(p.t * 1000).toISOString();
+      selected.textContent = sampleTime.format(p.t * 1000);
+      cursor.style.left = (100 * x(p.t)) + '%';
+      const values = p.values.map((v, i) => {
+        const {number, mark} = indicators[i];
+        number.textContent = format(v);
+        mark.hidden = v === null;
+        if (v !== null) mark.style.top = y(v) + '%';
+        return names[i] + ' ' + (v === null ? 'нет данных' : format(v) + ' ' + unit);
+      });
+      graph.setAttribute('aria-valuenow', index);
+      graph.setAttribute('aria-valuetext', [selected.textContent, ...values].join(', '));
+    };
+    graph.tabIndex = 0;
+    graph.setAttribute('role', 'slider');
+    graph.setAttribute('aria-label', disk ? title : 'Скорость · ' + title);
+    graph.setAttribute('aria-valuemin', '0');
+    graph.setAttribute('aria-valuemax', points.length - 1);
+    graph.addEventListener('keydown', event => {
+      const index = Number(graph.getAttribute('aria-valuenow'));
+      const next = {Home: 0, End: points.length - 1, ArrowLeft: index - 1, ArrowRight: index + 1,
+        ArrowUp: index + 1, ArrowDown: index - 1, PageUp: index + 12, PageDown: index - 12}[event.key];
+      if (!Number.isInteger(next)) return;
+      event.preventDefault();
+      show(Math.min(points.length - 1, Math.max(0, next)));
+    });
+    const pick = event => {
+      const box = graph.getBoundingClientRect();
+      const when = start + span * (event.clientX - box.left) / box.width;
+      let lo = 0, hi = points.length - 1;
+      while (lo < hi) {
+        const mid = (lo + hi) >> 1;
+        if (points[mid].t < when) lo = mid + 1;
+        else hi = mid;
+      }
+      show(lo && when - points[lo - 1].t < points[lo].t - when ? lo - 1 : lo);
+    };
+    graph.addEventListener('pointerdown', pick);
+    graph.addEventListener('pointermove', pick);
+    graph.addEventListener('pointerleave', event => {
+      if (event.pointerType === 'mouse') show(points.length - 1);
+    });
+    show(points.length - 1);
+    graph.append(svg, cursor);
+    plot.append(yLabels, graph, xLabels);
+    card.append(legend, plot, caption);
+    return card;
+  }
+  function historyPanel() {
+    const anchor = document.getElementById('mon-cascades');
+    if (!anchor) return () => {};
+    const section = make('section', 'card full');
+    section.id = 'mon-history';
+    section.setAttribute('aria-labelledby', 'history-title');
+    const head = make('div', 'history-head');
+    const title = element('h2', 'История замеров');
+    title.id = 'history-title';
+    const choices = make('div', 'history-periods');
+    choices.setAttribute('role', 'group');
+    choices.setAttribute('aria-label', 'Период графиков');
+    const grid = make('div', 'history-grid');
+    const status = make('p', 'history-status');
+    status.setAttribute('role', 'status');
+    head.append(title, choices);
+    const detail = make('p', 'history-detail',
+      'Скорость раз в час. Задержка диска в среднем за 5 минут. Время устройства.');
+    const help = make('p', 'history-detail', 'Выберите точку касанием или стрелками. Разрыв линии означает пропуск замера.');
+    help.hidden = true;
+    section.append(head, detail, status, grid, help);
+    anchor.after(section);
+    let hours = 24, next = 0, active;
+    const update = async () => {
+      if (stopped || document.hidden || Date.now() < next || active) return;
+      const request = active = new AbortController();
+      grid.setAttribute('aria-busy', 'true');
+      if (!grid.hasChildNodes()) status.textContent = 'Загружаем историю…';
+      try {
+        const d = await read('/api/monitoring/history?hours=' + hours, request);
+        if (active !== request || document.hidden || stopped) return;
+        if (d?.ok === false || d?.hours !== hours || !Number.isSafeInteger(d.generated_at)
+            || d.generated_at <= 0 || !valid(d.interval_seconds) || d.interval_seconds === 0
+            || !Array.isArray(d.speed) || !Array.isArray(d.disk)) throw new Error('history');
+        const focused = grid.contains(document.activeElement) && document.activeElement.closest('figure')?.dataset.series;
+        grid.replaceChildren(...historySettings.map(([key, name]) => historyPlot(key, name, d, hours)));
+        if (focused) grid.querySelector('[data-series="' + focused + '"] .history-graph')?.focus({preventScroll: true});
+        status.textContent = '';
+        help.hidden = !grid.querySelector('.history-graph');
+        next = Date.now() + 300000;
+      } catch (_) {
+        if (active !== request || document.hidden || stopped) return;
+        status.textContent = 'Не удалось обновить историю. Повтор через минуту.';
+        next = Date.now() + 60000;
+      } finally {
+        if (active === request) {
+          active = null;
+          grid.setAttribute('aria-busy', 'false');
+        }
+      }
+    };
+    for (const [period, label] of [[24, '24 ч'], [168, '7 дней'], [720, '30 дней']]) {
+      const button = element('button', label);
+      button.type = 'button';
+      button.setAttribute('aria-pressed', period === hours);
+      button.addEventListener('click', () => {
+        if (hours === period) return;
+        hours = period;
+        for (const option of choices.children) option.setAttribute('aria-pressed', option === button);
+        active?.abort();
+        active = null;
+        next = 0;
+        grid.replaceChildren();
+        help.hidden = true;
+        update();
+      });
+      choices.append(button);
+    }
+    return update;
+  }
+  const updateHistory = historyPanel();
   let generation = 0;
   const cascades = async token => {
     if (!document.getElementById('mon-cascades')) return;
@@ -241,6 +486,7 @@
   const tick = async () => {
     if (stopped || document.hidden) return;
     const token = generation;
+    updateHistory();
     await Promise.allSettled([metrics(), online(), telemetry(), cascades(token)]);
     if (!stopped && token === generation) timer = setTimeout(tick, 10000);
   };

@@ -48,9 +48,11 @@ def game(app, monkeypatch):
         call = NS(from_user=actor, data=key, message=output, answer=AsyncMock())
         return run(trigger(main.dp.callback_query, call))
 
-    def send(text):
+    def send(text, *, message_id=None):
         msg = Mock(spec=Message, from_user=actor, chat=chat, text=text, caption=None, photo=None,
                    document=None, users_shared=None, answer=AsyncMock(), bot=bot)
+        if message_id is not None:
+            msg.message_id = message_id
         return run(trigger(main.dp.message, msg))
 
     return NS(main=main, run=run, clock=clock, state=state, chat=chat, backend=backend, media=media,
@@ -307,3 +309,28 @@ def test_startup_rechecks_in_background_only_when_enabled(game, mode, monkeypatc
     game.run(startup())
     main.dp.start_polling.assert_awaited_once()
     assert len(threads) == int(mode == "on") and caller not in threads
+
+
+@pytest.mark.parametrize("mode", ["vip", "reward"])
+def test_multi_turn_prompt_carries_message_and_offers_replay_only_with_budget(game, monkeypatch, mode):
+    monkeypatch.setattr(game.main.config, "BOT_HOLIDAY_ATTEMPTS", 3, raising=False)
+    game.backend.invitation = Mock(side_effect=[(mode, 2, 3, "demo"), (mode, 3, 3, "demo")])
+    game.backend.play.side_effect = [
+        dict(status="vip" if mode == "vip" else "won", guess=4, drawn=4, remaining=1,
+             repeat=False, expiry_time=2_000_000_000_000),
+        dict(status="vip" if mode == "vip" else "lost", guess=7, drawn=5, remaining=0, repeat=False),
+    ]
+    game.tap()
+    assert "2 из 3" in game.output.answer.await_args.args[0]
+    game.send("4", message_id=701)
+    game.backend.play.assert_called_once_with(ACTOR, 4, DAY, expected_mode=mode, expected_attempt=2,
+                                              message_id=701, expected_profile="demo")
+    _, _, _, text, markup = game.media.show_spin.await_args.args
+    assert "осталось <b>1</b>" in text and ("+1 день" in text) == (mode == "reward")
+    assert START in [button.callback_data for row in markup.inline_keyboard for button in row]
+    game.tap()
+    assert "3 из 3" in game.output.answer.await_args.args[0]
+    game.send("7", message_id=702)
+    assert game.media.show_spin.await_count == 2
+    _, _, _, text, markup = game.media.show_spin.await_args.args
+    assert "завтра" in text and START not in [b.callback_data for row in markup.inline_keyboard for b in row]

@@ -11,6 +11,7 @@ from aiogram.utils.keyboard import InlineKeyboardBuilder
 
 import config
 from holiday_calendar import greeting
+from services import holiday_limit
 from time_utils import format_subscription_expiry, now_local
 
 logger = logging.getLogger(__name__)
@@ -19,8 +20,8 @@ OFF = "🎄 Новогодняя игра сейчас выключена."
 STALE = "Наступил новый день. Откройте главное меню и начните игру заново."
 INELIGIBLE = "Условия подписки изменились. Проверьте подписку и откройте главное меню заново."
 UNAVAILABLE = (
-    "Сегодня игра недоступна. Если вы уже играли, дождитесь следующего дня. "
-    "Если ещё не играли, проверьте подписку."
+    "Сегодня игра недоступна. Если попытки закончились, дождитесь следующего дня. "
+    "Иначе проверьте подписку."
 )
 ERROR = "Не удалось проверить результат. Напишите в поддержку, и мы поможем разобраться."
 INVALID = "Отправьте одну цифру от 1 до 9. Попытка осталась у вас."
@@ -38,12 +39,26 @@ def offer(player_id: int) -> str:
         return ""
 
 
-def _actions(*, support: bool = False):
+def _prompt(actor):
+    if holiday_limit.read() == 1:
+        mode = offer(actor)
+        return (mode, 1, 1, None) if mode else None
+    try:
+        import holiday_game
+        return holiday_game.invitation(actor)
+    except Exception as error:
+        logger.warning("Не удалось проверить число попыток (%s)", type(error).__name__)
+        return None
+
+
+def _actions(*, support: bool = False, again_day: str = ""):
     builder = InlineKeyboardBuilder()
     builder.button(text="📋 Моя подписка", callback_data="menu:stats")
     if support:
         builder.button(text="🆘 Поддержка", callback_data="menu:support")
     builder.button(text="🏠 Главное меню", callback_data="menu:home")
+    if again_day:
+        builder.button(text="🎄 Сыграть ещё", callback_data=f"holiday:start:{again_day}")
     return builder.adjust(2, 1).as_markup()
 
 
@@ -82,22 +97,27 @@ async def handle_button(call, state, waiting, acknowledge, theme) -> bool:
         return False
     if not await acknowledge(call):
         return False
-    mode = await asyncio.to_thread(offer, actor)
+    prompt = await asyncio.to_thread(_prompt, actor)
     # A second tap or a switch to payment/support could have arrived while waiting.
     if await state.get_state():
         return False
-    if not mode:
+    if not prompt:
         await msg.answer(UNAVAILABLE, reply_markup=_actions())
         return False
+    mode, attempt, limit, profile = prompt
     token = secrets.token_hex(6)
-    await state.set_data({"holiday_day": today, "holiday_token": token, "holiday_mode": mode})
+    await state.set_data({"holiday_day": today, "holiday_token": token, "holiday_mode": mode,
+                          "holiday_attempt": attempt, "holiday_profile": profile})
     await state.set_state(waiting)
+    quota = "Одна попытка в день." if limit == 1 else (
+        f"Попытка <b>{attempt} из {limit}</b>. Доступно сегодня с учётом этого хода — {limit - attempt + 1}."
+    )
     if mode == "vip":
-        rules = f"{VIP_NOTE}\nИграем для настроения! Одна попытка в день."
+        rules = f"{VIP_NOTE}\nИграем для настроения! {quota}"
     else:
         rules = (
             "Угадаете — добавлю к подписке <b>1 день</b>!\n"
-            "У каждого одна попытка в день. В семье выигрыши складываются."
+            f"{quota} В семье выигрыши складываются."
         )
     sent = None
     try:
@@ -130,6 +150,9 @@ def _result_text(result: dict) -> str:
         )
     else:
         outcome = "🐾 В этот раз числа не совпали."
+    remaining = result.get("remaining", 0)
+    if remaining:
+        return f"{heading}{numbers}\n\n{outcome}\n\nПопыток на сегодня осталось <b>{remaining}</b>."
     tomorrow = now_local().date() + timedelta(days=1)
     again = "Новая попытка завтра после 00:00." if greeting(
         getattr(config, "BOT_NEW_YEAR_THEME", "auto"), tomorrow
@@ -137,10 +160,17 @@ def _result_text(result: dict) -> str:
     return f"{heading}{numbers}\n\n{outcome}\n\n{again}"
 
 
-async def _play(message, guess: int, expected_day: str, mode: str) -> dict:
+async def _play(message, guess: int, expected_day: str, mode: str, attempt: int, profile: str | None) -> dict:
     import holiday_game
+    options = {"expected_mode": mode}
+    message_id = getattr(message, "message_id", None)
+    if type(message_id) is int:
+        options.update(message_id=message_id, expected_attempt=attempt, expected_profile=profile)
+    elif holiday_limit.read() > 1:
+        # Never consume a second slot without a durable idempotency key.
+        return {"status": "invalid"}
     task = asyncio.create_task(asyncio.to_thread(
-        holiday_game.play, message.from_user.id, guess, expected_day, expected_mode=mode,
+        holiday_game.play, message.from_user.id, guess, expected_day, **options,
     ))
     done, _ = await asyncio.wait({task}, timeout=0.8)
     if not done:
@@ -175,16 +205,19 @@ async def handle_guess(message, state, waiting, theme) -> None:
     # Consume the prompt before yielding. The durable per-player lock lives in play().
     await state.clear()
     try:
-        result = await _play(message, int(text), today, mode)
+        result = await _play(message, int(text), today, mode,
+                             data.get("holiday_attempt", 1), data.get("holiday_profile"))
         status = result["status"]
         played = status in {"won", "lost", "pending", "vip"}
-        notices = {"off": OFF, "stale": STALE, "ineligible": INELIGIBLE, "invalid": INVALID}
+        notices = {"off": OFF, "stale": STALE, "ineligible": INELIGIBLE, "invalid": INVALID,
+                   "exhausted": "На сегодня попытки закончились. Все предыдущие результаты сохранены."}
         result_html = _result_text(result) if played else notices.get(status, ERROR)
     except Exception as error:
         logger.warning("Не удалось получить результат игры (%s)", type(error).__name__)
         await message.answer(ERROR, reply_markup=_actions(support=True))
         return
-    markup = _actions(support=status == "pending" or result_html == ERROR)
+    again_day = today if played and result.get("remaining", 0) > 0 else ""
+    markup = _actions(support=status == "pending" or result_html == ERROR, again_day=again_day)
     if played and not result.get("repeat"):
         try:
             from holiday_media import show_spin

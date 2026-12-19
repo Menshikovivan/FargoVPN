@@ -5,6 +5,7 @@ import json
 
 # Keys are stable across upgrades. The last field is the lock-screen text.
 EVENTS = {
+    "cascade-health": ("Состояние каскадов", "Устойчивое снижение скорости и восстановление", "/monitoring", "Изменилось состояние каскада."),
     "incoming-message": ("Сообщения", "Входящие обращения в Telegram", "/messages", "Поступило новое сообщение."),
     "payment-received": ("Новые чеки", "Все полученные чеки до проверки", "/payments", "Получен чек об оплате."),
     "payment-review": ("Нужна проверка", "Чеки, по которым нужно решение", "/payments", "Проверьте чек в панели."),

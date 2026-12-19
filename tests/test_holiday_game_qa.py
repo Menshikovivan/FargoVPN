@@ -330,3 +330,93 @@ def test_changed_prize_terms_require_a_fresh_choice(game):
         assert game.module.play(MEMBER, 4, game.day, game.path, expected_mode=offered)["status"] == "ineligible"
         assert game.available(MEMBER)
     assert not game.writes
+
+
+def test_daily_limit_increase_and_decrease_preserve_each_prize(game):
+    g = game.module
+    assert g.invitation(OWNER, game.path)[1:3] == (1, 1)
+    first = g.play(OWNER, 4, game.day, game.path, expected_attempt=1, message_id=10)
+    assert first["remaining"] == 0 and not game.available(OWNER)
+    game.config.BOT_HOLIDAY_ATTEMPTS = 3
+    assert g.invitation(OWNER, game.path)[1:3] == (2, 3)
+    saved = g.play(OWNER, 9, game.day, game.path, expected_attempt=2, message_id=10)
+    assert saved["repeat"] and saved["guess"] == 4 and saved["remaining"] == 2
+    second = g.play(OWNER, 4, game.day, game.path, expected_attempt=2, message_id=11)
+    assert second["remaining"] == 1 and second["expiry_time"] == EXPIRY + DAY * 2
+    game.config.BOT_HOLIDAY_ATTEMPTS = 1
+    assert not game.available(OWNER)
+    assert g.play(OWNER, 4, game.day, game.path, expected_attempt=3, message_id=12)["status"] == "exhausted"
+    assert game.remote[OWNER] == EXPIRY + DAY * 2
+    game.config.BOT_HOLIDAY_ATTEMPTS = 3
+    assert g.play(OWNER, 4, game.day, game.path, expected_attempt=3, message_id=12)["remaining"] == 0
+    assert game.remote[OWNER] == EXPIRY + DAY * 3 and not game.available(OWNER)
+    assert game.available(MEMBER)
+    with game.connect() as c:
+        rows = c.execute("SELECT attempt_no,message_id,state,expiry_time FROM holiday_plays ORDER BY attempt_no")
+        assert list(map(tuple, rows)) == [(i, 9 + i, "won", EXPIRY + DAY * i) for i in [1, 2, 3]]
+
+
+def test_repeated_delivery_and_two_answers_to_one_prompt_only_draw_once(game):
+    game.config.BOT_HOLIDAY_ATTEMPTS = 9
+    calls = []
+    game.module.secrets.randbelow = lambda n: calls.append(n) or 3
+
+    def send(message):
+        return game.module.play(MEMBER, 4, game.day, game.path, expected_attempt=1, message_id=message)
+
+    with ThreadPoolExecutor(max_workers=5) as pool:
+        turns = list(pool.map(send, [17, 18, 19, 17, 18]))
+    assert sum(not t["repeat"] for t in turns) == 1
+    assert all(t["attempt_no"] == 1 and t["remaining"] == 8 for t in turns)
+    assert calls == [9] and game.writes == [(OWNER, EXPIRY + DAY)]
+    with game.connect() as c:
+        message = c.execute("SELECT message_id FROM holiday_plays").fetchone()[0]
+    game.now += timedelta(minutes=1)
+    assert send(message)["status"] == "stale"
+    assert game.available(MEMBER)
+    assert send(message + 20)["remaining"] == 8
+
+
+def test_two_prize_plans_from_same_player_are_independent(game):
+    game.config.BOT_HOLIDAY_ATTEMPTS = 3
+    game.lose_reply = True
+    assert game.play(OWNER)["status"] == "pending"
+    assert game.play(OWNER)["status"] == "won"
+    assert game.verified == [(OWNER, EXPIRY + DAY)]
+    with game.connect() as c:
+        rows = c.execute("SELECT attempt_no,plan,expiry_time FROM holiday_plays ORDER BY attempt_no").fetchall()
+        assert len(rows) == 2
+        for n, plan, expiry in rows:
+            assert json.loads(plan)["target_ms"] == expiry == EXPIRY + n * DAY
+    assert len(game.writes) == 2
+
+
+def test_family_change_invalidates_open_prompt_not_personal_turns(game):
+    game.config.BOT_HOLIDAY_ATTEMPTS = 3
+    game.play(MEMBER, 5)
+    _, attempt, _, profile = game.module.invitation(MEMBER, game.path)
+    game.move_member(SECOND_OWNER)
+    result = game.module.play(MEMBER, 4, game.day, game.path, expected_attempt=attempt,
+                              message_id=503, expected_profile=profile)
+    assert result["status"] == "ineligible" and not game.writes
+    assert game.module.invitation(MEMBER, game.path)[1:3] == (2, 3)
+
+
+def test_nine_vip_attempts_never_extend_a_subscription(game):
+    game.config.BOT_HOLIDAY_ATTEMPTS = 9
+    game.change(OWNER, "expiry_time", 0)
+    for n in range(1, 10):
+        row = game.module.play(MEMBER, n, game.day, game.path, expected_mode="vip",
+                               expected_attempt=n, message_id=n + 100)
+        assert row["status"] == "vip" and row["remaining"] == 9 - n
+    assert not game.available(MEMBER) and game.available(OWNER) and not game.writes
+    assert game.module.play(MEMBER, 1, game.day, game.path, message_id=200)["status"] == "exhausted"
+    with game.connect() as c:
+        assert c.execute("SELECT COUNT(*) FROM holiday_plays WHERE state='vip' AND plan IS NULL").fetchone()[0] == 9
+
+
+@pytest.mark.parametrize("value", [0, -1, 10, True, 2.5, None, "8"])
+def test_invalid_cap_defaults_to_one(game, value):
+    game.config.BOT_HOLIDAY_ATTEMPTS = value
+    assert game.module.invitation(MEMBER, game.path)[1:3] == (1, 1)
+    assert game.play(MEMBER)["status"] == "won" and not game.available(MEMBER)

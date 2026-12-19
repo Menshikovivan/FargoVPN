@@ -1413,3 +1413,367 @@ body.panel-page>aside#panel-sidebar .aside-foot { background:transparent!importa
 @media(max-width:850px){#holiday-stats .holiday-turn{grid-template-columns:minmax(0,1fr) minmax(0,42%);gap:7px}
 #holiday-stats .game-numbers{grid-row:2;grid-column:1/-1}
 #holiday-stats .badge{grid-column:2;grid-row:1;max-width:100%}}
+
+/* Client detail. Keep billing, device history and conversation in document order. */
+.client-profile-541 {
+  --profile-gap: clamp(12px, 1.15vw, 18px);
+  --profile-inset: clamp(14px, 1.5vw, 22px);
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: var(--profile-gap);
+  min-width: 0;
+  overflow-wrap: anywhere;
+  line-height: 1.5;
+}
+.client-profile-541 :is(.profile-overview, .profile-overview-subscription, .chat-layout, .profile-left-column) {
+  display: grid;
+  align-content: start;
+  align-items: start;
+  gap: var(--profile-gap);
+  grid-template-columns: minmax(0, 1fr);
+  margin: 0;
+  min-width: 0;
+}
+html body.panel-page main .client-profile-541 :is(.card, .page-header),
+html body.panel-page main .client-profile-541 .card + .card:not([hidden]) {
+  margin: 0 !important;
+}
+body.panel-page .client-profile-541 .card {
+  min-width: 0;
+  padding: var(--profile-inset) !important;
+}
+.client-profile-541 > .page-header {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 12px;
+  padding: 0;
+}
+.client-profile-541 :is(.page-header > div, .section-title > *, .profile-hwid-row > div, .setting, form) {min-width: 0}
+.client-profile-541 :is(h1, h2, h3, ul, dl, p, .setting, .section-title) {margin: 0}
+.client-profile-541 .section-title {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px 12px;
+}
+html body.panel-page main .client-profile-541 :is(h2, .profile-family > label, .profile-connections > h3) {
+  display: block;
+  margin: 0;
+  color: var(--text);
+  font-size: clamp(17px, 1.3vw, 19px) !important;
+  font-weight: 600 !important;
+  line-height: 1.35 !important;
+}
+.client-profile-541 .card > :is(p, ul, form, .setting, .detail-inline-stats, .two, .actions, .chat-window):not(:first-child) {
+  margin-block: 10px 0;
+}
+.client-profile-541 :is(.profile-family > p, .profile-payment > p + p, .profile-hwids > p,
+  .profile-hwid-row .muted, .profile-identity p.muted, .car-meme-card .muted, .profile-days-form small,
+  .chat-attachment small, .profile-left-column .muted, .xui-bind-results) {
+  font-size: 13px;
+  color: var(--muted);
+  line-height: 1.5;
+}
+.client-profile-541 .setting > label, .client-profile-541 .profile-days-form > label {
+  display: block;
+  font-size: 13px;
+  line-height: 1.4;
+  color: var(--muted);
+  margin: 0;
+}
+.client-profile-541 .setting > label + * {margin-top: 6px}
+html body.panel-page main .client-profile-541 :is(button, .button, summary):not([hidden], .icon-only):not(.unstyled) {
+  min-height: 44px !important;
+  min-width: 0;
+  max-width: 100%;
+  white-space: normal !important;
+  text-wrap: balance;
+  overflow-wrap: anywhere;
+}
+.client-profile-541 :is(input:not([type=hidden], [type=checkbox]), select, textarea) {
+  box-sizing: border-box;
+  min-width: 0;
+  max-width: 100%;
+  width: 100%;
+}
+.client-profile-541 :is(.profile-expiry, .profile-transfer, .profile-ip-list, .detail-inline-stats, .profile-facts) {
+  font-variant-numeric: tabular-nums;
+}
+.client-profile-541 .profile-subscription-card .profile-expiry {
+  font-size: clamp(19px, 1.65vw, 24px);
+  font-weight: 600;
+  line-height: 1.35;
+  text-wrap: balance;
+}
+body.panel-page .client-profile-541 .profile-days-form .actions,
+body.panel-page .client-profile-541 .profile-payment > form {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: end;
+  gap: 10px;
+}
+.client-profile-541 .profile-family > ul {
+  list-style: none;
+  padding: 0;
+  font-size: 14px;
+}
+.client-profile-541 .profile-family li + li {margin-top: 6px}
+.client-profile-541 .profile-hwids {height: auto}
+.client-profile-541 #profile-hwids-list {margin-top: 12px}
+.client-profile-541 .profile-hwid-row {
+  padding: 12px 0;
+  border-color: var(--line-soft);
+  align-items: center;
+  gap: 8px 12px;
+}
+.client-profile-541 .profile-hwid-row:last-child {border-bottom: 1px solid var(--line-soft)}
+.client-profile-541 .profile-hwid-row strong {font-weight: 600}
+.client-profile-541 .profile-hwid-row .muted {margin-top: 2px}
+.client-profile-541 #holiday-stats .game-totals {margin-top: 10px; color: var(--muted)}
+.client-profile-541 #holiday-stats .game-totals b {color: var(--text)}
+.client-profile-541 #holiday-stats .holiday-turn {border-color: var(--line-soft)}
+.client-profile-541 .profile-ip-list {padding: 0; list-style: none}
+.client-profile-541 .profile-ip-list li {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 3px 14px;
+  padding: 9px 0;
+  border-bottom: 1px solid var(--line-soft);
+  color: var(--muted);
+  font-size: 13px;
+}
+.client-profile-541 .profile-ip-list code {
+  flex-basis: 100%;
+  min-width: 0;
+  color: var(--text);
+  font: 14px/1.45 ui-monospace, Consolas, monospace;
+  overflow-wrap: anywhere;
+}
+.client-profile-541 .profile-ip-list small {font-size: inherit}
+.client-profile-541 .profile-connections summary {
+  width: fit-content;
+  padding: 11px 12px 10px 0;
+  color: var(--blue);
+  cursor: pointer;
+}
+body.panel-page .client-profile-541 .profile-connections > h3:not(:first-child) {margin-top: 14px}
+body.panel-page .client-profile-541 .profile-connections > details:not([open]) + h3 {margin-top: 2px}
+.client-profile-541 .profile-transfer {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  margin: 10px 0 0;
+  padding: 12px 0;
+  background: var(--surface-3);
+  border-radius: var(--radius-sm);
+}
+.client-profile-541 .profile-transfer > div {padding: 0 7px; text-align: center}
+.client-profile-541 .profile-transfer > div + div {border-inline-start: 1px solid var(--line-soft)}
+.client-profile-541 .profile-transfer dt {color: var(--muted); font-size: 13px}
+.client-profile-541 .profile-transfer dd {margin: 2px 0 0; font-size: 16px; font-weight: 600}
+.client-profile-541 .profile-transfer > div:last-child dd {color: var(--blue-strong)}
+
+/* Conversation, file picker and referrals. */
+body.panel-page .client-profile-541 .chat-window {
+  height: clamp(260px, 44dvh, 460px);
+  min-height: 0;
+  padding: 10px;
+  gap: 10px;
+  scrollbar-gutter: auto;
+}
+.client-profile-541 .chat-message {padding: 10px 12px; line-height: 1.5; max-width: 90%}
+.client-profile-541 .chat-message.in {border-bottom-left-radius: 4px}
+.client-profile-541 .chat-message.out {border-bottom-right-radius: 4px}
+.client-profile-541 .chat-message.system {font-size: 13px; text-align: center; max-width: 100%}
+.client-profile-541 .chat-message small {font-size: 12px; line-height: 1.4; margin-top: 4px; color: #b7c8db; opacity: 1}
+.client-profile-541 .chat-message :is(img, video) {max-width: 100%; max-height: 38dvh; object-fit: contain}
+body.panel-page .client-profile-541 .chat-compose {display: grid; grid-template-columns: minmax(0, 1fr); gap: 10px}
+.client-profile-541 .chat-compose-main {gap: 10px}
+.client-profile-541 .chat-compose textarea {min-height: 78px; resize: vertical}
+.client-profile-541 .chat-attachment {display: flex; flex-wrap: wrap; padding: 10px; gap: 6px 10px}
+.client-profile-541 .chat-attachment > small {flex-basis: 100%}
+.client-profile-541 .chat-compose > button {justify-self: end}
+.client-profile-541 .detail-inline-stats {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 6px 18px;
+  color: var(--muted);
+}
+.client-profile-541 .detail-inline-stats > span {display: flex; justify-content: space-between; gap: 6px}
+.client-profile-541 .detail-inline-stats b {color: var(--text); font-weight: 600}
+
+/* Identity changes and the technical record share a column, without nested panels. */
+html body.panel-page main .client-profile-541 .profile-identity > .card {
+  padding: var(--profile-inset) 0 0 !important;
+  margin-top: var(--profile-inset) !important;
+  border: none !important;
+  border-top: 1px solid var(--line-soft) !important;
+  border-radius: 0 !important;
+  background: transparent !important;
+}
+.client-profile-541 .profile-identity > form {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px 12px;
+}
+.client-profile-541 .profile-identity > form > :is(button, .check-row) {grid-column: 1/-1}
+.client-profile-541 .profile-identity .check-row {
+  display: flex;
+  align-items: center;
+  min-height: 44px;
+  gap: 10px;
+  margin: 0;
+  cursor: pointer;
+}
+.client-profile-541 .check-row input[type=checkbox] {
+  width: 19px;
+  height: 19px;
+  flex: 0 0 19px;
+  margin: 0;
+  accent-color: var(--blue);
+}
+.client-profile-541 .profile-identity :is(.actions, .two) {gap: 10px}
+.client-profile-541 .profile-identity .actions button {flex: 1 1 14rem}
+.client-profile-541 .profile-identity .card > form > .setting + button {margin-top: 10px}
+.client-profile-541 .profile-facts {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px 16px;
+  padding-top: var(--profile-inset);
+  margin-top: var(--profile-inset);
+  border-top: 1px solid var(--line-soft);
+}
+.client-profile-541 .profile-facts .setting:nth-child(-n+2) {grid-column: 1/-1}
+.client-profile-541 .profile-facts .setting > div {
+  margin-top: 3px;
+  padding: 0;
+  background: transparent;
+  font-size: 14px;
+  color: var(--text);
+  line-height: 1.45;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+.client-profile-541 .profile-facts .code {font-family: ui-monospace, Consolas, monospace; user-select: all}
+.client-profile-541 .xui-bind-item {width: 100%; text-align: left; justify-content: flex-start}
+.client-profile-541 .xui-bind-item + .xui-bind-item {margin-top: 8px}
+.client-profile-541 .car-meme-card button[value=off] {
+  --action-bg: var(--surface-2);
+  --action-border: var(--line);
+  --action-text: var(--text);
+}
+.client-profile-541 > .card:has(> .danger) > p {color: var(--muted)}
+
+@media (min-width: 1040px) {
+  .client-profile-541, .client-profile-541 :is(.profile-overview, .chat-layout) {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .client-profile-541 > * {grid-column: 1/-1}
+  .client-profile-541 > #holiday-stats:has(+ .car-meme-card),
+  .client-profile-541 > #holiday-stats + .car-meme-card {grid-column: auto}
+  .client-profile-541 .profile-overview-subscription {
+    grid-row: span 2;
+    align-self: stretch;
+    align-content: stretch;
+    align-items: stretch;
+  }
+  .client-profile-541 :is(.profile-payment, .profile-family, .profile-subscription-card, .car-meme-card) {
+    display: flex;
+    flex-direction: column;
+  }
+  .client-profile-541 :is(.profile-payment, .profile-family, .profile-subscription-card, .car-meme-card) > form {
+    margin-top: auto;
+    padding-top: 12px;
+  }
+  .client-profile-541 :is(.profile-hwids, .profile-connections) {align-self: stretch}
+  .client-profile-541 :is(#profile-hwids-list, .profile-connections details ul) {
+    max-height: 380px;
+    overflow: auto;
+  }
+  .client-profile-541 #holiday-stats .holiday-turn {grid-template-columns: auto minmax(0, 1fr) auto}
+  .client-profile-541 .profile-left-column {
+    align-self: stretch;
+    grid-template-rows: 1fr auto;
+    align-items: stretch;
+  }
+  .client-profile-541 .profile-left-column > .card:first-child {display: flex; flex-direction: column}
+  body.panel-page .client-profile-541 .chat-window {height: clamp(360px, 52dvh, 620px); flex-grow: 1}
+  .client-profile-541 > .card:has(> .danger) {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto;
+    align-items: center;
+    gap: 8px 24px;
+  }
+  .client-profile-541 > .card:has(> .danger) > p:not(:first-child) {grid-column: 1; margin: 0}
+  .client-profile-541 > .card > .danger {grid-area: 1/2/3/3}
+}
+@media (max-width: 1039px) {
+  .client-profile-541 > .card > .danger {margin-top: 12px}
+}
+@media (max-width: 600px) {
+  body.panel-page .client-profile-541 > .page-header {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto;
+    gap: 6px 10px;
+    align-items: center;
+  }
+  .client-profile-541 > .page-header > div {display: contents}
+  .client-profile-541 > .page-header .subtitle {grid-column: 1/-1; margin: 0}
+  .client-profile-541 > .page-header .button {grid-area: 1/2; width: auto !important}
+  .client-profile-541 .card :is(button, .button) {width: 100%}
+  body.panel-page .client-profile-541 .profile-payment > form,
+  .client-profile-541 .profile-identity > form {grid-template-columns: minmax(0, 1fr)}
+  .client-profile-541 .profile-hwid-row {align-items: stretch; flex-direction: column}
+  .client-profile-541 .profile-facts label {text-wrap: balance}
+  .client-profile-541 .chat-message {max-width: 96%}
+  .client-profile-541 .chat-attachment input[type=file] {flex-basis: 100%}
+}
+@media (max-width: 380px) {
+  html body.panel-page main .client-profile-541 h1 {
+    font-size: 21px !important;
+    text-wrap: balance;
+  }
+  html body.panel-page .client-profile-541 .chat-attachment input[type=file] {
+    padding: 3px 4px !important;
+    font-size: 13px !important;
+  }
+  .client-profile-541 .chat-attachment input[type=file]::file-selector-button {
+    padding: 8px 7px;
+    margin-right: 6px;
+    min-height: 36px;
+  }
+  .client-profile-541 :is(.detail-inline-stats, .profile-facts, .profile-transfer) {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .client-profile-541 .profile-transfer {padding: 6px 10px}
+  .client-profile-541 .profile-transfer > div {
+    display: flex;
+    align-items: baseline;
+    justify-content: space-between;
+    gap: 10px;
+    padding: 5px 0;
+  }
+  .client-profile-541 .profile-transfer > div + div {border: none; border-top: 1px solid var(--line-soft)}
+  .client-profile-541 .profile-transfer dd {margin: 0}
+}
+
+/* Jump to frequent client actions without scrolling through the full profile. */
+.client-profile-541 .quick-profile {
+  display:flex; flex-wrap:wrap; gap:4px; padding:3px; margin:0 0 12px;
+  background:var(--card); border:1px solid var(--line); border-radius:14px;
+}
+.client-profile-541 .quick-profile a {
+  display:flex; align-items:center; justify-content:center;
+  flex:1 0 auto; min-height:44px; padding:0 12px; font-size:14px;
+  font-weight:600; color:var(--accent,#8ccaff); border-radius:10px; text-decoration:none;
+}
+.client-profile-541 .quick-profile a:is(:hover,:focus-visible) {background:rgba(127,187,255,.13)}
+.client-profile-541 [id^="client-"] {scroll-margin-top:96px}
+@media (max-width:480px) {
+  .client-profile-541 .quick-profile a {font-size:13px; padding:0 6px}
+}
+@media (max-width:370px) {
+  .client-profile-541 .quick-profile a {flex-basis:45%}
+}
