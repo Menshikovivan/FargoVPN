@@ -1,16 +1,16 @@
 {
   "version": 1,
-  "timestamp": "1797632790",
+  "timestamp": "1797684367",
   "profile": {
     "file": "profile.json",
-    "sha256": "87e72cafb4055bf074425547895b424ff0cb5bbea482ba2e60dcd2b6a69fe819"
+    "sha256": "3e980591d825c8d6f0d931f2dab74513768cf28e17b1bd8ba60df690d5a9efa9"
   },
   "geosite": {
     "file": "geosite-4bf5919e3ab7b747ee66d427fb784563.dat",
     "sha256": "4bf5919e3ab7b747ee66d427fb784563e2a69e2f627b0ff934aa246daf6e7072"
   },
   "geoip": {
-    "file": "geoip-65da4d66ea12532bbb2f2758c4b03b32.dat",
-    "sha256": "65da4d66ea12532bbb2f2758c4b03b323f8eb5d406c6202241f54a42a7309337"
+    "file": "geoip-e43d6968240565861a4ead54b2499d77.dat",
+    "sha256": "e43d6968240565861a4ead54b2499d77908af0e2eba7482e8acdae493792d1c8"
   }
 }
