@@ -1,6 +1,6 @@
-# FargoVPN 5.4.1
+# FargoVPN 5.4.2
 
-**Текущая версия: 5.4.1** · [![CI](https://github.com/Menshikovivan/FargoVPN/actions/workflows/ci.yml/badge.svg)](https://github.com/Menshikovivan/FargoVPN/actions/workflows/ci.yml)
+**Текущая версия: 5.4.2** · [![CI](https://github.com/Menshikovivan/FargoVPN/actions/workflows/ci.yml/badge.svg)](https://github.com/Menshikovivan/FargoVPN/actions/workflows/ci.yml)
 
 FargoVPN помогает владельцу сервиса на 3x-ui управлять подписками из Telegram и веб-панели. Подписчик отправляет чек боту, получает ссылку для подключения и видит оставшийся срок. Администратор проверяет спорные платежи, отвечает на сообщения и следит за состоянием сервера.
 

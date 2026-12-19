@@ -1070,6 +1070,7 @@ async def get_user_menu_async(
         saved = await asyncio.to_thread(db_get_user, profile_id)
         # A deferred deadline can exist only on the fresh 3x-ui card.
         if (saved and user and int(user.get("tg_id") or 0) == profile_id and user.get("email")
+                and not user.get("expiry_snapshot_stale") and not user.get("stale")
                 and user.get("email") == saved.get("email") and user.get("expiry_time") is not None):
             saved = {**saved, "expiry_time": user["expiry_time"]}
         user = saved
@@ -1081,10 +1082,13 @@ async def get_user_menu_async(
             and has_active_subscription(user)):
         if menu_client is None:
             menu_client = await get_client_from_panel(str(user["email"]))
-        if menu_client:
-            speed_allowed = await asyncio.to_thread(
-                bot_speed.allowed, int(user_id), config.DB_PATH, menu_client=menu_client,
-            )
+        # A concurrent identity refresh may still hold the list lock on /start.
+        # None asks allowed() to verify the owner's individual card, as on a tap.
+        if not menu_client or menu_client.get("expiry_snapshot_stale") or menu_client.get("stale"):
+            menu_client = None
+        speed_allowed = await asyncio.to_thread(
+            bot_speed.allowed, int(user_id), config.DB_PATH, menu_client=menu_client,
+        )
     return await asyncio.to_thread(get_user_menu, int(user_id), user, speed_allowed=speed_allowed)
 
 def get_messages_panel_url() -> str:
