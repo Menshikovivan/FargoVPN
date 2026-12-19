@@ -264,6 +264,18 @@ def _observe(manifest, item, outcome, payload, detail):
         print("Не удалось дополнить журнал рассылки", flush=True)
 
 
+
+def _push_result(event, detail=""):
+    """Short-lived worker. Finish the optional push before the process exits."""
+    try:
+        from push_service import publish_event
+        publish_event(event, detail)
+    except Exception:
+        # A missing optional sender must not change the job outcome.
+        import logging
+        logging.getLogger(__name__).warning("Push unavailable for %s", event)
+
+
 def _report_to_admin(manifest, text, counts):
     """Update the confirmation message only. Never send another broadcast."""
     chat = manifest.get("admin_chat_id")
@@ -360,6 +372,7 @@ def _deliver(job_id, manifest, status, *, resume):
     broadcast_manager.write_status(job_id, "completed", progress=100, **counts,
                                    message=text, error="", finished_at=_now())
     _record_result(manifest, cursor)
+    _push_result("broadcast-complete", text)
     _report_to_admin(manifest, text, counts)
     if manifest.get("payload_path"):
         path = Path(manifest["payload_path"])

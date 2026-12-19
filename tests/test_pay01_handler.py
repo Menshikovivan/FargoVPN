@@ -48,7 +48,7 @@ def app():
             log_security=NS(install_log_redaction=lambda: None),
             # Unrelated Linux-only infrastructure imports fcntl on startup.
             update_manager=NS(current_version=offline), backup=NS(request_backup_now=offline),
-            push_service=NS(), broadcast_manager=NS(),
+            push_service=NS(schedule_event=Mock()), broadcast_manager=NS(),
         )
         try:
             import main

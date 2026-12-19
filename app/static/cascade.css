@@ -1,0 +1,49 @@
+/* Outbound TCP samples. Isolate geometry from the CPU chart tracks. */
+#mon-cascades { min-width: 0; font-variant-numeric: tabular-nums; }
+#mon-cascades [hidden] { display: none !important; }
+#mon-cascades .cascade-head { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 8px; }
+#mon-cascades h2 { margin: 0; }
+#mon-cascades .cascade-subtitle { margin: 6px 0 14px; }
+#cascade-routes { margin: 0; padding: 0; list-style: none; }
+#cascade-routes li { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 3fr); gap: 16px; align-items: center; padding: 16px 0; border-top: 1px solid var(--line-soft); overflow-wrap: anywhere; }
+#cascade-routes strong { display: block; min-width: 0; font-size: 16px; color: var(--text); }
+#cascade-routes .cascade-return strong { color: var(--blue); }
+#cascade-reverse-help { max-width: 78ch; line-height: 1.5; margin: 12px 0 0; }
+#cascade-routes dl { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px; margin: 0; }
+#cascade-routes dt, #cascade-routes small, #cascade-stamp { display: block; font-size: 13px; font-weight: 400; line-height: 1.4; color: var(--muted); }
+#cascade-routes dd { margin: 3px 0 0; font-size: 19px; line-height: 1.3; font-weight: 700; }
+#cascade-routes small { margin-top: 3px; }
+#cascade-empty, #cascade-stamp { margin: 6px 0 12px; }
+#mon-cascades .cascade-help { border-top: 1px solid var(--line-soft); }
+#mon-cascades summary { padding: 12px 0 6px; min-height: 44px; cursor: pointer; color: var(--blue); font-weight: 600; }
+#mon-cascades summary:focus-visible { outline: 2px solid currentColor; outline-offset: 3px; }
+#mon-cascades .cascade-help dl { margin: 4px 0 0; max-width: 78ch; line-height: 1.5; }
+#mon-cascades .cascade-help dt { margin-top: 12px; font-weight: 650; }
+#mon-cascades .cascade-help dd { margin: 3px 0 0; color: var(--muted); }
+@media (max-width: 1050px) {
+  #cascade-routes li { grid-template-columns: minmax(0, 1fr); gap: 10px; }
+  #cascade-routes .cascade-return { border-top: 1px dashed var(--line-soft); padding-top: 10px; }
+}
+@media (max-width: 600px) {
+  #cascade-routes dl { grid-template-columns: minmax(0, 1fr); gap: 8px; }
+  #cascade-routes dl > div { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; }
+  #cascade-routes dd { margin: 0; text-align: right; font-size: 16px; }
+  #cascade-routes small { margin-top: 0; font-size: 12px; }
+}
+#mon-cascades .cascade-speed { margin: 14px 0; border-top: 1px solid var(--line-soft); padding-top: 16px; }
+#mon-cascades .cascade-speed h3 { margin: 0; font-size: 16px; line-height: 1.4; }
+#cascade-speed-message, #cascade-speed-stamp { margin: 8px 0 0; font-size: 13px; line-height: 1.5; }
+#cascade-speed-table { table-layout: fixed; border-collapse: collapse; min-width: 0; width: 100%; margin-top: 10px; }
+#mon-cascades #cascade-speed-table:not([hidden]) { display: table !important; }
+#mon-cascades #cascade-speed-table tbody th { background: transparent !important; color: var(--text) !important; font-size: inherit !important; }
+#cascade-speed-table tbody tr:last-child > * { border-bottom: 0; }
+#cascade-speed-table th, #cascade-speed-table td { min-width: 0; padding: 10px 6px; white-space: normal; overflow-wrap: anywhere; text-align: right; line-height: 1.4; }
+#cascade-speed-table th:first-child { text-align: left; padding-left: 0; }
+#cascade-speed-table tr > :last-child { padding-right: 0; }
+#cascade-speed-table thead th { font-size: 13px; text-transform: none; color: var(--muted); font-weight: 500; }
+#cascade-speed-table tbody th, #cascade-speed-table tbody td { color: var(--text); font-size: 15px; font-weight: 600; }
+@media (max-width: 420px) {
+  #cascade-speed-table th, #cascade-speed-table td { padding-inline: 3px; }
+  #cascade-speed-table thead th { font-size: 12px; }
+  #cascade-speed-table tbody th, #cascade-speed-table tbody td { font-size: 14px; }
+}

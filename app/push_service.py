@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import db as database_adapter
+from services import push_preferences as prefs
 import threading
 import base64, fcntl, hashlib, hmac, ipaddress, json, logging, os, secrets, socket, sqlite3, tempfile, time
 from pathlib import Path
@@ -13,7 +14,6 @@ from cryptography.hazmat.primitives.asymmetric import ec
 from cryptography.hazmat.primitives.asymmetric.utils import decode_dss_signature
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 import config
-from init_db import migrate as migrate_database
 log=logging.getLogger(__name__)
 
 def b64u(data: bytes)->str: return base64.urlsafe_b64encode(data).rstrip(b'=').decode('ascii')
@@ -169,7 +169,10 @@ def migrate_tables(db_path: str) -> None:
     key = str(db_path)
     with _migration_lock:
         if key not in _migrated_paths:
-            migrate_database()
+            # Installation and startup own DDL. Running the full data migration
+            # from a delivery thread would also lock unrelated payments.
+            with database_adapter.connect(db_path, timeout=5) as conn:
+                conn.execute("SELECT username,preferences FROM panel_push_preferences WHERE 1=0")
             _migrated_paths.add(key)
 
 def _log(db_path: str, username: str, event: str, message: str, level: str = 'INFO') -> None:
@@ -260,8 +263,7 @@ def panel_subscribe(db_path: str, username: str, subscription: dict, user_agent:
 
 def panel_unsubscribe(db_path: str, username: str, endpoint: str) -> None:
     migrate_tables(db_path)
-    endpoint_preview = str(endpoint or '')[:80]
-    _log(db_path, username, 'unsubscribe', f"Удаление Push-подписки endpoint={endpoint_preview}…")
+    _log(db_path, username, 'unsubscribe', 'Отключение устройства')
     with database_adapter.connect(db_path, timeout=30) as c:
         c.execute(
             "DELETE FROM panel_push_subscriptions WHERE username=? AND endpoint=?",
@@ -373,10 +375,18 @@ def notify_panel(db_path: str, username: str, title: str, body: str, url: str = 
     """Send a browser/PWA push only to the authenticated admin panel account."""
     push_id = secrets.token_hex(8)
     started = time.monotonic()
-    log.info("performance operation=push_send_start push_id=%s username=%s t0_unix_ms=%s", push_id, str(username or "")[:100], int(time.time()*1000))
+    log.info("performance operation=push_send_start push_id=%s t0_unix_ms=%s", push_id, int(time.time()*1000))
     migrate_tables(db_path)
     username = str(username or "").strip()
     result = {"sent": 0, "removed": 0, "failed": 0}
+    if not username or not getattr(config, "PUSH_ENABLED", True):
+        return result
+    if tag in prefs.EVENTS:
+        settings = preferences(db_path, username)
+        if not settings[tag]:
+            return result
+        if settings["private"]:
+            title, body = "FargoVPN", prefs.EVENTS[tag][3]
     message = {
         "title": str(title)[:120],
         "body": str(body)[:500],
@@ -392,6 +402,8 @@ def notify_panel(db_path: str, username: str, title: str, body: str, url: str = 
             "SELECT * FROM panel_push_subscriptions WHERE username=? AND enabled=1",
             (username,),
         ).fetchall()
+    if not rows:
+        return result
     current_public = public_key()
     for row in rows:
         stored_public = str(row["vapid_public_key"] or "").strip() if "vapid_public_key" in row.keys() else ""
@@ -409,81 +421,65 @@ def notify_panel(db_path: str, username: str, title: str, body: str, url: str = 
             if ok:
                 c.execute("UPDATE panel_push_subscriptions SET last_success_at=CURRENT_TIMESTAMP,last_error=NULL,updated_at=CURRENT_TIMESTAMP WHERE id=?", (row["id"],))
                 result["sent"] += 1
-                _log(db_path, username, 'delivery', f'Push-доставка успешна; HTTP {code}', 'INFO')
+                message, level = f'Сервис принял Push, HTTP {code}', 'INFO'
             elif code in (404, 410) or (code == 403 and detail == "reason=VapidPkHashMismatch"):
                 c.execute("DELETE FROM panel_push_subscriptions WHERE id=?", (row["id"],))
                 result["removed"] += 1
+                message, level = f'Неактивная подписка удалена, HTTP {code}', 'WARNING'
             else:
-                c.execute("UPDATE panel_push_subscriptions SET last_error=?,updated_at=CURRENT_TIMESTAMP WHERE id=?", (detail, row["id"]))
+                c.execute("UPDATE panel_push_subscriptions SET last_error=?,updated_at=CURRENT_TIMESTAMP WHERE id=?", (f"HTTP {code}" if code else "Ошибка соединения", row["id"]))
                 extra = ''
                 if code == 403 and detail == 'reason=BadJwtToken':
                     extra = ' Проверьте PUSH_VAPID_SUBJECT, aud push-service origin и соответствие private/public VAPID key.'
-                _log(db_path, username, 'delivery', f'Ошибка доставки HTTP {code}: {detail}.{extra}', 'ERROR')
+                message, level = f'Ошибка доставки HTTP {code}.{extra}', 'ERROR'
                 result["failed"] += 1
             c.commit()
+        # Write via a separate connection only after leaving the transaction.
+        _log(db_path, username, 'delivery', message, level)
     log.info("performance operation=push_send_end push_id=%s duration_ms=%s sent=%s failed=%s removed=%s t2_unix_ms=%s", push_id, int((time.monotonic()-started)*1000), result["sent"], result["failed"], result["removed"], int(time.time()*1000))
     return result
 
-# FARGOVPN_PUSH_SQLITE_DEADLOCK_HOTFIX_V2
-#
-# Fixes the nested SQLite connection deadlock in push_service.
-#
-# notify_panel() can hold a write transaction while _log() used to open
-# another SQLite connection. The second connection could wait for the
-# first connection forever until SQLite timeout expired.
-#
-# While notify_panel() is executing, _log() calls are collected and executed
-# only after notify_panel() has returned and the outer SQLite transaction
-# has been closed/committed.
-
-_FARGOVPN_PUSH_HOTFIX_CTX = threading.local()
-
-_FARGOVPN_PUSH_ORIGINAL_LOG = _log
-_FARGOVPN_PUSH_ORIGINAL_NOTIFY_PANEL = notify_panel
+def preferences(db_path, username, changes=None):
+    account = str(username or "").strip()
+    if not account:
+        raise ValueError("Требуется вход в панель")
+    migrate_tables(db_path)
+    with database_adapter.connect(db_path, timeout=10) as conn:
+        return prefs.read(conn, account) if changes is None else prefs.write(conn, account, changes)
 
 
-def _fargovpn_push_hotfix_log(*args, **kwargs):
-    ctx = _FARGOVPN_PUSH_HOTFIX_CTX
-
-    if getattr(ctx, "active", False):
-        queue = getattr(ctx, "queue", None)
-
-        if queue is None:
-            queue = []
-            ctx.queue = queue
-
-        queue.append((args, kwargs))
-        return None
-
-    return _FARGOVPN_PUSH_ORIGINAL_LOG(*args, **kwargs)
-
-
-def _fargovpn_push_hotfix_notify_panel(*args, **kwargs):
-    ctx = _FARGOVPN_PUSH_HOTFIX_CTX
-
-    previous_active = getattr(ctx, "active", False)
-    previous_queue = getattr(ctx, "queue", None)
-
-    ctx.active = True
-    ctx.queue = []
-
+def publish_event(event, detail=""):
+    """Best-effort admin notification, called only after the operation is committed."""
     try:
-        return _FARGOVPN_PUSH_ORIGINAL_NOTIFY_PANEL(*args, **kwargs)
-
-    finally:
-        queued = list(getattr(ctx, "queue", []) or [])
-
-        ctx.active = previous_active
-        ctx.queue = previous_queue
-
-        # notify_panel() has already returned here.
-        # Its SQLite connection is therefore no longer holding the write lock.
-        for log_args, log_kwargs in queued:
-            try:
-                _FARGOVPN_PUSH_ORIGINAL_LOG(*log_args, **log_kwargs)
-            except Exception:
-                pass
+        if not getattr(config, "PUSH_ENABLED", True):
+            return
+        _, _, route, summary = prefs.EVENTS[event]
+        url = str(getattr(config, "WEB_PUBLIC_PREFIX", "") or "").rstrip("/") + route
+        return notify_panel(config.DB_PATH, getattr(config, "WEB_USERNAME", "admin") or "admin",
+                            "FargoVPN", detail or summary, url, event,
+                            "high" if event in {"payment-review", "backup-error"} else "normal")
+    except Exception as exc:
+        log.warning("Push %s failed (%s)", event, type(exc).__name__)
 
 
-_log = _fargovpn_push_hotfix_log
-notify_panel = _fargovpn_push_hotfix_notify_panel
+# Do not hold up the bot, payment handler or event loop for network retries.
+_event_slots = threading.BoundedSemaphore(6)
+
+
+def schedule_event(event, detail=""):
+    if not getattr(config, "PUSH_ENABLED", True):
+        return
+    if not _event_slots.acquire(blocking=False):
+        log.warning("Push queue busy: %s", event)
+        return
+
+    def send():
+        try:
+            publish_event(event, detail)
+        finally:
+            _event_slots.release()
+    try:
+        threading.Thread(target=send, name="admin-push", daemon=True).start()
+    except Exception as exc:
+        _event_slots.release()
+        log.warning("Push unavailable (%s)", type(exc).__name__)

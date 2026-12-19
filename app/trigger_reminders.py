@@ -166,9 +166,11 @@ async def run() -> int:
                 if delivered is None:
                     raise RuntimeError("Telegram не подтвердил доставку напоминания")
                 _record_reminder(int(tg_id), str(username or ""), int(days), int(expiry))
+                # The subscription may have been renewed during Telegram I/O.
+                # Only mark the exact deadline this reminder described.
                 connection.execute(
-                    "UPDATE users SET last_reminder_days=? WHERE tg_id=?",
-                    (days, int(tg_id)),
+                    "UPDATE users SET last_reminder_days=? WHERE tg_id=? AND expiry_time=?",
+                    (days, int(tg_id), int(expiry)),
                 )
                 connection.commit()
                 sent.append(_reminder_report_line(tg_id, username, notes, days))

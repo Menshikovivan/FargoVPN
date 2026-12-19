@@ -160,6 +160,15 @@
       if (destination) {
         const next = new URL(destination, location.href);
         if (next.origin !== location.origin) throw new Error('Некорректный адрес перехода');
+        // Preserve the current list after a successful inline term change.
+        // Never copy an address or displace server-supplied navigation parameters.
+        if (next.pathname === location.pathname && !next.search && !next.hash &&
+            /\/users$/.test(location.pathname) && /\/users\/[0-9]+\/days$/.test(new URL(target).pathname)) {
+          const filters = new URLSearchParams(location.search);
+          for (const key of ['q', 'status', 'sort', 'order', 'registered_from', 'registered_to', 'page_number']) {
+            if (filters.has(key)) next.searchParams.set(key, filters.get(key));
+          }
+        }
         location.assign(next.href);
       } else if (response.redirected || response.ok) location.assign(response.url || location.href);
       else {
@@ -716,7 +725,7 @@
     pollVisible(refresh, 15000);
   }
 
-  const PANEL_BUILD_VERSION = '5.3.20';
+  const PANEL_BUILD_VERSION = '5.4.0';
 
   function enforceClientVersion() {
     const meta = document.querySelector('meta[name="fargovpn-app-version"]');

@@ -11,6 +11,49 @@ let logsPromise=null;let actionBusy=false;let contextGeneration=0;let lastServer
 const renderVisibleLogs=(serverText)=>{if(serverText!==undefined)lastServerText=serverText;serverText=lastServerText;if(!pl)return;const parts=[];if(serverText)parts.push('=== СЕРВЕРНЫЙ ЖУРНАЛ PUSH ===\n'+serverText);if(clientLogs.length)parts.push('=== БРАУЗЕРНЫЙ ЖУРНАЛ PUSH ===\n'+clientLogs.join('\n'));pl.textContent=parts.join('\n\n')||'Записей нет';pl.scrollTop=pl.scrollHeight;};
 const addClientLog=(line)=>{const now=new Date().toLocaleTimeString();clientLogs.push(now+'  '+line);while(clientLogs.length>200)clientLogs.shift();renderVisibleLogs();};
 const call=async(p,o={},timeout=20000)=>{const url=pushUrl(p);addClientLog((o.method||'GET')+' '+url);try{if(window.apiFetch){const {data}=await window.apiFetch(url,{...o,cache:'no-store',timeout});return data;}const controller=new AbortController();let timedOut=false;const timer=setTimeout(()=>{timedOut=true;controller.abort();},timeout);try{const r=await fetch(url,{...o,credentials:'same-origin',cache:'no-store',signal:controller.signal,headers:{Accept:'application/json',...(o.headers||{})}});let d=null;const ct=String(r.headers.get('content-type')||'').toLowerCase();if(ct.includes('application/json'))d=await r.json().catch(()=>null);else{const body=await r.text().catch(()=> '');if(r.ok)throw new Error('Сервер вернул не JSON: '+body.slice(0,240));}if(!r.ok)throw new Error('HTTP '+r.status+': '+(d?.detail||d?.error||r.statusText||'Запрос не выполнен'));return d||{};}finally{clearTimeout(timer);}}catch(e){if(e?.name==='AbortError'){const err=new Error('Таймаут запроса ('+timeout+' мс)');err.name='TimeoutError';addClientLog('ОШИБКА TimeoutError: '+err.message);throw err;}addClientLog('ОШИБКА '+(e.name||'Error')+': '+(e.message||e));throw e;}};
+// An account preference is independent of permission in this browser.
+const preferencesForm = document.getElementById('push-preferences');
+if (preferencesForm) {
+  const box = preferencesForm.querySelector('fieldset');
+  const controls = Array.from(box.querySelectorAll('input[type="checkbox"][name]'));
+  const save = document.getElementById('push-preferences-save');
+  const refresh = document.getElementById('push-preferences-refresh');
+  const note = document.getElementById('push-preferences-note');
+  let pending = false;
+  let loaded = false;
+  const sync = async write => {
+    if (pending || (write && !loaded)) return;
+    pending = true;
+    const values = Object.fromEntries(controls.map(c => [c.name, c.checked]));
+    box.disabled = save.disabled = refresh.disabled = true;
+    note.textContent = write ? 'Сохраняем…' : 'Загружаем настройки…';
+    try {
+      const options = write ? {
+        method: 'POST',
+        headers: {'Content-Type':'application/json','X-CSRF-Token':meta('fargovpn-csrf-token')?.content || ''},
+        body: JSON.stringify(values)
+      } : {};
+      const response = await call('/api/panel/push/preferences', options, 12000);
+      if (!response?.ok || controls.some(c => typeof response.values?.[c.name] !== 'boolean'
+          || (write && response.values[c.name] !== values[c.name]))) throw new Error('incomplete');
+      controls.forEach(c => { c.checked = response.values[c.name]; });
+      loaded = true;
+      note.textContent = write ? 'Выбор сохранён для всех ваших устройств.' : 'Настройки загружены.';
+    } catch {
+      note.textContent = write ? 'Не удалось подтвердить сохранение. Проверьте соединение и повторите.'
+        : 'Не удалось загрузить настройки. Попробуйте ещё раз.';
+    } finally {
+      pending = false;
+      box.disabled = save.disabled = !loaded;
+      refresh.disabled = false;
+    }
+  };
+  preferencesForm.addEventListener('change', () => { note.textContent = 'Есть несохранённые изменения.'; });
+  save.addEventListener('click', () => sync(true));
+  refresh.addEventListener('click', () => sync(false));
+  sync(false);
+}
+
 const renderLogs=async()=>{if(logsPromise)return logsPromise;logsPromise=(async()=>{try{const d=await call('/api/panel/push/logs?limit=200',{},15000);const text=(d.logs||[]).map(x=>[x.created_at,x.level,x.event,x.message].join('  ')).join('\n');renderVisibleLogs(text||'Записей нет');return true;}catch(e){renderVisibleLogs('Не удалось загрузить серверный журнал: '+(e.name||'Error')+': '+(e.message||e));return false;}})();try{return await logsPromise;}finally{logsPromise=null;}};
 const scheduleLogRefreshes=()=>{[1000,3000,7000,15000].forEach(delay=>{const timer=setTimeout(()=>{delayedTimers.delete(timer);renderLogs().catch(()=>{});},delay);delayedTimers.add(timer);});};
 const isIOS=()=>/iPhone|iPad|iPod/i.test(navigator.userAgent)||((navigator.platform==='MacIntel')&&navigator.maxTouchPoints>1);

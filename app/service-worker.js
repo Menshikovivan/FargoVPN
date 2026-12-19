@@ -64,11 +64,18 @@ self.addEventListener('notificationclick', event => {
   event.notification.close();
   event.waitUntil((async () => {
     const appPrefix = `${self.location.origin}${BASE}`;
-    const target = appPrefix;
+    const destinations = new Map([
+      ['incoming-message', 'messages'], ['payment-received', 'payments'],
+      ['payment-review', 'payments'], ['payment-approved', 'payments'],
+      ['payment-declined', 'payments'], ['broadcast-complete', 'broadcast'],
+      ['backup-ok', 'backups'], ['backup-error', 'backups'],
+      ['fargovpn-panel-test', 'settings?tab=notifications#notifications']
+    ]);
+    const target = appPrefix + (destinations.get(event.notification.tag) || '');
     const clients = await self.clients.matchAll({ type: 'window', includeUncontrolled: true });
     for (const client of clients) {
-      if ('focus' in client && String(client.url || '').startsWith(appPrefix)) {
-        try { await client.navigate(target); } catch (_) {}
+      // Never replace a draft open in another tab.
+      if ('focus' in client && String(client.url || '') === target) {
         return client.focus();
       }
     }

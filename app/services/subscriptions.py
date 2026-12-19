@@ -28,11 +28,14 @@ from user_identity import build_unique_identity_index, is_generated_identity_com
 from services.xui_api import (
     add_client_sync,
     bind_client_tg_id_sync,
+    change_client_days_sync,
     extend_client_sync,
     fetch_snapshot_sync,
     find_client_by_telegram_id_sync,
     get_client_record_sync,
     inbound_ids_sync,
+    mark_panel_change,
+    telegram_id_from_email,
 )
 
 logger = logging.getLogger(__name__)
@@ -182,7 +185,6 @@ def _upsert_user(
     with _connect(db_path) as connection:
         connection.execute("BEGIN IMMEDIATE")
         if observed_generation is None:
-            from services.xui_api import mark_panel_change
             mark_panel_change(connection)
         else:
             # A background identity refresh is a panel read, never a new grant.
@@ -395,6 +397,45 @@ def _subscription_identity_lock_sync(tg_id: int, db_path: str | Path | None = No
                         logger.exception("Не удалось снять advisory lock для tg_id=%s", key)
 
 
+def adjust_subscription_days_sync(
+    tg_id: int,
+    days_delta: int,
+    *,
+    expected_user: dict[str, Any],
+    db_path: str | Path | None = None,
+) -> dict[str, Any]:
+    """Keep the live read, manual adjustment and local write under the payment lock."""
+    owner = int(tg_id)
+    if not owner:
+        raise ValueError("Для изменения срока выберите существующего клиента")
+    with _subscription_identity_lock_sync(owner, db_path):
+        user = get_user_by_tg_id(owner, db_path)
+        if not user or not user.get("email") or any(
+            (user.get(key) or "") != (expected_user.get(key) or "")
+            for key in ("email", "uuid", "sub_id")
+        ):
+            raise RuntimeError("Карточка клиента изменилась. Обновите её перед изменением срока")
+        result = change_client_days_sync(
+            user["email"], days_delta, tg_id=owner, expected_profile=user,
+        )
+        try:
+            with _connect(db_path) as connection:
+                mark_panel_change(connection)
+                updated = connection.execute(
+                    """UPDATE users SET expiry_time=?,enable=?,last_reminder_days=-1
+                       WHERE tg_id=? AND email=? AND COALESCE(uuid,'')=? AND COALESCE(sub_id,'')=?""",
+                    (int(result["expiry_time"]), int(bool(result["enable"])), owner, user["email"],
+                     user.get("uuid") or "", user.get("sub_id") or ""),
+                )
+                if updated.rowcount != 1:
+                    raise RuntimeError("Локальная привязка клиента изменилась")
+        except Exception:
+            # The panel has confirmed the write. A second submission would apply it twice.
+            logger.warning("Изменение срока подтверждено 3x-ui, локальную запись требуется сверить")
+            return {**result, "local_warning": True}
+        return result
+
+
 def ensure_subscription_sync(
     tg_id: int,
     username: str | None,
@@ -450,10 +491,26 @@ def _ensure_subscription_sync_unlocked(
             raise ValueError("Подписка ожидает первого подключения; продление требует ручной сверки")
         if expiry == 0:
             raise ValueError("Бессрочную подписку можно перевести на конечный срок только явным действием администратора")
-        if before_write is None:
-            updated = extend_client_sync(email, days, tg_id=tg_id)
-        else:
-            updated = extend_client_sync(email, days, tg_id=tg_id, before_write=before_write)
+        # A technical email can be reused. Reject conflicts in the list and
+        # carry known credentials to the fresh GET that supplies the POST.
+        owner = int(candidate.get("tg_id") or 0)
+        if owner and owner != tg_id:
+            raise RuntimeError("Владелец клиента в 3x-ui изменился. Требуется сверка")
+        expected = dict(local or {})
+        if (tg_id > 0 and not owner and not (expected.get("uuid") or expected.get("sub_id"))
+                and telegram_id_from_email(email) != tg_id):
+            raise RuntimeError("Недостаточно данных для привязки клиента. Требуется сверка")
+        for key in ("uuid", "sub_id"):
+            value = str(candidate.get(key) or "")
+            if expected.get(key) and value:
+                previous = str(expected[key])
+                if (previous.casefold() != value.casefold() if key == "uuid" else previous != value):
+                    raise RuntimeError("Идентификаторы клиента в 3x-ui изменились. Требуется сверка")
+            elif value:
+                expected[key] = value
+        updated = extend_client_sync(
+            email, days, tg_id=tg_id, before_write=before_write, expected_profile=expected,
+        )
         user = _upsert_user(tg_id, display_name, updated, db_path, allow_seed_username=trust_username)
         return SubscriptionResult(
             tg_id=tg_id,
@@ -997,11 +1054,15 @@ def finalize_payment_processing_sync(
                 raise RuntimeError("Не подтверждены владелец или subId в плане первой выдачи. Нужна ручная сверка")
             client = verify_created_client(record, plan)
         actual_expiry = int(client.get("expiry_time") or 0)
+        actual_owner = int(client.get("tg_id") or 0)
         expiry_matches = actual_expiry == plan["expiry"]
         if legacy:
             expiry_matches = actual_expiry > 0 and actual_expiry // 1000 == plan["expiry"] // 1000
         if (str(client.get("email") or "").casefold() != plan["email"].casefold()
                 or str(client.get("uuid") or "").casefold() != plan["uuid"].casefold()
+                or (not legacy and plan.get("tg_id") != owner)
+                or (actual_owner != owner and not (legacy and not actual_owner))
+                or (plan.get("sub_id") and client.get("sub_id") != plan["sub_id"])
                 or not expiry_matches
                 or not client.get("enable")
                 or not set(plan["inbounds"]).issubset(set(record["inbound_ids"]))):

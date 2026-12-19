@@ -868,13 +868,26 @@ def create_backup() -> Path:
 def cleanup_old_backups() -> None:
     root = Path(config.BACKUP_DIR)
     cutoff = datetime.now() - timedelta(days=max(1, int(getattr(config, "BACKUP_KEEP_DAYS", 14))))
-    # Remove current-format archives by retention period.
+    # The retry queue owns queued archives until its own retention expires.
+    protected = {Path(str(item["archive"])).expanduser().absolute() for item in _pending_deliveries()}
     for path in root.glob("vpn_service_full_backup_*.tar.gz"):
         try:
-            if datetime.fromtimestamp(path.stat().st_mtime) < cutoff:
+            if path.absolute() not in protected and datetime.fromtimestamp(path.stat().st_mtime) < cutoff:
                 path.unlink()
         except OSError as exc:
             logger.warning("Не удалось удалить старый архив %s: %s", path, exc)
+
+
+
+def _push_result(event, detail=""):
+    """Short-lived worker. Finish the optional push before the process exits."""
+    try:
+        from push_service import publish_event
+        publish_event(event, detail)
+    except Exception:
+        # A missing optional sender must not change the job outcome.
+        import logging
+        logging.getLogger(__name__).warning("Push unavailable for %s", event)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -894,7 +907,7 @@ def main(argv: list[str] | None = None) -> int:
             return 0
         force_requested = _consume_force_request() if args.service else False
         effective_force = bool(args.force or force_requested)
-        pending_before = retry_pending_deliveries()
+        pending_before = 0 if args.local_only else retry_pending_deliveries()
         if not effective_force and not scheduled_backup_due():
             logger.info("Новый архив по интервалу пока не нужен; очередь доставки проверена: %s", pending_before)
             return 0
@@ -907,6 +920,7 @@ def main(argv: list[str] | None = None) -> int:
             cleanup_old_backups()
             if args.local_only:
                 _save_delivery_state(last_backup_ts=created_ts, last_archive=str(archive))
+                _write_live_state({**read_live_state(), "status":"success", "phase":"done", "progress":100})
                 print(archive)
                 return 0
             results = _deliver_archive(archive)
@@ -917,6 +931,7 @@ def main(argv: list[str] | None = None) -> int:
             pending_count = len(state.get("pending_deliveries", [])) if isinstance(state.get("pending_deliveries", []), list) else 0
             _live_event("done", "Бэкап полностью завершён", status="success" if telegram[0] else "error", progress=100)
             _write_live_state({**read_live_state(), "archive": str(archive), "status": "success" if telegram[0] else "error", "phase": "done", "progress": 100})
+            _push_result("backup-ok" if telegram[0] else "backup-error")
             notify_backup_status_sync(archive, telegram, pending=pending_count)
             print(json.dumps({"archive": str(archive), "telegram": telegram[0], "pending": pending_count}, ensure_ascii=False))
             return 0
@@ -924,7 +939,9 @@ def main(argv: list[str] | None = None) -> int:
             _live_event("error", "Бэкап завершился ошибкой", status="error", progress=100, detail=str(exc))
             logger.exception("Бэкап завершился ошибкой")
             _record_run(archive, telegram, str(exc))
-            notify_backup_status_sync(archive, telegram, str(exc))
+            if not args.local_only:
+                _push_result("backup-error")
+                notify_backup_status_sync(archive, telegram, str(exc))
             return 1
 
 

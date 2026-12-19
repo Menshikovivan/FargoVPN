@@ -42,6 +42,7 @@ import holiday_ui
 from update_manager import current_version
 import cabinet_service
 import bot_devices
+import bot_speed
 import referral_codes
 import referral_rewards
 import rate_limit
@@ -53,7 +54,6 @@ from init_db import migrate as migrate_database
 from backup import request_backup_now
 from services.xui_api import (
     bytes_to_gb,
-    change_client_days_sync,
     delete_client_sync,
     fetch_and_sync,
     fetch_snapshot_sync,
@@ -62,6 +62,7 @@ from services.xui_api import (
 )
 from services.payment_notifications import payer_notice
 from services.subscriptions import (
+    adjust_subscription_days_sync as change_client_days_sync,
     approve_payment_sync,
     decline_payment_sync,
     ensure_subscription_sync,
@@ -814,9 +815,10 @@ async def update_client_in_panel(
         days_increment = int(days_increment)
         return await asyncio.to_thread(
             change_client_days_sync,
-            client_email,
+            int(tg_id),
             days_increment,
-            int(tg_id) if int(tg_id) > 0 else None,
+            expected_user={"email": client_email, "uuid": _client_uuid, "sub_id": _sub_id},
+            db_path=config.DB_PATH,
         )
     except Exception as error:
         logger.error("Ошибка update_client_in_panel: %s", error)
@@ -844,7 +846,6 @@ async def sync_panel_to_db() -> bool:
 
 def init_db():
     migrate_database()
-    user_events.ensure_schema(config.DB_PATH)
 
 init_db()
 
@@ -981,17 +982,21 @@ def invitation_text(user_id: int) -> str:
     icon = "❄️" if new_year_greeting() else "🎟"
     return f"{icon} <b>Ваш код приглашения</b>\n\n<code>{html.escape(code)}</code>\n\nПередайте этот 4-значный код знакомому для регистрации в боте.\n\n🎁 <b>Реферальная программа:</b> если приглашённый пользователь зарегистрируется по вашему коду и хотя бы один раз успешно оплатит подписку, вы получите <b>+10 бесплатных дней</b>. Бонус начисляется один раз за каждого приглашённого пользователя.\n\n⏱ <i>Код автоматически обновляется раз в 24 часа.</i> Старый код после обновления больше не подходит для новой регистрации."
 
-def get_user_menu(user_id: int, user: dict | None = None, *, festive: bool | None = None):
+def get_user_menu(user_id: int, user: dict | None = None, *, festive: bool | None = None,
+                  speed_allowed: bool = False):
     """Render the menu, falling back to plain controls without a calendar provider."""
     if festive is None:
         calendar = globals().get("new_year_greeting")
         festive = bool(calendar and calendar())
     subscription_label = "🎄 Моя подписка" if festive else "📋 Моя подписка"
     active = has_active_subscription(user)
+    special_term = bool(user and has_subscription(user) and user.get("expiry_time") not in (None, "")
+                        and int(user["expiry_time"]) <= 0)
     builder = InlineKeyboardBuilder()
-    if active:
+    if active or special_term:
         builder.button(text=subscription_label, style="primary", callback_data="menu:stats")
-        builder.button(text="🔄 Продлить", style="success" if festive else None, callback_data="menu:buy")
+        if not special_term:
+            builder.button(text="🔄 Продлить", style="success" if festive else None, callback_data="menu:buy")
     else:
         builder.button(text="💳 Купить подписку", style="primary", callback_data="menu:buy")
         builder.button(text=subscription_label, style="success" if festive else None, callback_data="menu:stats")
@@ -1016,14 +1021,19 @@ def get_user_menu(user_id: int, user: dict | None = None, *, festive: bool | Non
         builder.button(text="👤 Кабинет", url=personal_cabinet_url)
     if user_id in config.ADMIN_IDS:
         builder.button(text="🛠 Админ-панель", callback_data="menu:admin")
+    show_speed = bool(speed_allowed and active and user and user.get("expiry_time") is not None
+                      and int(user["expiry_time"]) >= 0)
+    if show_speed:
+        builder.button(text="Проверить скорость VPN", callback_data="menu:speed")
     community_url = str(getattr(config, "BOT_COMMUNITY_URL", "https://t.me/fargovpn") or "").strip()
     if community_url:
         builder.button(text="📣 Новости и сообщество", url=community_url)
     # Reserve a full row for the long community label, even with optional links.
     optional = int(show_devices) + int(bool(personal_cabinet_url)) + int(user_id in config.ADMIN_IDS)
-    first = 2 if active else 1
-    pairs, single = divmod(5 - first + 2 * bool(user) + optional, 2)
-    builder.adjust(first, *([1] if game_mode else []), *([2] * pairs + [1] * (single + bool(community_url))))
+    first = 2 if active and not special_term else 1
+    pairs, single = divmod(5 - int(special_term) - first + 2 * bool(user) + optional, 2)
+    builder.adjust(first, *([1] if game_mode else []),
+                   *([2] * pairs + [1] * (single + int(show_speed) + bool(community_url))))
     return builder.as_markup()
 
 
@@ -1042,6 +1052,8 @@ async def get_user_menu_async(
     user: dict | None = None,
     username: str | None = None,
     display_name: str | None = None,
+    *,
+    menu_client: dict | None = None,
 ):
     """Build a user keyboard while optionally synchronising the Telegram identity."""
     if username is not None or display_name is not None:
@@ -1055,11 +1067,25 @@ async def get_user_menu_async(
         except Exception as error:
             logger.debug("Не удалось синхронно обновить identity меню %s: %s", user_id, error)
         profile_id = await asyncio.to_thread(billing.payment_profile_id, int(user_id), config.DB_PATH)
-        user = await asyncio.to_thread(db_get_user, profile_id)
+        saved = await asyncio.to_thread(db_get_user, profile_id)
+        # A deferred deadline can exist only on the fresh 3x-ui card.
+        if (saved and user and int(user.get("tg_id") or 0) == profile_id and user.get("email")
+                and user.get("email") == saved.get("email") and user.get("expiry_time") is not None):
+            saved = {**saved, "expiry_time": user["expiry_time"]}
+        user = saved
     elif user is None:
         profile_id = await asyncio.to_thread(billing.payment_profile_id, int(user_id), config.DB_PATH)
         user = await asyncio.to_thread(db_get_user, profile_id)
-    return await asyncio.to_thread(get_user_menu, int(user_id), user)
+    speed_allowed = False
+    if (user and user.get("email") and user.get("registration_status") == "active"
+            and has_active_subscription(user)):
+        if menu_client is None:
+            menu_client = await get_client_from_panel(str(user["email"]))
+        if menu_client:
+            speed_allowed = await asyncio.to_thread(
+                bot_speed.allowed, int(user_id), config.DB_PATH, menu_client=menu_client,
+            )
+    return await asyncio.to_thread(get_user_menu, int(user_id), user, speed_allowed=speed_allowed)
 
 def get_messages_panel_url() -> str:
     """Return the direct public FargoVPN web-service URL for admin links."""
@@ -1232,6 +1258,7 @@ async def send_home(
     profile_id = await asyncio.to_thread(billing.payment_profile_id, user_id, config.DB_PATH)
     user = await resolve_user(profile_id, None)
     summary = ""
+    client = None
     if user:
         client = await get_client_from_panel(str(user.get("email") or ""))
         source = client or user
@@ -1254,7 +1281,7 @@ async def send_home(
         home_text(summary=summary),
         parse_mode="HTML",
         reply_markup=await get_user_menu_async(
-            user_id, user, username, display_name
+            user_id, user, username, display_name, menu_client=client or {},
         ),
     )
 
@@ -1276,7 +1303,13 @@ async def send_user_stats(
     panel_client = await get_client_from_panel(str(u.get("email") or "")) if u else None
     source = panel_client or u
     status_label = billing.subscription_label(source)
+    special_term = bool(has_subscription(source) and source.get("expiry_time") not in (None, "")
+                        and int(source["expiry_time"]) <= 0)
     if not has_active_subscription(source):
+        if special_term:
+            await message.answer(f"{status_label}. Обратитесь в поддержку для проверки доступа. Платить не нужно.",
+                                 reply_markup=payment_help_markup())
+            return
         builder = InlineKeyboardBuilder()
         builder.button(text="💳 Купить подписку", callback_data="menu:buy")
         builder.button(text="🏠 Главное меню", callback_data="menu:home")
@@ -1288,7 +1321,9 @@ async def send_user_stats(
         )
         return
 
-    expiry_str = format_subscription_expiry(int(source.get("expiry_time") or 0))
+    expiry = int(source.get("expiry_time") or 0)
+    expiry_str = format_subscription_expiry(expiry)
+    connection_status = "Ожидает первого подключения" if expiry < 0 else "🟢 Активен"
     freshness = " · по последним данным" if not panel_client or panel_client.get("expiry_snapshot_stale") else ""
     up_gb = bytes_to_gb(source.get("up", 0) or 0)
     down_gb = bytes_to_gb(source.get("down", 0) or 0)
@@ -1305,7 +1340,7 @@ async def send_user_stats(
     text = (
         f"<b>{icon} Подписка {html.escape(str(config.SERVICE_NAME))}</b>\n\n"
         f"📅 Срок до: <code>{html.escape(expiry_str)}</code>{freshness}\n"
-        "⚡ Статус: <b>🟢 Активен</b>\n"
+        f"⚡ Статус: <b>{connection_status}</b>\n"
         f"📤 Отдано: <code>{up_gb} GB</code>\n"
         f"📥 Скачано: <code>{down_gb} GB</code>\n"
         f"🔄 Общий трафик: <code>{total_tr} GB</code>\n\n"
@@ -1314,7 +1349,10 @@ async def send_user_stats(
     builder = InlineKeyboardBuilder()
     builder.button(text="🍎 iPhone / iPad", callback_data="connect:ios")
     builder.button(text="🤖 Android", callback_data="connect:android")
-    builder.button(text="🔄 Продлить", callback_data="menu:buy")
+    if not special_term:
+        builder.button(text="🔄 Продлить", callback_data="menu:buy")
+    else:
+        builder.button(text="Поддержка", callback_data="menu:support")
     builder.button(text="📱 Устройства", callback_data="menu:devices")
     personal_cabinet_url = await asyncio.to_thread(get_personal_cabinet_url, user_id, u)
     if personal_cabinet_url:
@@ -1357,6 +1395,18 @@ async def start_purchase(
     # from an inline button, pass CallbackQuery.from_user.id explicitly.
     payer_id = int(payer_tg_id if payer_tg_id is not None else message.from_user.id)
     profile_id = await asyncio.to_thread(billing.payment_profile_id, payer_id, config.DB_PATH)
+    # Older buttons and family members can reach this handler directly.
+    profile = await asyncio.to_thread(db_get_user, profile_id)
+    if profile and has_subscription(profile):
+        live = await get_client_from_panel(str(profile["email"])) if profile.get("email") else None
+        expiry = (live or profile).get("expiry_time")
+        if expiry not in (None, "") and int(expiry) <= 0:
+            notice = ("Срок начнётся при первом подключении." if int(expiry) < 0
+                      else "У этой подписки нет даты окончания.")
+            await message.answer(notice + " Продление не требуется. Если вы уже перевели деньги, "
+                                 "напишите в поддержку и приложите чек.",
+                                 reply_markup=payment_help_markup())
+            return
     amount = await asyncio.to_thread(billing.expected_payment_amount, profile_id, config.DB_PATH)
     purchased_days = max(1, int(getattr(config, "SUBSCRIPTION_DAYS", 30) or 30))
     quote_data = await asyncio.to_thread(
@@ -1764,6 +1814,12 @@ async def dynamic_user_menu(call: CallbackQuery, state: FSMContext):
         await safe_callback_answer(call, "Недостаточно прав", show_alert=True)
         return
     await safe_callback_answer(call)
+    if action == "speed":
+        if call.message.chat.type != "private" or int(call.message.chat.id) != user_id:
+            return
+        text = await asyncio.to_thread(bot_speed.report, user_id, config.DB_PATH)
+        await call.message.answer(text, reply_markup=bot_speed.back(), parse_mode="HTML")
+        return
     if action == "devices":
         await state.clear()
         await send_device_list(call.message, user_id)
@@ -2300,6 +2356,7 @@ def mark_receipt_error(payment_id: int) -> None:
 
 
 async def notify_payment_payer(payer_id: int | None, owner_id: int, payment_id: int, approved: bool) -> None:
+    push_service.schedule_event("payment-approved" if approved else "payment-declined")
     notice = payer_notice(payer_id, owner_id, payment_id, approved)
     if notice is None:
         return
@@ -2492,6 +2549,7 @@ async def process_receipt_photo(msg: Message, state: FSMContext, purchase_data: 
 
     analysis: ReceiptAnalysis | None = None
     approval = None
+    activation_attempted = False
     if ocr_enabled:
         try:
             content, _media_type, _filename = await asyncio.to_thread(
@@ -2513,6 +2571,7 @@ async def process_receipt_photo(msg: Message, state: FSMContext, purchase_data: 
                 await finish_receipt_wait()
                 return
             if analysis.passed and not needs_manual_review and bool(getattr(config, "RECEIPT_AUTO_APPROVE", True)):
+                activation_attempted = True
                 approval = await asyncio.to_thread(
                     approve_payment_sync,
                     payment_id,
@@ -2530,7 +2589,22 @@ async def process_receipt_photo(msg: Message, state: FSMContext, purchase_data: 
     if approval and approval.success and approval.already_processed:
         await finish_receipt_wait()
         return
+    needs_reconciliation = False
+    if activation_attempted and not automatically_approved:
+        # A failed response can follow an applied extension. Only a pending
+        # receipt may receive a new approval/decline keyboard.
+        try:
+            current = await asyncio.to_thread(_payment_review_row, payment_id)
+        except Exception as error:
+            logger.warning("Статус чека %s не подтверждён (%s)", payment_id, type(error).__name__)
+            current = None
+        if current and current.get("status") in {"approved", "declined"}:
+            await finish_receipt_wait()
+            return
+        needs_reconciliation = not current or (current.get("status") or "pending") != "pending"
+        needs_manual_review = needs_manual_review or bool(current and current.get("quote_needs_review"))
     if automatically_approved:
+        push_service.schedule_event("payment-approved")
         subscription = approval.subscription
         if int(subscription.tg_id) != payer_id:
             await send_subscription_activated(int(subscription.tg_id), subscription)
@@ -2542,7 +2616,11 @@ async def process_receipt_photo(msg: Message, state: FSMContext, purchase_data: 
             f"<code>{expiry_date}</code>. Выдано {purchased_days} дней по выбранному тарифу."
         )
     else:
+        push_service.schedule_event("payment-review")
         user_reply = f"⏳ Чек №{payment_id} сохранён и ждёт проверки. Повторно отправлять его не нужно."
+        if needs_reconciliation:
+            user_reply = (f"Чек №{payment_id} сохранён. Пока не удалось подтвердить срок подписки. "
+                          "Администратор сверит данные. Повторно платить или отправлять чек не нужно.")
 
     receipt_user_label = html.escape(telegram_display_label(msg.from_user.id, msg.from_user.username))
     price, receipt = payment_amounts(expected_amount, analysis.amount if analysis else None,
@@ -2566,6 +2644,9 @@ async def process_receipt_photo(msg: Message, state: FSMContext, purchase_data: 
     builder = None
     if automatically_approved:
         user_info += f"\n\n✅ <b>Подтверждено автоматически, выдано {purchased_days} дней.</b>"
+    elif needs_reconciliation:
+        user_info += ("\n\n⚠️ Срок подписки не подтверждён. Откройте «Оплаты» в веб-панели "
+                      "и сверьте заявку с 3x-ui перед любым изменением срока.")
     else:
         if approval and not approval.success:
             user_info += "\n\n⚠ Активация не выполнена. " + html.escape(approval.message)
@@ -2584,7 +2665,9 @@ async def process_receipt_photo(msg: Message, state: FSMContext, purchase_data: 
             await send_receipt_to_admin(msg, admin_id, file_id, admin_caption, builder)
         except Exception as error:
             logger.error("Ошибка отправки чека админу %s: %s", admin_id, error)
-    if automatically_approved or not acknowledged:
+    if needs_reconciliation:
+        await msg.answer(user_reply, reply_markup=payment_help_markup())
+    elif automatically_approved or not acknowledged:
         await msg.answer(user_reply, reply_markup=await get_user_menu_async(
             msg.from_user.id, username=msg.from_user.username, display_name=msg.from_user.full_name
         ), parse_mode="HTML")
@@ -3234,20 +3317,10 @@ async def crm_mod_proc(call: CallbackQuery):
         u["email"], u["uuid"], u["sub_id"], days, tg_id=tg_id
     )
     if panel_client:
-        now_ts = int(time.time() * 1000)
-        new_expiry_ts = int(panel_client.get("expiry_time") or 0)
+        new_expiry_ts = int(panel_client["expiry_time"])
         new_expiry_str = format_subscription_expiry(new_expiry_ts)
-        await asyncio.to_thread(
-            db_upsert_user,
-            tg_id,
-            u["username"],
-            str(panel_client.get("uuid") or u["uuid"] or ""),
-            str(panel_client.get("email") or u["email"] or ""),
-            new_expiry_ts,
-            str(panel_client.get("sub_id") or u["sub_id"] or ""),
-            1 if bool(panel_client.get("enable", True)) and (new_expiry_ts <= 0 or new_expiry_ts > now_ts) else 0,
-            -1,
-        )
+        if panel_client.get("local_warning"):
+            new_expiry_str += "\nЛокальная запись требует сверки. Не повторяйте действие."
         await asyncio.to_thread(
             user_events.safe_record_event,
             tg_id,
@@ -3261,7 +3334,7 @@ async def crm_mod_proc(call: CallbackQuery):
         )
         await call.message.answer(f"✅ Срок подписки изменён на {days:+d} дн. Новая дата: {new_expiry_str}", reply_markup=get_admin_menu())
     else:
-        await call.message.answer("❌ Ошибка изменения срока на панели 3X-UI.", reply_markup=get_admin_menu())
+        await call.message.answer("Изменение срока не подтверждено. Сверьте профиль и срок в 3x-ui перед повтором.", reply_markup=get_admin_menu())
 
 def _delete_crm_user_sync(tg_id: int, actor: str) -> bool:
     with subscriptions._subscription_identity_lock_sync(tg_id, config.DB_PATH):

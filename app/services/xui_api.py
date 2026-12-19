@@ -1837,7 +1837,7 @@ def sync_snapshot_to_db(snapshot: dict[str, Any], db_path: str | Path | None = N
 
             raw_username = str((row or {}).get("username") or "")
             current_username = normalize_username(raw_username, tg_id)
-            # A 3x-ui email such as "Kirill_Avdeenko+1180" is not a Telegram
+            # A 3x-ui email such as "demo+12345" is not a Telegram
             # username. For Telegram-linked IDs, keep only a verified current
             # handle (or NULL); unbound negative-ID clients retain the legacy
             # email-derived label for backward-compatible panel display.
@@ -2448,13 +2448,37 @@ def update_client_sync(
     return result
 
 
+def _check_term_recipient(
+    email: str, record: dict[str, Any], tg_id: int | None, expected_profile: dict[str, Any] | None,
+) -> None:
+    """Check independent identity evidence against the actual row we will replace."""
+    if tg_id is None and expected_profile is None:
+        return
+    requested = int(tg_id or 0)
+    raw = record["client"]
+    actual = record["normalized"]
+    owner = _int(raw.get("tgId"))
+    expected = expected_profile or {}
+    uid = str(expected.get("uuid") or "").strip().casefold()
+    sub_id = str(expected.get("sub_id") or "")
+    if (str(actual.get("email") or "").strip() != email
+            or str(raw.get("email") or "").strip() != email
+            or (owner and owner != requested)
+            or (uid and uid != str(actual.get("uuid") or "").strip().casefold())
+            or (sub_id and sub_id != str(actual.get("sub_id") or ""))
+            or (requested > 0 and not owner and not (uid or sub_id)
+                and telegram_id_from_email(email) != requested)):
+        raise RuntimeError("3x-ui не подтвердила привязку клиента. Изменение срока остановлено")
+
+
 def extend_client_sync(
     email: str,
     days: int,
     tg_id: int | None = None,
     display_name: str | None = None,
     *,
-    before_write: Callable[[str, str, int, bool, tuple[int, ...]], None] | None = None,
+    before_write: Callable[..., None] | None = None,
+    expected_profile: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Extend from the later of now/current expiry and re-enable the client.
 
@@ -2467,6 +2491,7 @@ def extend_client_sync(
     client_key = str(email or "").strip()
     record = get_client_record_sync(client_key)
     client = record["client"]
+    _check_term_recipient(client_key, record, tg_id, expected_profile)
     if int(client.get('expiryTime') or 0) < 0:
         raise ValueError('Подписка ожидает первого подключения; продление требует ручной сверки')
     current = require_client_record_expiry(record)
@@ -2498,6 +2523,7 @@ def extend_client_sync(
         return uid, tuple(sorted(set(ids)))
 
     client_uuid, checked_inbounds = identity(record)
+    original_sub_id = str(client.get("subId") or "")
     original_enable = _bool(client.get("enable"))
     original_owner = _int(client.get("tgId"))
     checkpoint_saved = False
@@ -2507,7 +2533,10 @@ def extend_client_sync(
         if str(payload.get("id") or "").casefold() != client_uuid.casefold() or payload["email"] != client_key:
             raise RuntimeError("UUID или email клиента изменился; продление остановлено")
         if before_write is not None and not checkpoint_saved:
-            before_write(client_key, client_uuid, expiry, False, checked_inbounds)
+            if expected_profile is not None:
+                before_write(client_key, client_uuid, expiry, False, checked_inbounds, original_sub_id)
+            else:
+                before_write(client_key, client_uuid, expiry, False, checked_inbounds)
             checkpoint_saved = True
         submitted = True
 
@@ -2540,6 +2569,8 @@ def extend_client_sync(
             actual_uuid, actual_inbounds = identity(updated)
             if actual_uuid.casefold() != client_uuid.casefold():
                 raise RuntimeError("UUID клиента изменился; требуется ручная сверка продления")
+            if str(updated["client"].get("subId") or "") != original_sub_id:
+                raise RuntimeError("Ссылка подписки изменилась. Требуется ручная сверка продления")
             if actual_inbounds != checked_inbounds:
                 raise RuntimeError("Изменился состав подключений клиента; требуется ручная сверка продления")
             actual_expiry = require_client_record_expiry(updated)
@@ -2572,6 +2603,8 @@ def change_client_days_sync(
     email: str,
     days_delta: int,
     tg_id: int | None = None,
+    *,
+    expected_profile: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Add or subtract days without converting an expired term to unlimited.
 
@@ -2585,8 +2618,9 @@ def change_client_days_sync(
     if days_delta == 0:
         raise ValueError("Изменение количества дней не может быть равно нулю")
     if days_delta > 0:
-        return extend_client_sync(email, days_delta, tg_id=tg_id)
+        return extend_client_sync(email, days_delta, tg_id=tg_id, expected_profile=expected_profile)
     record = get_client_record_sync(email)
+    _check_term_recipient(email, record, tg_id, expected_profile)
     normalized = dict(record.get("normalized") or {})
     if int(record.get('client', {}).get('expiryTime') or 0) < 0:
         raise ValueError('Подписка ожидает первого подключения; изменение срока требует ручной сверки')
@@ -2599,57 +2633,47 @@ def change_client_days_sync(
     changes: dict[str, Any] = {"expiryTime": expiry, "enable": enable}
     if tg_id is not None and int(tg_id) > 0:
         changes["tgId"] = int(tg_id)
-    last_error: Exception | None = None
+    def identity(snapshot: dict[str, Any]) -> tuple:
+        row = snapshot["normalized"]
+        return (row.get("email"), row.get("uuid"), row.get("sub_id"),
+                tuple(sorted(snapshot.get("inbound_ids") or ())))
+
+    baseline = identity(record)
+    original_owner = _int(record["client"].get("tgId"))
+    original_enable = _bool(record["client"].get("enable"))
     for cycle in range(2):
         try:
-            update_client_sync(email, changes, record=record if cycle == 0 else None)
+            update_client_sync(email, changes, record=record)
         except Exception as error:
-            last_error = error
-            logger.warning(
-                "Не удалось применить изменение срока клиента %s (цикл %s/2): %s",
-                email, cycle + 1, error,
-            )
-            if cycle == 0:
-                time.sleep(0.35)
-                record = None
-                continue
-            raise RuntimeError(
-                f"Не удалось обновить срок клиента {email} в 3x-ui после 2 попыток: {error}"
-            ) from error
-
+            # Even a timed-out POST may have succeeded. Check before any retry.
+            invalidate_snapshot_cache()
+            logger.warning("3x-ui day adjustment POST failed (%s); verifying state", type(error).__name__)
         for attempt in range(3):
+            if attempt:
+                time.sleep(0.35)
             try:
                 updated = get_client_record_sync(email)
-                result = dict(updated["normalized"])
-                actual_client = updated.get("client") if isinstance(updated.get("client"), dict) else {}
-                actual_expiry = require_client_record_expiry(updated)
-                actual_enable = _bool(actual_client.get("enable", result.get("enable", False)), False)
-                acceptable = _client_record_expiry(updated) == expiry and actual_enable == enable
-                if acceptable:
-                    result["expiry_time"] = actual_expiry
-                    result["enable"] = actual_enable
-                    if tg_id is not None and int(tg_id) > 0:
-                        result["tg_id"] = int(tg_id)
-                    return result
-                last_error = RuntimeError(
-                    f"3x-ui не подтвердила изменение срока {email}: "
-                    f"ожидалось expiryTime={expiry}, enable={enable}; "
-                    f"получено expiryTime={actual_expiry}, enable={actual_enable}"
-                )
-                logger.warning("%s", last_error)
+            except ValueError:
+                raise
             except Exception as error:
-                last_error = error
-                logger.warning(
-                    "Не удалось проверить изменение срока клиента %s (попытка %s/3, цикл %s/2): %s",
-                    email, attempt + 1, cycle + 1, error,
-                )
-            if attempt < 2:
-                time.sleep(0.35)
-        record = None
-
-    raise RuntimeError(
-        f"Изменение срока клиента {email} не подтверждено 3x-ui после 2 циклов: {last_error}"
-    )
+                if attempt == 2:
+                    raise RuntimeError("Не удалось сверить изменение срока в 3x-ui") from error
+                continue
+            actual = updated["client"]
+            actual_expiry = require_client_record_expiry(updated)
+            actual_enable = _bool(actual.get("enable"))
+            actual_owner = _int(actual.get("tgId"))
+            if identity(updated) != baseline:
+                raise RuntimeError("Привязка клиента изменилась. Требуется ручная сверка")
+            if (_client_record_expiry(updated) == expiry and actual_enable == enable
+                    and actual_owner == changes.get("tgId", original_owner)):
+                return {**updated["normalized"], "expiry_time": actual_expiry,
+                        "enable": actual_enable, "tg_id": actual_owner}
+            if (actual_expiry != current or actual_enable != original_enable
+                    or actual_owner != original_owner):
+                raise RuntimeError("Срок или владелец клиента изменился. Повтор отменён")
+            record = updated
+    raise RuntimeError("3x-ui не подтвердила изменение срока. Требуется ручная сверка")
 
 
 def bind_client_tg_id_sync(email: str, tg_id: int) -> dict[str, Any]:

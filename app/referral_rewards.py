@@ -4,6 +4,9 @@ The reward is keyed by the invited Telegram user, not by payment id, because the
 business rule grants exactly one reward after that user's first successful payment.
 The ledger is intentionally separate from 3x-ui and is safe across payment retries,
 process restarts and concurrent approval attempts.
+
+Installation, restoration and service startup own the schema. Re-running DDL
+inside a payment or referral read can deadlock with other active payments.
 """
 from __future__ import annotations
 
@@ -17,7 +20,6 @@ from pathlib import Path
 from typing import Any
 
 import config
-from init_db import migrate as migrate_database
 from services.xui_api import get_client_record_sync, require_client_record_expiry, update_client_sync
 
 logger = logging.getLogger(__name__)
@@ -37,9 +39,6 @@ def _connect(db_path: str | Path | None = None) -> sqlite3.Connection:
     connection.execute("PRAGMA busy_timeout=30000")
     return connection
 
-
-def ensure_schema(connection: sqlite3.Connection) -> None:
-    migrate_database()
 
 def _now_text() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
@@ -85,7 +84,6 @@ def register_referral_if_needed(
     if referred_tg_id <= 0:
         return None
     with _connect(db_path) as connection:
-        ensure_schema(connection)
         user = _user_row(connection, referred_tg_id)
         if not user:
             return None
@@ -115,7 +113,6 @@ def baseline_existing_paid_referrals(db_path: str | Path | None = None) -> int:
     """
     changed = 0
     with _connect(db_path) as connection:
-        ensure_schema(connection)
         rows = connection.execute(
             """
             SELECT u.tg_id AS referred_tg_id, u.referred_by_tg_id AS referrer_tg_id
@@ -151,7 +148,6 @@ def baseline_existing_paid_referrals(db_path: str | Path | None = None) -> int:
 def referral_stats(user_tg_id: int, db_path: str | Path | None = None) -> dict[str, int]:
     user_tg_id = int(user_tg_id)
     with _connect(db_path) as connection:
-        ensure_schema(connection)
         invited = int(connection.execute(
             "SELECT COUNT(*) FROM users WHERE referred_by_tg_id=?", (user_tg_id,)
         ).fetchone()[0] or 0)
@@ -250,7 +246,6 @@ def apply_referral_reward(
     # referral lock: both operations modify one remote expiry timestamp.
     from services.subscriptions import _subscription_identity_lock_sync
     with _connect(db_path) as connection:
-        ensure_schema(connection)
         invited = _user_row(connection, int(referred_tg_id))
         owner = int(invited["referred_by_tg_id"] or 0) if invited else 0
     if owner <= 0:

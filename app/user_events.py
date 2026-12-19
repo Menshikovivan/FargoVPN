@@ -23,7 +23,6 @@ from typing import Any, Iterable, Iterator
 from sqlalchemy.exc import DBAPIError
 
 import config
-from init_db import migrate as migrate_database
 from message_sanitize import redact_message_text
 from user_identity import normalize_username
 
@@ -89,7 +88,12 @@ def ensure_schema(db_path: str | Path | None = None) -> None:
     with _SCHEMA_LOCK:
         if key in _SCHEMA_READY:
             return
-        migrate_database()
+        # Installation, restore and service startup create the schema. Readers
+        # and Telegram workers must not take DDL locks during active payments.
+        with _connect(db_path) as connection:
+            connection.execute("SELECT id,delivery_status FROM user_events WHERE 1=0")
+            connection.execute("SELECT update_id,lease_until FROM telegram_update_dedup WHERE 1=0")
+            connection.execute("SELECT tg_id FROM user_message_state WHERE 1=0")
         _SCHEMA_READY.add(key)
 
 

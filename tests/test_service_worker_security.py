@@ -8,7 +8,10 @@ def test_notification_click_never_navigates_to_push_payload_url():
     assert "data.url" not in worker
     assert "event.notification.data.url" not in worker
     assert "new URL(String(raw" not in worker
-    assert "const target = appPrefix;" in worker
+    assert "const target = appPrefix + (destinations.get(event.notification.tag) || '');" in worker
+    assert "client.navigate(" not in worker
+    assert "['payment-review', 'payments']" in worker
+    assert "['backup-error', 'backups']" in worker
     assert "data: { source: 'fargovpn' }" in worker
     assert "`${self.location.origin}${BASE}`" in worker
 

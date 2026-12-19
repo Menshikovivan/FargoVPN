@@ -167,7 +167,6 @@ def test_parallel_referrals_add_every_bonus_and_ambiguous_retry_stops(app,sample
     sql("UPDATE users SET email='synthetic-owner' WHERE tg_id=?",(owner,))
     for referred in ids[1:4]:sql('UPDATE users SET referred_by_tg_id=? WHERE tg_id=?',(owner,referred))
     initial=int(time.time()*1000)+100*day;expiry=[initial]
-    monkeypatch.setattr(r,'ensure_schema',lambda c:None)
     def get(email):
         value=expiry[0];time.sleep(.03)
         return {'client':{'expiryTime':value},'normalized':{'expiry_time':value}}
@@ -210,18 +209,92 @@ def test_unlimited_cannot_be_shortened_by_ordinary_renewal(app,monkeypatch):
 
 
 
+def test_referral_lookup_after_concurrent_payments_never_runs_ddl(app, sample):
+    from sqlalchemy import event
+
+    ids, sql = sample
+    engine = app["db"].engine()
+    ddl = []
+
+    def trace(conn, cursor, statement, params, ctxt, executemany):
+        if statement.strip().split()[0].upper() in {"CREATE", "ALTER", "DROP", "TRUNCATE"}:
+            ddl.append(statement.split()[0])
+            raise AssertionError("Unexpected migration inside referral processing")
+
+    event.listen(engine, "before_cursor_execute", trace)
+    rewards = app["referral_rewards"]
+    try:
+        with ThreadPoolExecutor(2) as pool:
+            results = list(pool.map(rewards.apply_referral_reward, ids[:2]))
+        assert all(result["status"] == "not_eligible" for result in results)
+        assert not rewards.register_referral_if_needed(ids[0])
+        assert rewards.referral_stats(ids[0])["rewards"] == 0
+        assert not ddl
+    finally:
+        event.remove(engine, "before_cursor_execute", trace)
+
+
+@pytest.mark.parametrize("delta", [30, -1])
+def test_manual_and_paid_adjustment_share_owner_lock(app, sample, monkeypatch, delta):
+    ids, sql = sample
+    owner = ids[0]
+    service, api = app["subscriptions"], app["xui_api"]
+    day = 86_400_000
+    start = int(time.time() * 1000) + 60 * day
+    email = "demo-" + str(owner)
+    sql("UPDATE users SET email=?,uuid='demo-id',sub_id='demo-sub',expiry_time=? WHERE tg_id=?",
+        (email, start, owner))
+    user = service.get_user_by_tg_id(owner)
+    payment, created = app["payment_submission"].submit_receipt_sync(
+        owner, "demo", secrets.token_hex(16), 200, secrets.token_hex(16), "synthetic",
+    )
+    assert created
+    panel = dict(email=email, uuid="demo-id", subId="demo-sub", expiryTime=start,
+                 tgId=owner, enable=True, comment="", totalGB=5, limitIp=3, security="auto", reset=0)
+    in_manual, release = threading.Event(), threading.Event()
+    writes = []
+
+    def request(method, path, body=None):
+        if method == "GET":
+            return {"obj": {"client": dict(panel), "inboundIds": [1]}}
+        writes.append(body["expiryTime"])
+        if len(writes) == 1:
+            in_manual.set()
+            assert release.wait(5)
+        panel.update(expiryTime=body["expiryTime"], enable=body["enable"])
+        return {"success": True}
+
+    monkeypatch.setattr(api, "request_json_sync", request)
+    monkeypatch.setattr(service, "fetch_snapshot_sync", lambda **kw: {
+        "by_email": {email: api.normalize_client(dict(panel))}
+    })
+    with ThreadPoolExecutor(2) as pool:
+        manual = pool.submit(service.adjust_subscription_days_sync, owner, delta, expected_user=user)
+        try:
+            assert in_manual.wait(5)
+            assert not sql("SELECT pg_try_advisory_xact_lock(hashtextextended(?,0))", (str(owner),))[0][0]
+            paid = pool.submit(service.approve_payment_sync, payment, "demo")
+        finally:
+            release.set()
+        assert manual.result()["expiry_time"] == start + delta * day
+        assert paid.result().success
+    expected = start + (30 + delta) * day
+    assert writes == [start + delta * day, expected]
+    assert service.get_user_by_tg_id(owner)["expiry_time"] == panel["expiryTime"] == expected
+
+
 def test_paid_renewal_and_referral_share_subscription_lock(app,sample,monkeypatch):
     ids,sql=sample;s=app['subscriptions'];r=app['referral_rewards'];owner,referred=ids[:2];day=86400000
     initial=int(time.time()*1000)+100*day;expiry=[initial]
     email='synthetic-'+str(owner)
     sql("UPDATE users SET email=?,uuid='synthetic-uuid',expiry_time=? WHERE tg_id=?",(email,initial,owner))
     sql('UPDATE users SET referred_by_tg_id=? WHERE tg_id=?',(owner,referred))
-    monkeypatch.setattr(r,'ensure_schema',lambda c:None)
     def normalized():return {'email':email,'uuid':'synthetic-uuid','expiry_time':expiry[0],'enable':True,'sub_id':'synthetic-sub'}
     def get(*a,**k):
         value=expiry[0];time.sleep(.03)
         return {'client':{'expiryTime':value},'normalized':normalized()}
-    def extend(email,days,tg_id=None):
+    def extend(email,days,tg_id=None,*,before_write=None,expected_profile=None):
+        assert expected_profile["uuid"] == "synthetic-uuid"
         value=expiry[0];time.sleep(.08);expiry[0]=value+days*day
         return normalized()
     monkeypatch.setattr(s,'_candidate_for_subscription',lambda *a,**k:normalized())
@@ -348,7 +421,7 @@ def test_applied_renewal_can_be_reconciled_without_replay(app,sample,monkeypatch
         owner, "synthetic", "test-receipt", 200, "test-"+secrets.token_hex(16), "synthetic",
     )
     expected = 1900000000000
-    panel = {"email":"synthetic", "uuid":"synthetic-uuid", "sub_id":"synthetic-sub", "expiry_time":expected, "enable":True}
+    panel = {"email":"synthetic", "uuid":"synthetic-uuid", "sub_id":"synthetic-sub", "expiry_time":expected, "enable":True, "tg_id": owner}
     writes = []
 
     def timeout_after_write(tg_id, username, days, db_path, *, before_write):

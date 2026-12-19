@@ -61,6 +61,7 @@ import update_manager
 import user_events
 import message_journal
 import push_service
+from services import panel_notifications, holiday_panel
 import restore_manager
 from security_policy import PANEL_CONTENT_SECURITY_POLICY
 import registration_access
@@ -83,6 +84,7 @@ from services.user_list import filter_status, sorted_rows, traffic_fields
 from services.payment_notifications import payer_notice
 from services.xui_refresh import refresh_warning
 from services.subscriptions import (
+    adjust_subscription_days_sync as change_client_days_sync,
     approve_payment_sync,
     decline_payment_sync,
     release_stale_ocr_sync,
@@ -96,7 +98,6 @@ from services.subscriptions import (
 from services.xui_api import (
     bind_client_tg_id_sync,
     bytes_to_gb,
-    change_client_days_sync,
     delete_client_sync,
     fetch_and_sync,
     fetch_snapshot_sync,
@@ -1686,7 +1687,7 @@ def update_banner() -> str:
 def _panel_asset_version() -> str:
     """Bust browser caches without changing the product VERSION."""
     values = [str(update_manager.current_version())]
-    for name in ("panel.js", "panel.css", "console-grid.css", "console-mobile.css", "fargo-logo.png", "monitoring.js", "users.js", "push.js", "settings.js", "diagnostic.js"):
+    for name in ("panel.js", "panel.css", "console-grid.css", "console-mobile.css", "fargo-logo.png", "cascade.css", "monitoring.js", "users.js", "push.js", "settings.js", "diagnostic.js"):
         path = APP_DIR / "static" / name
         try:
             stat = path.stat()
@@ -3206,7 +3207,7 @@ def import_identities_page(request: Request, token: str = ""):
 <form method="post" action="/users/import-identities/apply" style="margin-top:18px"><input type="hidden" name="token" value="{html.escape(token)}"><label class="check-row"><input type="checkbox" name="sync_panel" value="1" checked> Записать восстановленные tgId также в 3x-ui</label><label class="check-row"><input type="checkbox" name="overwrite_conflicts" value="1"> Разрешить замену уже положительных TG ID (только после просмотра конфликтов)</label><button data-confirm="Применить проверенные Telegram-привязки?">Применить восстановление</button></form></div>'''
     error_html = f'<div class="notice">{html.escape(error)}</div>' if error else ""
     body = f'''<header><div><h1>Восстановление Telegram-привязок</h1><div class="subtitle">Безопасное сопоставление по UUID и email — без догадок по числам в имени</div></div><a class="button secondary" href="/users">Назад к пользователям</a></header>{error_html}
-<div class="grid"><div class="card full"><h2>Загрузить старую базу или архив</h2><p class="muted">Поддерживаются SQLite и tar.gz. Импорт сначала создаёт отчёт; изменения не применяются до отдельного подтверждения. Загруженная копия удаляется после применения.</p><form method="post" action="/users/import-identities" enctype="multipart/form-data"><div class="setting"><label>Старая база/архив</label><input type="file" name="source" accept=".db,.sqlite,.sqlite3,.tar,.gz,.tgz,application/gzip" required></div><button>Проверить привязки</button></form></div>{preview_block}</div>'''
+<div class="grid"><div class="card full"><h2>Загрузить старую базу или архив</h2><p class="muted">Поддерживаются SQLite и tar.gz. Импорт сначала создаёт отчёт; изменения не применяются до отдельного подтверждения. Загруженная копия удаляется после применения.</p><form method="post" action="/users/import-identities" enctype="multipart/form-data"><div class="setting"><label for="import-source">Старая база/архив</label><input type="file" name="source" id="import-source" accept=".db,.sqlite,.sqlite3,.tar,.gz,.tgz,application/gzip" required></div><button>Проверить привязки</button></form></div>{preview_block}</div>'''
     return page(request, "Импорт Telegram-привязок", body, "users")
 
 
@@ -3418,6 +3419,35 @@ def user_hwid_remove_api(request: Request, tg_id: int, device_id: int):
     return JSONResponse({"ok": True}, headers={"Cache-Control": "no-store"})
 
 
+def _show_holiday_plays():
+    return holiday_panel.enabled(getattr(config, "BOT_NEW_YEAR_THEME", "auto"), now_local().date())
+
+
+def _holiday_summary(tg_id):
+    if not _show_holiday_plays():
+        return ""
+    try:
+        with database() as conn:
+            return holiday_panel.render(conn, public_path, int(tg_id), profile=True)
+    except Exception as error:
+        LOGGER.warning("Game history unavailable (%s)", type(error).__name__)
+        return '<p class="muted">История игры временно недоступна.</p>'
+
+
+@app.get("/logs/holiday", response_class=HTMLResponse)
+def holiday_log(request: Request, player: int = 0, page_number: int = 1):
+    require_auth(request)
+    if not _show_holiday_plays():
+        raise HTTPException(404)
+    if not 0 <= player < 2**63 or not 1 <= page_number <= 1_000_000:
+        raise HTTPException(400, "Проверьте параметры страницы")
+    with database() as conn:
+        stats = holiday_panel.render(conn, public_path, player or None, page_number)
+    header = ('<header><h1>Новогодняя игра</h1>'
+              '<a class="button secondary" href="/logs">К журналам</a></header>')
+    return page(request, "Новогодняя игра", header + stats, "logs")
+
+
 @app.get("/users/id/{tg_id}", response_class=HTMLResponse)
 def user_detail_page(request: Request, tg_id: int):
     require_auth(request)
@@ -3545,12 +3575,13 @@ def user_detail_page(request: Request, tg_id: int):
     body = f'''<header><div><h1>{display_label_html}</h1><div class="subtitle">Карточка, Telegram-привязка, переписка и журнал действий</div></div><a class="button secondary" href="/users">Назад</a></header>
 <div class="profile-overview"><div class="profile-overview-subscription"><section class="card profile-subscription-card"><div class="section-title"><h2>Подписка</h2><span class="badge">{html.escape(profile_status)}</span></div><p class="profile-expiry">{html.escape(expiry_caption)}</p><form method="post" action="/users/{int(tg_id)}/days" class="profile-days-form"><input type="hidden" name="csrf_token" value="{html.escape(session_csrf_token(request), quote=True)}"><input type="hidden" name="return_to" value="detail"><label for="profile-days">Изменить срок в днях</label><div class="actions"><input id="profile-days" name="days" type="number" min="-3650" max="3650" step="1" value="30" required><button type="submit">Изменить срок</button></div><small class="muted">Отрицательное значение сокращает срок подписки.</small></form></section>{billing_html}</div>
 <section class="card profile-hwids" aria-labelledby="profile-hwids-title"><div class="section-title"><h2 id="profile-hwids-title">Устройства</h2><span id="profile-hwids-count" class="badge"></span></div><p class="muted">Зарегистрированные устройства по данным 3x-ui. Приложения не всегда передают модель устройства.</p><div id="profile-hwids-list" aria-live="polite">Загрузка…</div><p class="muted">Удаляется запись 3x-ui; устройство может появиться снова. Это не гарантирует отключение VPN.</p></section></div>
+{_holiday_summary(tg_id)}
 <div class="chat-layout"><div class="profile-left-column"><div class="card"><div class="section-title"><h2>Чат с пользователем</h2><span class="badge {'warn' if disabled else 'good'}">{'Нет TG ID' if disabled else 'Telegram подключён'}</span></div>
 {('<div class="notice">Сначала восстановите или укажите положительный Telegram ID. Ник сам по себе не позволяет боту написать пользователю.</div>' if disabled else '')}
 <p id="profile-chat-sync" class="muted" role="status" hidden></p><div id="chat-window" class="chat-window">{event_html or '<div class="empty-state">История пока пуста. Новые сообщения и действия появятся здесь.</div>'}</div>
 <form id="chat-form" class="chat-compose" method="post" action="/users/{tg_id}/message" enctype="multipart/form-data"><div class="chat-compose-main"><textarea name="message" maxlength="4096" {'disabled' if disabled else ''} placeholder="Сообщение или подпись к фото/видео"></textarea><label class="chat-attachment"><span>＋ Фото или видео</span><input name="media" type="file" accept="image/*,video/*" {'disabled' if disabled else ''}><small>До {media_limit} МБ; для медиа подпись — до 1024 символов.</small></label></div><button {'disabled' if disabled else ''}>Отправить</button></form></div>{referral_html}</div>
-<div class="card"><h2>Идентификация</h2><div class="setting"><label>Проверка Telegram по нику</label><div class="actions"><button type="button" class="secondary" id="telegram-lookup-button">🔎 Найти Telegram ID по @username</button>{('<button type="button" class="secondary" id="telegram-link-button">🔗 Запросить привязку через Telegram</button>' if tg_id <= 0 else '')}</div><div id="telegram-lookup-result" class="muted" style="margin-top:10px;white-space:pre-wrap"></div><div id="telegram-link-result" class="notice" style="display:none;margin-top:10px;word-break:break-all"></div></div><form method="post" action="/users/id/{tg_id}/identity"><div class="setting"><label>Telegram ID</label><input name="new_tg_id" type="number" min="1" value="{tg_id if tg_id > 0 else ''}" required></div><div class="setting"><label>Telegram @username</label><input name="username" value="{html.escape(str(row.get('username') or ''))}" maxlength="100"></div><label class="check-row"><input type="checkbox" name="overwrite_positive" value="1"> Подтверждаю замену существующего положительного ID</label><button>Сохранить и синхронизировать 3x-ui</button></form>
-<hr style="border:0;border-top:1px solid var(--line);margin:14px 0">{xui_extra_html}<hr style="border:0;border-top:1px solid var(--line);margin:14px 0"><div class="card" style="margin-bottom:14px"><div class="section-title"><h2>Комментарий пользователя</h2><span class="badge">Синхронизируется с 3x-ui</span></div><p class="muted">Введите имя или произвольный комментарий. Telegram ID, @username и привязка остаются отдельными и не изменяются.</p><form method="post" action="/users/id/{tg_id}/comment"><div class="setting"><label>Комментарий</label><input name="comment" value="{html.escape(xui_comment, quote=True)}" maxlength="255" placeholder="Например: Иван, клиент с Авито" autocomplete="off"></div><button>Сохранить комментарий</button></form></div><div class="setting"><label>Email 3x-ui</label><div class="code">{html.escape(str(row.get('email') or '—'))}</div></div><div class="setting"><label>UUID</label><div class="code">{html.escape(str(row.get('uuid') or '—'))}</div></div><div class="setting"><label>Источник привязки</label><div>{html.escape(identity_source)}</div></div><div class="setting"><label>Ключ регистрации</label><div class="code">{html.escape(str(row.get('referred_by_code') or '—'))}</div></div><div class="setting"><label>Зарегистрирован по приглашению</label><div>{_panel_user_link(row.get("referred_by_tg_id"), _panel_user_label(int(row.get("referred_by_tg_id") or 0), row.get("referred_by_username"), comment=row.get("referred_by_notes"))) if row.get("referred_by_tg_id") else "Нет данных"}</div></div><div class="setting"><label>Собственный ключ приглашения</label><div class="code">{html.escape(str(row.get('referral_code') or '—'))}</div></div><div class="setting"><label>Дата регистрации</label><div>{html.escape(str(row.get('registered_at') or '—'))}</div></div><div class="setting"><label>Последнее обновление</label><div>{html.escape(str(row.get('identity_updated_at') or '—'))}</div></div><div class="card" style="margin-top:14px"><div class="section-title"><h2>Назначить существующий клиент 3x-ui</h2><span class="badge warn">Администратор</span></div><p class="muted">Выберите локального пользователя FargoVPN и существующий клиент 3x-ui. Новый client не создаётся: UUID, subId, срок и текущая подписка выбранного client сохраняются. Если у обоих пользователей уже есть самостоятельные профили, назначение останавливается для проверки администратора; автоматического объединения нет.</p><div class="two"><div class="setting"><label>Пользователь FargoVPN</label><select id="bind-target-user">{bind_user_options or f'<option value="{tg_id}">{html.escape(str(row.get("username") or "Без имени"))} · TG {tg_id}</option>'}</select></div><div class="setting"><label>Поиск клиента 3x-ui</label><input id="bind-xui-search" type="search" placeholder="Email, UUID, имя или TG ID" inputmode="search" autocomplete="off" autocapitalize="none" autocorrect="off" spellcheck="false" aria-autocomplete="none" enterkeyhint="search" data-1p-ignore="true" data-lpignore="true" data-bwignore="true" data-form-type="other"></div></div><div class="actions"><button type="button" class="secondary" id="bind-xui-search-button">Найти клиентов</button></div><div id="bind-xui-result" class="xui-bind-results muted" style="margin-top:10px">Нажмите «Найти клиентов», чтобы получить актуальный список из 3x-ui.</div><form id="bind-xui-form" method="post" action="{html.escape(xui_bind_url, quote=True)}" style="display:none;margin-top:12px"><input type="hidden" name="email" id="bind-xui-email"><input type="hidden" name="new_tg_id" id="bind-xui-target"><input type="hidden" name="username" id="bind-xui-username" value="{html.escape(str(row.get('username') or ''), quote=True)}"><input type="hidden" name="confirm" value="1"><div class="notice" id="bind-xui-confirm-text"></div><button type="submit">Подтвердить назначение подписки</button></form></div></div></div>'''
+<div class="card"><h2>Идентификация</h2><div class="setting"><label>Проверка Telegram по нику</label><div class="actions"><button type="button" class="secondary" id="telegram-lookup-button">🔎 Найти Telegram ID по @username</button>{('<button type="button" class="secondary" id="telegram-link-button">🔗 Запросить привязку через Telegram</button>' if tg_id <= 0 else '')}</div><div id="telegram-lookup-result" class="muted" style="margin-top:10px;white-space:pre-wrap"></div><div id="telegram-link-result" class="notice" style="display:none;margin-top:10px;word-break:break-all"></div></div><form method="post" action="/users/id/{tg_id}/identity"><div class="setting"><label for="identity-tg-id">Telegram ID</label><input name="new_tg_id" type="number" id="identity-tg-id" min="1" value="{tg_id if tg_id > 0 else ''}" required></div><div class="setting"><label for="identity-username">Telegram @username</label><input name="username" id="identity-username" value="{html.escape(str(row.get('username') or ''))}" maxlength="100"></div><label class="check-row"><input type="checkbox" name="overwrite_positive" value="1"> Подтверждаю замену существующего положительного ID</label><button>Сохранить и синхронизировать 3x-ui</button></form>
+<hr style="border:0;border-top:1px solid var(--line);margin:14px 0">{xui_extra_html}<hr style="border:0;border-top:1px solid var(--line);margin:14px 0"><div class="card" style="margin-bottom:14px"><div class="section-title"><h2>Комментарий пользователя</h2><span class="badge">Синхронизируется с 3x-ui</span></div><p class="muted">Введите имя или произвольный комментарий. Telegram ID, @username и привязка остаются отдельными и не изменяются.</p><form method="post" action="/users/id/{tg_id}/comment"><div class="setting"><label for="profile-comment">Комментарий</label><input name="comment" id="profile-comment" value="{html.escape(xui_comment, quote=True)}" maxlength="255" placeholder="Например, семейная подписка" autocomplete="off"></div><button>Сохранить комментарий</button></form></div><div class="setting"><label>Email 3x-ui</label><div class="code">{html.escape(str(row.get('email') or '—'))}</div></div><div class="setting"><label>UUID</label><div class="code">{html.escape(str(row.get('uuid') or '—'))}</div></div><div class="setting"><label>Источник привязки</label><div>{html.escape(identity_source)}</div></div><div class="setting"><label>Ключ регистрации</label><div class="code">{html.escape(str(row.get('referred_by_code') or '—'))}</div></div><div class="setting"><label>Зарегистрирован по приглашению</label><div>{_panel_user_link(row.get("referred_by_tg_id"), _panel_user_label(int(row.get("referred_by_tg_id") or 0), row.get("referred_by_username"), comment=row.get("referred_by_notes"))) if row.get("referred_by_tg_id") else "Нет данных"}</div></div><div class="setting"><label>Собственный ключ приглашения</label><div class="code">{html.escape(str(row.get('referral_code') or '—'))}</div></div><div class="setting"><label>Дата регистрации</label><div>{html.escape(str(row.get('registered_at') or '—'))}</div></div><div class="setting"><label>Последнее обновление</label><div>{html.escape(str(row.get('identity_updated_at') or '—'))}</div></div><div class="card" style="margin-top:14px"><div class="section-title"><h2>Назначить существующий клиент 3x-ui</h2><span class="badge warn">Администратор</span></div><p class="muted">Выберите локального пользователя FargoVPN и существующий клиент 3x-ui. Новый client не создаётся: UUID, subId, срок и текущая подписка выбранного client сохраняются. Если у обоих пользователей уже есть самостоятельные профили, назначение останавливается для проверки администратора; автоматического объединения нет.</p><div class="two"><div class="setting"><label for="bind-target-user">Пользователь FargoVPN</label><select id="bind-target-user">{bind_user_options or f'<option value="{tg_id}">{html.escape(str(row.get("username") or "Без имени"))} · TG {tg_id}</option>'}</select></div><div class="setting"><label for="bind-xui-search">Поиск клиента 3x-ui</label><input id="bind-xui-search" type="search" placeholder="Email, UUID, имя или TG ID" inputmode="search" autocomplete="off" autocapitalize="none" autocorrect="off" spellcheck="false" aria-autocomplete="none" enterkeyhint="search" data-1p-ignore="true" data-lpignore="true" data-bwignore="true" data-form-type="other"></div></div><div class="actions"><button type="button" class="secondary" id="bind-xui-search-button">Найти клиентов</button></div><div id="bind-xui-result" class="xui-bind-results muted" style="margin-top:10px">Нажмите «Найти клиентов», чтобы получить актуальный список из 3x-ui.</div><form id="bind-xui-form" method="post" action="{html.escape(xui_bind_url, quote=True)}" style="display:none;margin-top:12px"><input type="hidden" name="email" id="bind-xui-email"><input type="hidden" name="new_tg_id" id="bind-xui-target"><input type="hidden" name="username" id="bind-xui-username" value="{html.escape(str(row.get('username') or ''), quote=True)}"><input type="hidden" name="confirm" value="1"><div class="notice" id="bind-xui-confirm-text"></div><button type="submit">Подтвердить назначение подписки</button></form></div></div></div>'''
     script = f'''<script>
 (function(){{
 const base={json.dumps(hwid_url)}, list=document.getElementById('profile-hwids-list'), count=document.getElementById('profile-hwids-count');
@@ -3976,6 +4007,29 @@ def app_log_api(request: Request, limit: int = 200):
         raise HTTPException(503, f"Не удалось прочитать системный лог: errno={error.errno}") from error
     from log_security import redact
     return {"ok": True, "path": str(path), "lines": [redact(line) for line in lines], "limit": safe_limit, "truncated": truncated}
+
+@app.get("/api/panel/push/preferences")
+def panel_push_preferences(request: Request):
+    require_auth(request)
+    account = str(request.session.get("user") or "").strip()
+    if not account:
+        raise HTTPException(401, "Требуется вход в панель")
+    return {"ok": True, "values": push_service.preferences(config.DB_PATH, account)}
+
+
+@app.post("/api/panel/push/preferences")
+async def save_panel_push_preferences(request: Request):
+    require_auth(request)
+    account = str(request.session.get("user") or "").strip()
+    if not account:
+        raise HTTPException(401, "Требуется вход в панель")
+    try:
+        values = push_service.prefs.validate(await request.json())
+    except (ValueError, TypeError) as error:
+        raise HTTPException(400, "Проверьте выбранные настройки уведомлений") from error
+    saved = await run_in_threadpool(push_service.preferences, config.DB_PATH, account, values)
+    return {"ok": True, "values": saved}
+
 
 @app.get("/api/panel/push/config")
 def panel_push_config(request: Request):
@@ -4606,22 +4660,12 @@ def adjust_days(request: Request, tg_id: int, days: int = Form(), return_to: str
         raise HTTPException(404)
     try:
         result = change_client_days_sync(
-            str(row["email"]), days_delta=days, tg_id=tg_id if tg_id > 0 else None
+            tg_id, days_delta=days, expected_user=row, db_path=config.DB_PATH,
         )
     except Exception as error:
         raise HTTPException(502, "Не удалось подтвердить изменение срока в 3x-ui. Проверьте профиль перед повтором.") from error
-    local_warning = ""
-    try:
-        with database() as connection:
-            from services.xui_api import mark_panel_change
-            mark_panel_change(connection)
-            connection.execute(
-                "UPDATE users SET expiry_time=?,enable=?,last_reminder_days=-1 WHERE tg_id=?",
-                (int(result.get("expiry_time") or 0), int(bool(result.get("enable"))), tg_id),
-            )
-    except Exception:
-        local_warning = " Первичное обновление локальной записи не удалось."
-        LOGGER.warning("После изменения срока не удалось обновить локальную запись")
+    local_warning = (" Локальная запись требует сверки. Не повторяйте действие."
+                     if result.get("local_warning") else "")
     sync_warning = refresh_warning(
         lambda: fetch_and_sync(force=True, db_path=config.DB_PATH),
         email=str(row["email"]), enabled=bool(result.get("enable")), expiry_time=result.get("expiry_time"),
@@ -4967,7 +5011,7 @@ def broadcast_page(request: Request):
 <div class="grid"><div class="card half"><h2>Новое сообщение</h2><p class="muted">Поддерживаются: Текст, Фотография, Видео и Документ. Добавьте текст и при необходимости одно вложение: Telegram отправит их одним сообщением, а текст станет подписью к файлу.</p>
 <form id="broadcast-form" data-broadcast-form data-broadcast-bound="1" method="post" action="/broadcast/start" enctype="multipart/form-data">
 <div class="setting"><label id="broadcast-message-label">Текст сообщения</label><textarea id="broadcast-message" name="message" maxlength="4096" rows="7" placeholder="Введите текст сообщения"></textarea><div id="broadcast-limit" class="muted">До 4096 символов без вложения; до 1024 символов с вложением.</div></div>
-<div class="setting broadcast-composer-file"><label>Фотография, видео или файл (необязательно)</label><input id="broadcast-file" type="file" name="media"><div id="broadcast-file-hint" class="muted">Можно прикрепить изображение, видео, PDF, архив или другой документ. Максимальный размер: {media_limit} МБ.</div></div>
+<div class="setting broadcast-composer-file"><label for="broadcast-file">Фотография, видео или файл (необязательно)</label><input id="broadcast-file" type="file" name="media"><div id="broadcast-file-hint" class="muted">Можно прикрепить изображение, видео, PDF, архив или другой документ. Максимальный размер: {media_limit} МБ.</div></div>
 <label class="check-row"><input type="checkbox" name="confirm" value="1" required> Подтверждаю отправку всем пользователям с положительным Telegram ID</label>
 <button id="broadcast-start" {'disabled' if busy else ''}>Запустить рассылку</button>
 <div id="broadcast-upload" class="file-progress"><div class="progress large"><span id="broadcast-upload-bar" style="width:0%"></span></div><div id="broadcast-upload-text" class="muted">Передача сообщения…</div></div>
@@ -5375,6 +5419,7 @@ def release_payment_ocr(request: Request, payment_id: int, csrf_token: str = For
 
 
 def _notify_payment_payer(payer_id: int | None, owner_id: int, payment_id: int, approved: bool) -> None:
+    push_service.schedule_event("payment-approved" if approved else "payment-declined")
     notice = payer_notice(payer_id, owner_id, payment_id, approved)
     if notice is None:
         return
@@ -5610,6 +5655,14 @@ def reset_payment_processing(request: Request, payment_id: int, csrf_token: str 
     return RedirectResponse(_payment_url(request), 303)
 
 
+@app.get("/api/monitoring/cascades")
+def monitoring_cascades(request: Request):
+    require_auth(request)
+    from services import cascade_monitor, speed_report
+    return JSONResponse({**cascade_monitor.snapshot(), "speed": speed_report.latest()},
+                        headers={"Cache-Control": "no-store"})
+
+
 @app.get("/monitoring", response_class=HTMLResponse)
 def monitoring(request: Request):
     require_auth(request)
@@ -5645,8 +5698,45 @@ def monitoring(request: Request):
         processes.append(
             f'<tr><td>{process.info["pid"]}</td><td>{html.escape(process.info["name"] or "")}</td><td>{process.info.get("cpu_percent",0):.1f}%</td><td>{process.info.get("memory_percent",0):.1f}%</td></tr>'
         )
-    body = f'''<header><div><h1>Мониторинг сервера</h1><div class="subtitle">CPU, RAM, Swap, диск и сеть · обновление страницы каждые 10 секунд, кэш 3x-ui — 30 секунд</div></div></header><div class="grid monitoring-grid"><div class="card metric"><div class="label">CPU</div><div id="mon-cpu" class="value">{psutil.cpu_percent():.0f}%</div><div id="mon-load" class="hint">Load: {load[0]:.2f} / {load[1]:.2f} / {load[2]:.2f}</div></div><div class="card metric"><div class="label">RAM</div><div id="mon-ram" class="value">{vm.percent:.0f}%</div><div id="mon-ram-hint" class="hint">{fmt_bytes(vm.used)} из {fmt_bytes(vm.total)}</div></div><div class="card metric"><div class="label">Swap</div><div id="mon-swap" class="value">{swap.percent:.0f}%</div><div id="mon-swap-hint" class="hint">{fmt_bytes(swap.used)} из {fmt_bytes(swap.total)}</div></div><div class="card metric"><div class="label">Диск</div><div id="mon-disk" class="value">{disk.percent:.0f}%</div><div id="mon-disk-hint" class="hint">Свободно {fmt_bytes(disk.free)}</div></div><div class="card metric"><div class="label">Пользователи онлайн</div><div id="mon-online" class="value">—</div><div class="hint">Непосредственно из 3x-ui</div></div><div class="card side"><h2>Сетевые счётчики</h2><p style="font-size:25px">↓ <span id="mon-bytes-in">{fmt_bytes(net.bytes_recv)}</span></p><p style="font-size:25px">↑ <span id="mon-bytes-out">{fmt_bytes(net.bytes_sent)}</span></p><p class="subtitle">Uptime с <span id="mon-boot">{boot.strftime('%d.%m.%Y %H:%M')}</span></p></div><div class="card wide chart-card"><div class="section-title"><h2>CPU в реальном времени</h2><span class="badge good">10 сек</span></div><div id="monitor-chart" class="chart"></div><div class="chart-caption-slot" aria-hidden="true"></div></div><div class="card full table-wrap"><div class="section-title"><h2>Процессы по памяти</h2></div><p class="subtitle">Данные процессов: снимок при открытии страницы</p><table><thead><tr><th>PID</th><th>Процесс</th><th>CPU</th><th>RAM</th></tr></thead><tbody>{''.join(processes)}</tbody></table></div>{xui_card}<div class="card wide chart-card"><h2>CPU 3x-ui</h2><div id="monitor-xui-cpu-chart" class="chart"></div><div class="chart-caption-slot" aria-hidden="true"></div></div><div class="card wide chart-card"><h2>Скорость 3x-ui <small class="chart-direction">↓ загрузка / ↑ отдача</small></h2><div id="monitor-speed-chart" class="chart"></div><p id="mon-speed-scale" class="muted">Ожидание метрик 3x-ui</p></div>{nodes_card}</div>'''
-    script = f'<script src="{html.escape(public_path("/static/monitoring.js"), quote=True)}?v={html.escape(update_manager.current_version(), quote=True)}" defer></script>'
+    body = f'''<header><div><h1>Мониторинг сервера</h1><div class="subtitle">CPU, RAM, Swap, диск и сеть · обновление страницы каждые 10 секунд, кэш 3x-ui — 30 секунд</div></div></header><div class="grid monitoring-grid"><div class="card metric"><div class="label">CPU</div><div id="mon-cpu" class="value">{psutil.cpu_percent():.0f}%</div><div id="mon-load" class="hint">Load: {load[0]:.2f} / {load[1]:.2f} / {load[2]:.2f}</div></div><div class="card metric"><div class="label">RAM</div><div id="mon-ram" class="value">{vm.percent:.0f}%</div><div id="mon-ram-hint" class="hint">{fmt_bytes(vm.used)} из {fmt_bytes(vm.total)}</div></div><div class="card metric"><div class="label">Swap</div><div id="mon-swap" class="value">{swap.percent:.0f}%</div><div id="mon-swap-hint" class="hint">{fmt_bytes(swap.used)} из {fmt_bytes(swap.total)}</div></div><div class="card metric"><div class="label">Диск</div><div id="mon-disk" class="value">{disk.percent:.0f}%</div><div id="mon-disk-hint" class="hint">Свободно {fmt_bytes(disk.free)}</div></div><div class="card metric"><div class="label">Пользователи онлайн</div><div id="mon-online" class="value">—</div><div class="hint">Непосредственно из 3x-ui</div></div><div class="card side"><h2>Сетевые счётчики</h2><p style="font-size:25px">↓ <span id="mon-bytes-in">{fmt_bytes(net.bytes_recv)}</span></p><p style="font-size:25px">↑ <span id="mon-bytes-out">{fmt_bytes(net.bytes_sent)}</span></p><p class="subtitle">Uptime с <span id="mon-boot">{boot.strftime('%d.%m.%Y %H:%M')}</span></p></div><section class="card full" id="mon-cascades" aria-labelledby="cascade-title">
+  <div class="cascade-head">
+    <h2 id="cascade-title">Каскады</h2>
+    <span class="badge" id="cascade-status" role="status">Получаем данные…</span>
+  </div>
+  <p class="muted cascade-subtitle">TCP от этого сервера до выходных узлов</p>
+  <ul id="cascade-routes" aria-label="Выходные узлы" hidden></ul>
+  <p id="cascade-empty" class="muted">Ожидаем первый замер.</p>
+  <p class="muted" id="cascade-stamp" hidden></p>
+  <section class="cascade-speed" aria-labelledby="cascade-speed-title">
+    <div class="cascade-head">
+      <h3 id="cascade-speed-title">Скорость между серверами</h3>
+      <span class="badge" id="cascade-speed-status" role="status">Получаем отчёт…</span>
+    </div>
+    <p class="muted" id="cascade-speed-message">Ожидаем отчёт о часовом замере.</p>
+    <table id="cascade-speed-table" aria-label="Скорость по направлениям, Мбит/с" hidden>
+      <thead><tr><th scope="col">Выход</th><th scope="col">Из Москвы</th><th scope="col">В Москву</th></tr></thead>
+      <tbody id="cascade-speed-rows"></tbody>
+    </table>
+    <p class="muted" id="cascade-speed-stamp" hidden></p>
+  </section>
+  <details class="cascade-help">
+    <summary>Как читать показатели</summary>
+    <dl>
+      <dt>Соединения</dt>
+      <dd>Сколько TCP-соединений открыто сейчас. Для подсчёта повторов подходят только соединения, которые присутствуют в обоих замерах.</dd>
+      <dt>Задержка RTT</dt>
+      <dd>Время от отправки данных с этого сервера до получения подтверждения от выходного узла. Путь от устройства пользователя до сервера сюда не входит.</dd>
+      <dt>Повторы TCP</dt>
+      <dd>Сколько повторных передач зарегистрировал этот сервер в сторону выхода за указанный интервал. Рядом показано число отправленных сегментов по тем же соединениям. Для обратного направления нужен замер на выходном узле.</dd>
+      <dt>Прочерк</dt>
+      <dd>Данных для расчёта пока нет. Ноль означает, что показатель измерен и равен нулю.</dd>
+      <dt>Скорость между серверами</dt>
+      <dd>Раз в час служба передаёт по 8 МиБ в каждом направлении между Москвой и выходным узлом через отдельное SSH-подключение. Результат в Мбит/с относится только к этому участку. Скорость устройства пользователя зависит и от других участков сети. Открытие страницы не запускает замер.</dd>
+    </dl>
+  </details>
+</section>
+<div class="card wide chart-card"><div class="section-title"><h2>CPU в реальном времени</h2><span class="badge good">10 сек</span></div><div id="monitor-chart" class="chart"></div><div class="chart-caption-slot" aria-hidden="true"></div></div><div class="card full table-wrap"><div class="section-title"><h2>Процессы по памяти</h2></div><p class="subtitle">Данные процессов: снимок при открытии страницы</p><table><thead><tr><th>PID</th><th>Процесс</th><th>CPU</th><th>RAM</th></tr></thead><tbody>{''.join(processes)}</tbody></table></div>{xui_card}<div class="card wide chart-card"><h2>CPU 3x-ui</h2><div id="monitor-xui-cpu-chart" class="chart"></div><div class="chart-caption-slot" aria-hidden="true"></div></div><div class="card wide chart-card"><h2>Скорость 3x-ui <small class="chart-direction">↓ загрузка / ↑ отдача</small></h2><div id="monitor-speed-chart" class="chart"></div><p id="mon-speed-scale" class="muted">Ожидание метрик 3x-ui</p></div>{nodes_card}</div>'''
+    script = f'<link rel="stylesheet" href="{html.escape(public_path("/static/cascade.css"), quote=True)}?v={_panel_asset_version()}"><script src="{html.escape(public_path("/static/monitoring.js"), quote=True)}?v={html.escape(update_manager.current_version(), quote=True)}" defer></script>'
     return page(request, "Мониторинг", body, "monitoring", script)
 
 def safe_backup(name: str) -> Path:
@@ -5696,10 +5786,10 @@ def backups(request: Request):
         active_notice = f'<div class="notice">Последнее восстановление: <strong>{html.escape(str(restore_state.get("message") or restore_status))}</strong>{extra_error}</div>'
     else:
         active_notice = ""
-    disabled = " disabled" if restore_active else ""
+    disabled = " disabled" if restore_active or not archives else ""
     body = f'''<header><div><h1>Резервные копии и восстановление</h1><div class="subtitle">Полный архив FargoVPN + базы FargoVPN/3x-ui + настройки + Xray + systemd. Внешний Nginx/L4 не входит.</div></div><form method="post" action="/backups/create"><input type="hidden" name="csrf_token" value="{csrf}"><button>＋ Создать и отправить сейчас</button></form></header>
 {active_notice}
-<div class="card" style="margin-bottom:15px"><div class="section-title"><h2>Восстановление</h2><span class="badge {restore_tone}">{html.escape(restore_status)}</span></div><p>Перед восстановлением автоматически создаётся страховочный полный бэкап. В случае ошибки выполняется откат изменённых данных и безопасных настроек. Установленные программы, systemd, ключи и настройки запуска сервисов сохраняются.</p><form method="post" action="/backups/restore" onsubmit="return confirmRestore(this)"><input type="hidden" name="csrf_token" value="{csrf}"><label>Архив<br><select name="archive" required{disabled}>{archive_options}</select></label><div style="margin-top:12px"><label><input type="radio" name="mode" value="users-only" checked{disabled}> Пользователи, подписки и семейные связи — users, payments, referral_rewards, telegram_profile_links. Журналы и Push не импортируются; действующие ссылки кабинета и приглашения отзываются; сессии и passkeys не импортируются.</label><br><label><input type="radio" name="mode" value="full"{disabled}> Все данные — FargoVPN PostgreSQL, данные 3x-ui и безопасные настройки сервиса. Программы, systemd, ключи и настройки запуска сервисов сохраняются.</label></div><div style="margin-top:12px"><button class="danger" type="submit"{disabled}>Восстановить выбранный архив</button></div></form></div>
+<div class="card" style="margin-bottom:15px"><div class="section-title"><h2>Восстановление</h2><span class="badge {restore_tone}">{html.escape(restore_status)}</span></div><p>Перед восстановлением автоматически создаётся страховочный полный бэкап. В случае ошибки выполняется откат изменённых данных и безопасных настроек. Установленные программы, systemd, ключи и настройки запуска сервисов сохраняются.</p><form method="post" action="/backups/restore" onsubmit="return confirmRestore(this)"><input type="hidden" name="csrf_token" value="{csrf}"><label>Архив<br><select name="archive" required{disabled}>{archive_options or '<option value="">Сначала создайте резервную копию</option>'}</select></label><div style="margin-top:12px"><label><input type="radio" name="mode" value="users-only" checked{disabled}> Пользователи, подписки и семейные связи — users, payments, referral_rewards, telegram_profile_links. Журналы и Push не импортируются; действующие ссылки кабинета и приглашения отзываются; сессии и passkeys не импортируются.</label><br><label><input type="radio" name="mode" value="full"{disabled}> Все данные — FargoVPN PostgreSQL, данные 3x-ui и безопасные настройки сервиса. Программы, systemd, ключи и настройки запуска сервисов сохраняются.</label></div><div style="margin-top:12px"><button class="danger" type="submit"{disabled}>Восстановить выбранный архив</button></div></form></div>
 <div class="notice">Плановый таймер и ручная кнопка используют одну службу vpn-service-backup. В очереди повторной доставки Telegram: <strong>{pending_count}</strong>.</div>
 <div class="card table-wrap"><table><thead><tr><th>Архив</th><th>Размер</th><th>Дата</th><th>Действия</th></tr></thead><tbody>{rows or '<tr><td colspan="4">Бэкапов пока нет.</td></tr>'}</tbody></table></div><div class="card table-wrap" style="margin-top:15px"><div class="section-title"><h2>Последние доставки</h2></div><table><thead><tr><th>Дата</th><th>Файл</th><th>Telegram</th><th>Подробности</th></tr></thead><tbody>{run_rows or '<tr><td colspan="4">Запусков пока нет.</td></tr>'}</tbody></table></div>'''
     body += r'''<script>function confirmRestore(form){const mode=form.querySelector('input[name="mode"]:checked')?.value||'full';const archive=form.querySelector('select[name="archive"]')?.value||'';if(!archive)return false;const text=mode==='full'?'ПОЛНОЕ ВОССТАНОВЛЕНИЕ\n\nБудут восстановлены данные FargoVPN и 3x-ui и безопасные настройки сервиса в текущую схему. Установленные программы, systemd, .env, ключи, настройки запуска Xray/3x-ui и внешний Nginx/L4 сохраняются. Несовместимая схема будет отклонена.':'ВОССТАНОВЛЕНИЕ ПОЛЬЗОВАТЕЛЕЙ\n\nБудут заменены users, payments, referral_rewards и telegram_profile_links. Аудит и Push не импортируются. Действующие ссылки кабинета и приглашения отзываются; архивные сессии, passkeys и приглашения не импортируются.';return window.confirm(text+'\n\nАрхив: '+archive+'\n\nПеред началом будет создан страховочный полный бэкап текущего состояния. Продолжить?');}setTimeout(()=>window.location.reload(),15000);</script>'''
@@ -6048,6 +6138,7 @@ def logs(request: Request, service: str = "app", lines: int = 300, level: str = 
         if isinstance(item, dict):
             event_html.append('<div class="backup-live-event"><span>'+html.escape(str(item.get("at") or ""))+'</span><b>'+html.escape(str(item.get("phase") or ""))+'</b><span>'+html.escape(str(item.get("message") or ""))+'</span></div>')
     body = f'''<header><div><h1>Журналы</h1><div class="subtitle">Последние сообщения systemd · для бэкапов доступен отдельный лёгкий live-процесс</div></div></header>
+{'<p><a class="button secondary" href="/logs/holiday">Новогодняя игра · история ходов</a></p>' if _show_holiday_plays() else ''}
 <div class="toolbar"><div class="logs-toolbar"><label class="logs-filter"><span>Журнал</span><select id="logs-service" name="service"><option value="app" {selected('app')}>/var/log/vpn_bot.log</option><option value="bot" {selected('bot')}>Telegram-бот · systemd</option><option value="web" {selected('web')}>Веб-панель · systemd</option><option value="update" {selected('update')}>Обновление · live</option><option value="github-publish" {selected('github-publish')}>Загрузка на GitHub</option><option value="github-launcher" {selected('github-launcher')}>GitHub launcher</option><option value="push" {selected('push')}>Push / Service Worker</option><option value="backup" {selected('backup')}>Бэкапы</option><option value="backup-live" {selected('backup-live')}>Процесс бэкапа · live</option><option value="reminders" {selected('reminders')}>Напоминания</option></select></label><label class="logs-filter"><span>Строк</span><select id="logs-lines"><option value="100" {"selected" if lines==100 else ""}>100</option><option value="500" {"selected" if lines==500 else ""}>500</option><option value="1000" {"selected" if lines==1000 else ""}>1000</option><option value="2000" {"selected" if lines>=2000 else ""}>2000</option></select></label><label class="logs-filter"><span>Уровень</span><select id="logs-level"><option value="" {"selected" if not level else ""}>Все</option><option value="ERROR">ERROR</option><option value="WARNING">WARNING</option><option value="INFO">INFO</option><option value="DEBUG">DEBUG</option></select></label><label class="logs-filter"><span>Фильтр</span><input id="logs-query" value="{html.escape(str(q or ""), quote=True)}" placeholder="текст / job-id"></label><button id="logs-refresh" type="button" class="secondary">Обновить</button><label class="logs-check"><input id="logs-auto" type="checkbox"> авто 2 сек</label><span id="logs-loading" class="muted" aria-live="polite"></span><button id="logs-retry" type="button" class="button secondary small" hidden>Повторить</button><a id="logs-download" class="button secondary small" href="{html.escape(public_path('/api/logs/download?service=app&lines=300'), quote=True)}" download>Скачать</a></div></div>
 <div id="backup-live-panel" class="card" style="display:{'block' if service == 'backup-live' else 'none'}"><div class="section-title"><h2>Процесс текущего/последнего бэкапа</h2><span id="backup-live-status" class="badge">{html.escape(state)}</span></div><div class="muted" id="backup-live-archive">Архив: {html.escape(archive_name)}</div><div class="muted" id="backup-live-phase" style="margin-top:6px">Этап: {phase}</div><div class="progress large" style="margin-top:12px"><span id="backup-live-progress-bar" style="width:{progress}%"></span></div><div class="progress-meta"><span id="backup-live-progress-text">{progress}%</span><span>опрос 1 сек. только при открытом live-разделе</span></div><div id="backup-live-events" class="backup-live-events">{''.join(event_html) or '<div class="muted">Событий пока нет.</div>'}</div></div>
 <pre id="logs-output" class="auto-scroll-bottom" style="display:{'none' if service == 'backup-live' else 'block'}">{'Нажмите «Обновить» или дождитесь автоматической загрузки…' if service != 'backup-live' else ''}</pre>'''
@@ -6392,7 +6483,7 @@ def settings(request: Request):
   <h1>Настройки</h1>
   <span class="badge {role_class}">{html.escape(role_label)}</span>
 </header>
-<form id="settings-form" data-xui-action="{html.escape(public_path('/settings/xui'), quote=True)}" data-settings-action="{html.escape(public_path('/settings'), quote=True)}" method="post" action="{html.escape(public_path("/settings"), quote=True)}" autocomplete="off" novalidate>
+<form id="push-detached" hidden></form><form id="settings-form" data-xui-action="{html.escape(public_path('/settings/xui'), quote=True)}" data-settings-action="{html.escape(public_path('/settings'), quote=True)}" method="post" action="{html.escape(public_path("/settings"), quote=True)}" autocomplete="off" novalidate>
   <input type="hidden" name="csrf_token" value="{html.escape(session_csrf_token(request), quote=True)}">
   <input type="hidden" name="settings_tab" value="bot">
   <nav class="tabs" role="tablist" data-tabs aria-label="Разделы настроек">
@@ -6550,12 +6641,13 @@ def settings(request: Request):
     <div class="grid">
       <div class="card full">
         <h2>Браузерные и PWA уведомления</h2>
-        <div class="notice">Только для административной веб-панели. В личном кабинете пользователей Push не используется. Панель должна быть открыта через HTTPS 443; локальные HTTP-адреса для Push не подходят.</div>
+        <div class="notice">Подключите этот браузер по HTTPS. На iPhone сначала добавьте панель на экран «Домой» и откройте её с иконки. Тест придёт на все подключённые устройства вашей учётной записи.</div>
         <div class="two">
           <div class="setting"><label>Состояние</label><div id="panel-push-status" class="badge">Не проверено</div><div id="panel-push-help" class="muted" style="margin-top:8px">Нажмите «Проверить», чтобы получить фактическое состояние.</div></div>
           <div class="setting"><label for="setting-readonly-4">Публичный адрес Service Worker</label><input id="setting-readonly-4" value="{html.escape(str(request.base_url).rstrip('/') + public_path('/service-worker.js'), quote=True)}" readonly><a href="{html.escape(public_path('/service-worker.js'), quote=True)}" target="_blank" rel="noopener">Открыть Service Worker</a></div>
         </div>
         <div class="actions push-actions" style="display:flex;flex-wrap:wrap;gap:8px"><button type="button" id="panel-push-enable">Включить</button><button type="button" class="secondary" id="panel-push-test">Тест</button><button type="button" class="secondary" id="panel-push-disable">Выключить</button><button type="button" class="secondary" id="panel-push-check">Проверить</button><button type="button" class="secondary" id="panel-push-log-refresh">Обновить журнал</button></div>
+        {panel_notifications.form()}
         <div class="setting" style="margin-top:16px"><label>Журнал Push / Service Worker</label><pre id="panel-push-log" class="log-output" data-auto-scroll-bottom style="max-height:360px;overflow:auto;white-space:pre-wrap;overflow-wrap:anywhere">Загрузка…</pre><div class="muted">Здесь фиксируются ответы backend и основные этапы регистрации браузерной подписки. Секреты и приватный VAPID-ключ в журнал не записываются.</div></div>
         <div class="setting" style="margin-top:16px"><label>Лог приложения</label><div class="muted">Файл: <span class="code">{html.escape(str(getattr(config, "APP_LOG_PATH", "/var/log/vpn_bot.log")))}</span></div><div class="actions" style="margin-top:8px;display:flex;gap:8px;flex-wrap:wrap"><button type="button" class="secondary" id="app-log-refresh">Обновить</button><select id="app-log-limit"><option value="100">Последние 100 строк</option><option value="500" selected>Последние 500 строк</option><option value="1000">Последние 1000 строк</option></select></div><pre id="app-log-output" class="log-output" style="max-height:420px;overflow:auto;white-space:pre-wrap;overflow-wrap:anywhere">Загрузка…</pre></div>
       </div>
@@ -7211,7 +7303,7 @@ def updates_page(request: Request):
 <p>Токен: <span class="code">{token_fingerprint}</span> · Репозиторий: <span class="code">{html.escape(configured_repo)}</span></p>
 <div class="notice">Кнопка публикации <strong>не запускает установку</strong>. После успешной публикации архив остаётся на панели, а установка выполняется отдельной кнопкой выше.</div>
 <form id="publish-update-form" data-no-navigation="1" data-ajax-form="1" method="post" action="{html.escape(public_path("/updates/publish"), quote=True)}" enctype="multipart/form-data">
-<div class="setting"><label>Полный архив релиза .tar.gz</label><input id="publish-archive" type="file" name="archive" accept=".tar.gz,application/gzip" required></div>
+<div class="setting"><label for="publish-archive">Полный архив релиза .tar.gz</label><input id="publish-archive" type="file" name="archive" accept=".tar.gz,application/gzip" required></div>
 <button id="publish-button" type="submit">Загрузить обновление в GitHub</button><button id="publish-cancel-button" type="button" class="danger" disabled>Отменить публикацию</button>
 <div id="upload-progress" class="file-progress"><div class="progress large"><span id="upload-progress-bar" style="width:0%"></span></div><div id="upload-progress-text" class="muted">Загрузка…</div></div>
 <div id="github-publish-progress" class="file-progress"><div class="progress large"><span id="github-publish-progress-bar" style="width:0%"></span></div><div class="progress-meta"><span id="github-publish-progress-text">Ожидание публикации GitHub…</span><strong id="github-publish-progress-value">0%</strong></div><details style="margin-top:10px"><summary>Живой журнал GitHub publisher</summary><pre id="github-publish-live-log" class="changelog" style="max-height:280px">Ожидание данных…</pre></details><p class="muted" style="margin-top:8px"><a href="{html.escape(public_path("/api/updates/publish-log"), quote=True)}" target="_blank" rel="noopener">Открыть полный журнал publisher</a></p></div>
