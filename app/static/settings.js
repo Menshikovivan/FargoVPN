@@ -3,6 +3,24 @@
   // Settings must remain usable even when an old PWA cache delays panel.js.
   const settingsForm=document.getElementById('settings-form');
   if(settingsForm){
+    const admins=settingsForm.querySelector('[name="admin_ids"]');
+    const recipient=settingsForm.querySelector('[name="server_alert_admin_id"]');
+    const warning=document.getElementById('server-recipient-warning');
+    if(admins && recipient && warning){
+      const options=recipient.querySelector('optgroup');
+      const syncWarning=()=>{
+        warning.hidden=recipient.value!=='' && (recipient.value!=='0' || options.children.length===1);
+      };
+      // The administrator list is editable on another tab of this same form.
+      admins.addEventListener('change',()=>{
+        const selected=recipient.value;
+        const ids=new Set(admins.value.split(/[,;\s]+/).map(s=>s.replace(/^0+/,'')).filter(s=>/^[1-9][0-9]*$/.test(s)));
+        options.replaceChildren(...Array.from(ids,id=>new Option(id,id)));
+        recipient.value=(selected==='0' || ids.has(selected)) ? selected : '';
+        syncWarning();
+      });
+      recipient.addEventListener('change',syncWarning);
+    }
     const season=settingsForm.querySelector('[name="bot_new_year_theme"]');
     const example=settingsForm.querySelector('.bot-season-example');
     if(season && example){

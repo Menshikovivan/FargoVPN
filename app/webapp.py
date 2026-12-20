@@ -61,7 +61,7 @@ import update_manager
 import user_events
 import message_journal
 import push_service
-from services import panel_notifications, holiday_panel
+from services import panel_notifications, panel_server_alerts, holiday_panel
 import restore_manager
 from security_policy import PANEL_CONTENT_SECURITY_POLICY
 import registration_access
@@ -6754,6 +6754,7 @@ def settings(request: Request):
   {updates_settings_block}
   <section class="setting-section" role="tabpanel" aria-labelledby="settings-tab-notifications" id="notifications" data-tab-section="notifications">
     <div class="grid">
+      {panel_server_alerts.form(config)}
       <div class="card full">
         <h2>Браузерные и PWA уведомления</h2>
         <div class="notice">Подключите этот браузер по HTTPS. На iPhone сначала добавьте панель на экран «Домой» и откройте её с иконки. Тест придёт на все подключённые устройства вашей учётной записи.</div>
@@ -7054,6 +7055,7 @@ def _save_settings(request: Request, form):
 
     values: dict[str, Any] = {
         **whitelist_values,
+        **panel_server_alerts.form_values(form, admin_ids),
         "SERVICE_NAME": service_name,
         "ADMIN_IDS": admin_ids,
         "SUBSCRIPTION_DAYS": _form_int(form, "subscription_days", 30, 1, 3650, "Срок подписки"),

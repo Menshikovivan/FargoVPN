@@ -1,0 +1,153 @@
+"""Exercise the real settings routes and config writer with no live services."""
+import ast
+import base64
+from html.parser import HTMLParser
+import importlib.util
+import json
+import logging
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import types
+from unittest.mock import patch
+
+
+APP = Path(__file__).resolve().parents[1] / "app"
+
+
+def test_server_alert_settings_http(tmp_path):
+    result = subprocess.run(
+        [sys.executable, "-B", str(Path(__file__).resolve())],
+        cwd=tmp_path, env={**os.environ, "PYTHONUTF8": "1"},
+        capture_output=True, encoding="utf-8", timeout=60,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+class Controls(HTMLParser):
+    def __init__(self, html):
+        super().__init__()
+        self.inputs = {}
+        self.options = []
+        self.feed(html)
+
+    def handle_starttag(self, tag, attrs):
+        fields = dict(attrs)
+        if tag == "input":
+            self.inputs[fields["name"]] = fields
+        if tag == "option":
+            self.options.append(fields)
+        if fields.get("id") == "server-recipient-warning":
+            self.warning = "hidden" not in fields
+
+
+def check_panel(work):
+    from fastapi.testclient import TestClient
+    from itsdangerous import TimestampSigner
+
+    sys.path.insert(0, str(APP))
+    if os.name == "nt":
+        lock = types.ModuleType("fcntl")
+        lock.LOCK_EX, lock.LOCK_UN, lock.LOCK_SH, lock.LOCK_NB = 2, 8, 1, 4
+        lock.flock = lambda *args: None
+        sys.modules["fcntl"] = lock
+    sys.modules["psycopg"] = types.ModuleType("psycopg")
+    # Simulate an existing installation without any of the new keys.
+    path = work / "config.py"
+    template = (APP / "config.example.py").read_text(encoding="utf-8")
+    path.write_text("\n".join(line for line in template.splitlines() if not line.startswith("SERVER_ALERT_")), encoding="utf-8")
+    spec = importlib.util.spec_from_file_location("config", path)
+    config = sys.modules["config"] = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(config)
+    config.WEB_PUBLIC_PREFIX = ""
+    config.WEB_SECRET_KEY = "local-http-test-only"
+    config.ADMIN_IDS = [11, 22]
+    config.DB_PATH = str(work / "unused.db")
+    config.UPDATE_DIR = str(work / "updates")
+    with patch("logging.FileHandler", lambda *a, **k: logging.NullHandler()):
+        import webapp as web
+    from services.server_alerts import SWITCHES, THRESHOLDS
+
+    assert web.CONFIG_PATH == path.resolve()
+    restarts = []
+    web.schedule_restart = lambda units, delay: restarts.append(units)
+    web.audit = web.auth_security.prune = web.user_events.prune_events = lambda *a, **k: None
+    web.inbound_selection_status_sync = lambda **k: {"ok": True, "items": []}
+    web.user_events.unread_messages_summary = lambda **k: {"total": 0}
+    web.update_manager.cached_update_info = lambda: {}
+    web.update_manager.read_status = lambda: {"state": "idle"}
+    web.update_manager.invalidate_update_cache = web.invalidate_snapshot_cache = lambda: None
+    client = TestClient(web.app, base_url="https://testserver", follow_redirects=False)
+    base = dict(csrf_token="local-test", service_name="TestVPN", web_username=config.WEB_USERNAME,
+                admin_ids="11,22", settings_tab="notifications", reminder_days="7,3,1,0")
+    limits = {key.lower(): str(hi) for key, (_, _, hi) in THRESHOLDS.items()}
+    fields = dict(base, **limits, server_alerts_present="1", server_alert_admin_id="22")
+    switches = {key.lower() for key in SWITCHES}
+    assert len(switches) == 5 and len(limits) == 6
+
+    def page():
+        response = client.get("/settings?tab=notifications")
+        assert response.status_code == 200 and 'id="push-preferences"' in response.text
+        block = response.text.split('id="notifications"', 1)[1].split('id="server-telegram"', 1)[1].split('</section>', 1)[0]
+        assert "Сервер · Telegram" in block and "push-detached" not in block
+        return Controls(block)
+
+    def disk():
+        return {node.targets[0].id: ast.literal_eval(node.value)
+                for node in ast.parse(path.read_text(encoding="utf-8")).body
+                if isinstance(node, ast.Assign) and isinstance(node.targets[0], ast.Name)
+                and node.targets[0].id.startswith("SERVER_ALERT_")}
+
+    def post(data, *, valid=True):
+        before = len(restarts)
+        previous = path.read_bytes()
+        response = client.post("/settings", data=data)
+        assert response.status_code == 303 and response.headers["location"] == "/settings?tab=notifications"
+        assert len(restarts) == before + int(valid), client.get("/settings").text[:1000]
+        if not valid:
+            assert path.read_bytes() == previous
+
+    for reply in (client.get("/settings"), client.post("/settings", data=fields)):
+        assert reply.status_code == 303 and reply.headers["location"] == "/login"
+    session = dict(auth=True, auth_version=web.auth_credentials_version(), user=config.WEB_USERNAME, csrf_token=base["csrf_token"])
+    cookie = TimestampSigner(config.WEB_SECRET_KEY).sign(base64.b64encode(json.dumps(session).encode()))
+    client.cookies.set("session", cookie.decode())
+    assert client.post("/settings", data={**fields, "csrf_token": "bad"}).status_code == 403
+    assert not restarts and not disk()
+    initial = page()
+    assert initial.warning and [v["value"] for v in initial.options] == ["", "0", "11", "22"]
+    assert {k for k, v in initial.inputs.items() if "checked" in v and v.get("role") == "switch"} == switches
+    for key, bounds in THRESHOLDS.items():
+        attrs = initial.inputs[key.lower()]
+        assert tuple(int(attrs[k]) for k in ("value", "min", "max")) == bounds
+
+    enabled = {"server_alert_cpu_enabled", "server_alert_dns_enabled"}
+    post({**fields, **dict.fromkeys(enabled, "1")})
+    expected = {key: key.lower() in enabled for key in SWITCHES}
+    expected.update({key: int(limits[key.lower()]) for key in THRESHOLDS}, SERVER_ALERT_ADMIN_ID=22)
+    assert disk() == expected
+    reopened = page()
+    assert not reopened.warning and [v["value"] for v in reopened.options if "selected" in v] == ["22"]
+    assert {k for k, v in reopened.inputs.items() if "checked" in v} == enabled
+    assert all(reopened.inputs[k]["value"] == v for k, v in limits.items())
+    for bad in ({"server_alert_cpu_percent": "100"}, {"server_alert_cpu_seconds": "9"},
+                {"server_alert_gc_count": "1.5"}, {"server_alert_go_percent": ""},
+                {"server_alert_memory_events": "0"}, {"server_alert_dns_count": "1000001"},
+                {"server_alert_gc_enabled": "unsafe"}, {"server_alert_admin_id": "33"}, {"admin_ids": "11"}):
+        post({**fields, **bad}, valid=False)
+    post(base)  # A page left open before the upgrade must not clear current rules.
+    assert disk() == expected
+    post(fields)  # All switches unchecked still persists every threshold.
+    expected.update(dict.fromkeys(SWITCHES, False))
+    assert disk() == expected
+    post({**base, "admin_ids": "11"})
+    assert disk() == expected and page().warning
+    post({**fields, "admin_ids": "11", "server_alert_admin_id": "0"})
+    assert disk()["SERVER_ALERT_ADMIN_ID"] == 0 and not page().warning
+
+
+if __name__ == "__main__":
+    with tempfile.TemporaryDirectory() as directory:
+        check_panel(Path(directory))

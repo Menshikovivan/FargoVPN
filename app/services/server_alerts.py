@@ -1,0 +1,261 @@
+"""Local health alerts. One private Telegram destination, no client or DNS data."""
+from __future__ import annotations
+
+import asyncio
+import hashlib
+import json
+import logging
+import math
+import os
+import tempfile
+import time
+from collections import deque
+from pathlib import Path
+
+log = logging.getLogger(__name__)
+THRESHOLDS = {
+    "SERVER_ALERT_CPU_PERCENT": (80, 1, 99),
+    "SERVER_ALERT_CPU_SECONDS": (60, 10, 3600),
+    "SERVER_ALERT_GC_COUNT": (100, 1, 1000000),
+    "SERVER_ALERT_GO_PERCENT": (90, 1, 100),
+    "SERVER_ALERT_MEMORY_EVENTS": (1, 1, 1000000),
+    "SERVER_ALERT_DNS_COUNT": (20, 1, 1000000),
+}
+RULES = ("CPU", "GC", "GO", "MEMORY", "DNS")
+SWITCHES = tuple(f"SERVER_ALERT_{name}_ENABLED" for name in RULES)
+STATE = Path("/var/lib/vpn-service/server-alerts/active.json")
+INTERVAL = 10
+CLEAR_SECONDS = 30
+
+
+def _id(value):
+    if isinstance(value, bool) or not str(value).isascii() or not str(value).isdecimal():
+        return None
+    return int(value) if len(str(value)) <= 19 else None
+
+
+def recipient(config):
+    """Never infer ownership from order or fall back from an invalid explicit ID."""
+    admins = getattr(config, "ADMIN_IDS", ())
+    if not isinstance(admins, (list, tuple, set)):
+        return None
+    valid = {uid for value in admins if (uid := _id(value))}
+    selected = _id(getattr(config, "SERVER_ALERT_ADMIN_ID", 0))
+    if selected == 0 and len(valid) == 1:
+        return next(iter(valid))
+    return selected if selected in valid else None
+
+
+def _number(value):
+    return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value) and value >= 0
+
+
+def setting(config, key):
+    default, minimum, maximum = THRESHOLDS[key]
+    value = getattr(config, key, default)
+    return value if type(value) is int and minimum <= value <= maximum else default
+
+
+class Monitor:
+    def __init__(self, config, path=STATE):
+        self.target = recipient(config)
+        self.enabled = {
+            rule for rule, key in zip(RULES, SWITCHES)
+            if getattr(config, key, True) in (True, 1)
+        }
+        self.limits = {k.removeprefix("SERVER_ALERT_"): setting(config, k) for k in THRESHOLDS}
+        self.path = Path(path)
+        self.owner = hashlib.sha256(str(self.target).encode()).hexdigest()
+        self.active = set()
+        self.healthy = {}
+        self.retry_after = 0
+        self.failures = 0
+        self.last = None
+        self.xray = None
+        self.cpu_since = None
+        self.windows = {}
+        self.dirty = False
+        try:
+            if self.path.stat().st_size <= 1024:
+                data = json.loads(self.path.read_bytes())
+                if data.get("owner") == self.owner and self.target:
+                    self.active = self.enabled.intersection(data["active"])
+                self.dirty = set(data["active"]) != self.active
+        except FileNotFoundError:
+            pass
+        except (OSError, KeyError, ValueError, TypeError, AttributeError, RecursionError):
+            log.warning("Не удалось прочитать состояние предупреждений сервера")
+
+    def persist(self):
+        if not self.dirty:
+            return
+        dest = self.path
+        dest.parent.mkdir(parents=True, mode=0o700, exist_ok=True)
+        payload = {"owner": self.owner, "active": sorted(self.active)}
+        handle = tempfile.NamedTemporaryFile(dir=dest.parent, delete=False)
+        tmp = Path(handle.name)
+        try:
+            with handle:
+                handle.write(json.dumps(payload).encode())
+                handle.flush()
+                os.fsync(handle.fileno())
+            tmp.replace(dest)
+        finally:
+            tmp.unlink(missing_ok=True)
+        self.dirty = False
+
+    async def checkpoint(self):
+        if self.dirty and time.monotonic() >= getattr(self, "_retry_write", 0):
+            try:
+                await asyncio.to_thread(self.persist)
+            except OSError:
+                self._retry_write = time.monotonic() + 300
+                log.warning("Состояние предупреждений пока хранится только в памяти")
+
+    def _sum(self, key, value, seconds, now, start, threshold):
+        """A short window can prove an incident, but cannot prove recovery."""
+        samples = self.windows.setdefault(key, deque(maxlen=32))
+        if start is None or not _number(value):
+            samples.clear()
+            return None
+        samples.append((start, value))
+        while samples and now - samples[0][0] > seconds + 1:
+            samples.popleft()
+        total = sum(v for _, v in samples)
+        if total >= threshold or (samples and now - samples[0][0] >= seconds - 1):
+            return total
+        return None
+
+    def conditions(self, point):
+        """Return {rule: (alarm, detail)}. Unknown data never resolves an incident."""
+        limits = self.limits
+        now = point["ts"]
+        start = self.last
+        if start is None or not 0 < now - start <= 2 * INTERVAL:
+            start = None
+            self.healthy.clear()
+            self.windows.clear()
+            self.cpu_since = None
+        self.last = now
+        result = {}
+        cpu = point.get("cpu_pct")
+        if start is not None and _number(cpu) and cpu <= 100:
+            if cpu > limits["CPU_PERCENT"]:
+                if self.cpu_since is None:
+                    self.cpu_since = start
+                if now - self.cpu_since >= limits["CPU_SECONDS"]:
+                    result["CPU"] = (True, f"CPU {cpu:.1f}%. Выше {limits['CPU_PERCENT']}% уже {int(now - self.cpu_since)} с.")
+            else:
+                self.cpu_since = None
+                result["CPU"] = (False, f"CPU {cpu:.1f}%.")
+        else:
+            self.cpu_since = None
+
+        same_process = point.get("xray_id") == self.xray
+        self.xray = point.get("xray_id")
+        if not same_process:
+            for rule in ("GO", "GC", "DNS"):
+                self.healthy.pop(rule, None)
+        gc = self._sum("GC", point.get("gc_delta") if same_process else None, 30,
+                       now, start, limits["GC_COUNT"] + 1)
+        if gc is not None:
+            result["GC"] = (gc > limits["GC_COUNT"],
+                            f"Сборки мусора Xray за 30 с — {gc}. Порог {limits['GC_COUNT']}.")
+        used, cap = point.get("xray_bytes"), point.get("limit_bytes")
+        if _number(used) and _number(cap) and cap:
+            pct = 100 * used / cap
+            result["GO"] = (pct >= limits["GO_PERCENT"],
+                            f"Память Go в Xray — {used / 2**20:.0f} из {cap / 2**20:.0f} МиБ"
+                            f" ({pct:.1f}%). Порог {limits['GO_PERCENT']}%.")
+        events = {key: self._sum(key, point.get(key + "_delta"), 60, now, start, limits["MEMORY_EVENTS"])
+                  for key in ("high", "max", "oom", "oom_kill")}
+        tripped = [k for k, count in events.items() if count is not None and count >= limits["MEMORY_EVENTS"]]
+        if tripped:
+            labels = {"high": "замедления", "max": "жёсткий лимит",
+                      "oom": "нехватка памяти", "oom_kill": "остановки из-за нехватки памяти"}
+            details = ", ".join(f"{labels[k]} — {events[k]}" for k in tripped)
+            result["MEMORY"] = (True, f"Память 3x-ui и Xray за минуту. {details}. Порог {limits['MEMORY_EVENTS']}.")
+        elif all(n is not None for n in events.values()):
+            result["MEMORY"] = (False, "Ограничения памяти 3x-ui и Xray ниже порога.")
+        dns = self._sum("DNS", point.get("dns_delta") if same_process else None, 60,
+                        now, start, limits["DNS_COUNT"])
+        if dns is not None:
+            result["DNS"] = (dns >= limits["DNS_COUNT"], f"Ошибки DNS в Xray за минуту — {dns}. Порог {limits['DNS_COUNT']}.")
+        return result
+
+    def changes(self, point):
+        now = point["ts"]
+        values = self.conditions(point)
+        updates = {}
+        for rule in RULES:
+            if rule not in self.enabled or rule not in values:
+                self.healthy.pop(rule, None)
+                continue
+            alarm, detail = values[rule]
+            if alarm:
+                self.healthy.pop(rule, None)
+                if rule not in self.active:
+                    updates[rule] = (True, detail)
+            elif rule in self.active:
+                if now - self.healthy.setdefault(rule, now) >= CLEAR_SECONDS:
+                    updates[rule] = (False, detail)
+        return updates
+
+    async def dispatch(self, bot, point):
+        if not self.target or not self.enabled:
+            return
+        updates = self.changes(point)
+        now = point["ts"]
+        if not updates or now < self.retry_after:
+            return
+        lines = []
+        for alarm, title in ((True, "⚠️ FargoVPN · Предупреждение сервера"), (False, "✅ FargoVPN · Восстановление")):
+            details = [text for state, text in updates.values() if state is alarm]
+            if details:
+                lines.append(title + "\n" + "\n".join("• " + text for text in details))
+        import message_journal
+        try:
+            with message_journal.suppress():
+                sent = await bot.send_message(self.target, "\n\n".join(lines), parse_mode=None)
+                if not sent:
+                    raise RuntimeError("Telegram did not acknowledge the alert")
+        except Exception as exc:
+            self.failures = min(5, self.failures + 1)
+            delay = max(60 * 2 ** (self.failures - 1), getattr(exc, "retry_after", 0) or 0)
+            self.retry_after = now + delay
+            log.warning("Предупреждения сервера. Telegram недоступен (%s)", type(exc).__name__)
+            return
+        self.failures = self.retry_after = 0
+        for rule, (alarm, _) in updates.items():
+            if alarm:
+                self.active.add(rule)
+            else:
+                self.active.discard(rule)
+            self.healthy.pop(rule, None)
+        self.dirty = True
+        await self.checkpoint()
+
+
+async def run(bot, config):
+    """Run separately from request handlers and the slower cascade monitor."""
+    from services import server_metrics
+    monitor = Monitor(config)
+    previous = None
+    next_tick = time.monotonic()
+    report_after = 0
+    while True:
+        try:
+            await monitor.checkpoint()
+            if not monitor.target or not monitor.enabled:
+                return
+            point = await asyncio.to_thread(server_metrics.collect, previous, enabled=monitor.enabled)
+            previous = point
+            await monitor.dispatch(bot, point)
+        except Exception as exc:
+            if time.monotonic() >= report_after:
+                log.warning("Мониторинг сервера. Ошибка проверки (%s)", type(exc).__name__)
+                report_after = time.monotonic() + 300
+        next_tick += INTERVAL
+        if next_tick <= time.monotonic():
+            next_tick = time.monotonic() + INTERVAL
+        await asyncio.sleep(next_tick - time.monotonic())
