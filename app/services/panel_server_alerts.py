@@ -3,7 +3,7 @@ import re
 
 from fastapi import HTTPException
 
-from services.server_alerts import SWITCHES, THRESHOLDS, recipient, setting
+from services.server_alerts import SWITCHES, THRESHOLDS, enabled, recipient, setting
 
 
 _RULES = {
@@ -25,8 +25,15 @@ _RULES = {
         (("SERVER_ALERT_MEMORY_EVENTS", "Минимум событий"),),
     ),
     "SERVER_ALERT_DNS_ENABLED": (
-        "Ошибки DNS в Xray", "За 60 секунд Xray регистрирует не меньше указанного числа ошибок DNS.",
-        (("SERVER_ALERT_DNS_COUNT", "Минимум ошибок"),),
+        "Ошибки разрешения имён в DNS",
+        "Xray не смог определить адрес по имени или не дождался ответа DNS.",
+        (("SERVER_ALERT_DNS_COUNT", "Минимум ошибок за 60 с"),),
+    ),
+    "SERVER_ALERT_DNS_INVALID_ENABLED": (
+        "Некорректные имена в DNS-запросах",
+        "Xray не смог составить запрос из-за ошибки в имени, например двух точек подряд. "
+        "Уведомление и сообщение о снижении числа ошибок приходят отдельно, без звука.",
+        (("SERVER_ALERT_DNS_INVALID_COUNT", "Минимум ошибок за 60 с"),),
     ),
 }
 
@@ -67,7 +74,7 @@ def _number(config, key, label):
 def _rule(config, key):
     title, hint, fields = _RULES[key]
     name = key.lower()
-    checked = " checked" if getattr(config, key, True) in (True, 1) else ""
+    checked = " checked" if enabled(config, key) else ""
     numbers = "".join(_number(config, field, label) for field, label in fields)
     return f"""<div class="server-rule" role="group" aria-labelledby="{name}-title">
       <label class="server-switch" for="setting-{name}">
@@ -83,6 +90,7 @@ def form(config):
       <h2 id="server-telegram-title">Сервер · Telegram</h2>
       <p class="muted">Бот сообщит о проблеме на этом сервере один раз и пришлёт уведомление о восстановлении.</p>
       <input type="hidden" name="server_alerts_present" value="1">
+      <input type="hidden" name="server_alerts_schema" value="2">
       {_recipient_field(config)}
       {"".join(_rule(config, key) for key in SWITCHES)}
       <p class="muted">Пороги сохраняются и для выключенных правил.
@@ -94,7 +102,10 @@ def form_values(form, admin_ids):
     # Older pages have no block. On current pages an unchecked switch is absent.
     if "server_alerts_present" not in form:
         return {}
-    if form.get("server_alerts_present") != "1":
+    schema = form.get("server_alerts_schema")
+    if form.get("server_alerts_present") != "1" or schema not in (None, "2"):
+        raise HTTPException(400, "Обновите страницу настроек сервера")
+    if schema is None and ("server_alert_dns_invalid_enabled" in form or "server_alert_dns_invalid_count" in form):
         raise HTTPException(400, "Обновите страницу настроек сервера")
 
     raw_id = str(form.get("server_alert_admin_id", ""))
@@ -102,6 +113,9 @@ def form_values(form, admin_ids):
         raise HTTPException(400, "В разделе «Уведомления» выберите действующего администратора или режим «Авто»")
     values = {"SERVER_ALERT_ADMIN_ID": int(raw_id)}
     for key in SWITCHES:
+        # A page opened in 5.4.3 cannot express a choice for the second DNS rule.
+        if schema is None and key == "SERVER_ALERT_DNS_INVALID_ENABLED":
+            continue
         title, _, fields = _RULES[key]
         if key.lower() in form and form[key.lower()] != "1":
             raise HTTPException(400, f"Проверьте переключатель «{title}»")

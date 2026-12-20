@@ -16,14 +16,14 @@ def config(**extra):
 
 def tick(ts, **values):
     return dict({"ts": ts, "cpu_pct": 40, "xray_id": 1, "gc_delta": 0,
-                 "xray_bytes": 100, "limit_bytes": 500, "dns_delta": 0,
+                 "xray_bytes": 100, "limit_bytes": 500, "dns_delta": 0, "dns_invalid_delta": 0,
                  "high_delta": 0, "max_delta": 0, "oom_delta": 0, "oom_kill_delta": 0},
                 **values)
 
 
 @pytest.fixture
 def bot(monkeypatch):
-    proxy = SimpleNamespace(messages=[], suppress=False, failed=False, calls=0)
+    proxy = SimpleNamespace(messages=[], quiet=[], suppress=False, failed=False, calls=0)
 
     @contextmanager
     def suppress():
@@ -36,8 +36,10 @@ def bot(monkeypatch):
     async def send(user, text, **kwargs):
         proxy.calls += 1
         assert proxy.suppress and kwargs["parse_mode"] is None
-        if proxy.failed:
+        quiet = kwargs.get("disable_notification", False)
+        if proxy.failed or (quiet and getattr(proxy, "fail_quiet", False)):
             raise TimeoutError
+        proxy.quiet.append(quiet)
         proxy.messages.append((user, text))
         return True
 
@@ -100,14 +102,52 @@ def test_independent_switches_and_thresholds(tmp_path, bot, disabled):
     cfg = config(SERVER_ALERT_CPU_PERCENT=40, SERVER_ALERT_CPU_SECONDS=10,
                  SERVER_ALERT_GC_COUNT=2, SERVER_ALERT_GO_PERCENT=50,
                  SERVER_ALERT_MEMORY_EVENTS=3, SERVER_ALERT_DNS_COUNT=7,
-                 **{f"SERVER_ALERT_{disabled}_ENABLED": False})
+                 SERVER_ALERT_DNS_INVALID_COUNT=5,
+                 **{"SERVER_ALERT_DNS_INVALID_ENABLED": True, f"SERVER_ALERT_{disabled}_ENABLED": False})
     monitor = alerts.Monitor(cfg, tmp_path / "events")
     feed(bot, monitor, tick(0), tick(10, cpu_pct=40, high_delta=2, oom_delta=1, dns_delta=6,
-                                     gc_delta=2, xray_bytes=249))
+                                     dns_invalid_delta=4, gc_delta=2, xray_bytes=249))
     assert not bot.messages
-    feed(bot, monitor, tick(20, cpu_pct=41, high_delta=1, dns_delta=1, gc_delta=1, xray_bytes=250))
+    feed(bot, monitor, tick(20, cpu_pct=41, high_delta=1, dns_delta=1, dns_invalid_delta=1,
+                            gc_delta=1, xray_bytes=250))
     assert monitor.active == set(alerts.RULES) - {disabled}
-    assert len(bot.messages) == 1 and bot.messages[0][1].count("•") == 4
+    assert bot.quiet == ([False] if disabled == "DNS_INVALID" else [False, True])
+    assert sum(text.count("•") for _, text in bot.messages) == 5
+    assert "Некорректные" not in bot.messages[0][1]
+
+
+def test_invalid_names_silent_threshold_and_recovery(tmp_path, bot):
+    monitor = alerts.Monitor(config(SERVER_ALERT_DNS_COUNT=7), tmp_path / "events")
+    feed(bot, monitor, tick(0), tick(10, dns_invalid_delta=25), tick(20, dns_invalid_delta=27),
+         tick(30, dns_invalid_delta=6), tick(40, dns_invalid_delta=41))
+    assert not bot.messages
+    feed(bot, monitor, tick(50, dns_invalid_delta=1))
+    assert monitor.active == {"DNS_INVALID"} and bot.quiet == [True]
+    assert "100" in bot.messages[0][1] and "Некорректные" in bot.messages[0][1]
+    feed(bot, monitor, *(tick(t) for t in range(60, 110, 10)))
+    assert not monitor.active and bot.quiet == [True, True]
+    assert "ниже порога" in bot.messages[1][1]
+
+
+def test_silent_failure_cannot_suppress_real_dns(tmp_path, bot):
+    monitor = alerts.Monitor(config(), tmp_path / "events")
+    bot.fail_quiet = True
+    feed(bot, monitor, tick(0), tick(10, dns_invalid_delta=110), tick(20, dns_delta=20))
+    assert bot.calls == 2 and bot.quiet == [False]
+    assert monitor.active == {"DNS"}
+    assert "Ошибки разрешения" in bot.messages[0][1]
+    assert "Некорректные" not in bot.messages[0][1]
+
+
+def test_pre_split_state_is_not_a_recovery(tmp_path, bot):
+    path = tmp_path / "events"
+    old = alerts.Monitor(config(), path)
+    path.write_text(json.dumps({"owner": old.owner, "active": ["DNS", "CPU"]}))
+    monitor = alerts.Monitor(config(), path)
+    assert monitor.active == {"CPU"}
+    feed(bot, monitor, *(tick(t) for t in range(0, 100, 10)))
+    assert bot.quiet == [False] and "CPU" in bot.messages[0][1]
+    assert "DNS" not in bot.messages[0][1]
 
 
 def test_delivery_failure_backoff_and_ambiguity(tmp_path, bot):

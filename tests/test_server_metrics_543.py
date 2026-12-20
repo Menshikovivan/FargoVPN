@@ -17,6 +17,11 @@ def _process(start):
     return b"42 (xray-linux-amd6) S " + b"0 " * 18 + str(start).encode() + b" 1\n"
 
 
+def _journal(*messages):
+    rows = (json.dumps({"MESSAGE": message}).encode() + b"\n" for message in messages)
+    return SimpleNamespace(stdout=b"".join(rows), stderr=b"", returncode=0)
+
+
 @pytest.fixture
 def host(monkeypatch):
     data = SimpleNamespace(
@@ -31,7 +36,7 @@ def host(monkeypatch):
         },
         status=200, stats={"Sys": 390, "HeapReleased": 70, "NumGC": 123},
         service=b'OTHER="private GOMEMLIMIT=90" GOMEMLIMIT=1GiB\n',
-        journal=SimpleNamespace(stdout=b"4\n3\n", stderr=b"", returncode=0),
+        journal=_journal("app/dns: failed to lookup ip", "lookup private.invalid: i/o timeout"),
     )
 
     class File(PurePosixPath):
@@ -70,15 +75,15 @@ def host(monkeypatch):
         def close(self):
             pass
 
-    def run(args, **kw):
-        assert 0 < kw["timeout"] <= 2 and not kw.get("shell")
+    def run(*args):
+        args = list(args)
         data.commands.append(args)
         if args[0] == "/usr/bin/systemctl":
             if data.service is None:
                 raise PermissionError
             return SimpleNamespace(stdout=data.service, returncode=0)
         assert args[0] == "/usr/bin/journalctl"
-        assert "--output=cat" in args and "--output-fields=PRIORITY" in args
+        assert "--output=json" in args and "--output-fields=MESSAGE" in args
         if data.journal is None:
             raise subprocess.TimeoutExpired(args, 2)
         return data.journal
@@ -86,7 +91,7 @@ def host(monkeypatch):
     monkeypatch.setattr(metrics, "PROC", File("/proc"))
     monkeypatch.setattr(metrics, "SLICE", File("/slice"))
     monkeypatch.setattr(metrics, "HTTPConnection", LocalHTTP)
-    monkeypatch.setattr(metrics.subprocess, "run", run)
+    monkeypatch.setattr(metrics, "_run", run)
     return data
 
 
@@ -100,7 +105,8 @@ def test_enabled_rules_skip_disabled_sources(host):
         result = metrics.collect({"ts": 100}, now=110, enabled=set(rules))
         assert bool(host.requests) == bool({"GC", "GO"}.intersection(rules))
         assert any(cmd[0].endswith("systemctl") for cmd in host.commands) == ("GO" in rules)
-        assert any(cmd[0].endswith("journalctl") for cmd in host.commands) == ("DNS" in rules)
+        journal = [cmd for cmd in host.commands if cmd[0].endswith("journalctl")]
+        assert len(journal) == int(bool({"DNS", "DNS_INVALID"}.intersection(rules)))
         assert ("/proc/42/environ" in host.reads) == ("GO" in rules)
         assert ("/proc/stat" in host.reads) == ("CPU" in rules)
         assert ("/slice/x-ui.service/memory.events" in host.reads) == ("MEMORY" in rules)
@@ -112,12 +118,15 @@ def test_enabled_rules_skip_disabled_sources(host):
     assert host.reads == ["/proc/stat"]
     assert sample("MEMORY")["high_total"] == 40
     assert host.reads == ["/slice/x-ui.service", "/slice/x-ui.service/memory.events"]
-    assert sample("DNS")["dns_delta"] == 2
+    dns = sample("DNS")
+    assert dns["dns_delta"] == 2 and dns["dns_invalid_delta"] is None
+    malformed = sample("DNS_INVALID")
+    assert malformed["dns_invalid_delta"] == 0 and malformed["dns_delta"] is None
     gc = sample("GC")
     assert gc["gc_total"] == 123 and gc["xray_bytes"] is gc["limit_bytes"] is None
     go = sample("GO")
     assert go["limit_bytes"] == 2**30 and go["gc_total"] is None
-    sample("GO", "GC", "MEMORY", "CPU", "DNS")
+    sample("GO", "GC", "MEMORY", "CPU", "DNS", "DNS_INVALID")
     assert len(host.requests) == 1
 
 
@@ -126,7 +135,7 @@ def test_cpu_memory_go_and_bounded_journal_window(host):
     assert first["xray_id"] == 501 and first["limit_bytes"] == 512 * 2**20
     assert first["gc_total"] == 123 and first["xray_bytes"] == 320
     assert not host.commands
-    assert all(first[key] is None for key in ("cpu_pct", "gc_delta", "dns_delta", "high_delta"))
+    assert all(first[key] is None for key in ("cpu_pct", "gc_delta", "dns_delta", "dns_invalid_delta", "high_delta"))
     # Guest time is included in user/nice and must not be added a second time.
     host.files["/proc/stat"] = b"cpu 125 15 65 220 40 15 15 55 900 899\n"
     host.files["/slice/x-ui.service/memory.events"] = b"high 47\nmax 14\noom 9\noom_kill 5\noom_group_kill 8\n"
@@ -140,10 +149,11 @@ def test_cpu_memory_go_and_bounded_journal_window(host):
     args, = host.commands
     assert "--since=@100" in args and "--until=@109.999999" in args
     assert "--unit=x-ui.service" in args and "--unit=3x-ui.service" in args
-    assert "--grep=" + metrics.DNS_ERRORS in args
+    assert "--grep=" + metrics.DNS_CANDIDATES in args
     host.journal = SimpleNamespace(stdout=b"", stderr=b"", returncode=1)
     following = metrics.collect(result, now=120)
-    assert following["dns_delta"] == following["gc_delta"] == following["oom_delta"] == 0
+    assert following["dns_delta"] == following["dns_invalid_delta"] == 0
+    assert following["gc_delta"] == following["oom_delta"] == 0
     assert "--since=@110" in host.commands[-1]
 
 
@@ -164,7 +174,7 @@ def test_resets_gaps_and_missing_counter_are_unknown(host):
     host.commands.clear()
     for now in (119, 120, 141):
         result = metrics.collect(third, now=now)
-        assert result["gc_delta"] is result["dns_delta"] is result["max_delta"] is None
+        assert result["gc_delta"] is result["dns_delta"] is result["dns_invalid_delta"] is result["max_delta"] is None
     assert not host.commands
 
 
@@ -192,10 +202,11 @@ def test_absent_sources_and_journal_permission_are_not_zero(host, capsys):
     result = metrics.collect({"ts": 100}, now=110)
     assert all(result[k] is None for k in (
         "cpu_pct", "gc_total", "gc_delta", "xray_id", "xray_bytes", "limit_bytes",
-        "high_delta", "oom_kill_delta", "dns_delta",
+        "high_delta", "oom_kill_delta", "dns_delta", "dns_invalid_delta",
     ))
     host.journal = None
-    assert metrics.collect(result, now=120)["dns_delta"] is None
+    missing = metrics.collect(result, now=120)
+    assert missing["dns_delta"] is missing["dns_invalid_delta"] is None
     assert capsys.readouterr() == ("", "")
 
 
@@ -222,3 +233,127 @@ def test_strict_limit_and_dns_filter():
     assert errors.search("lookup example.invalid on local resolver: i/o timeout")
     assert not errors.search("app/dns: query succeeded")
     assert not errors.search("failed to dial tcp: i/o timeout")
+
+
+def test_dns_counters_are_disjoint_and_private(host, capsys, caplog):
+    bad_query = "app/dns: failed to pack dns query > packing Question: Name: zero length segment"
+    invalid = [bad_query] * 58 + [
+        "app/dns: failed to lookup ip for private.invalid > " + bad_query,
+        "app/dns: failed to pack dns query > packing Question: Name: segment too long",
+        "packing Question: Name: non-canonical name",
+        "app/dns: failed to lookup ip > invalid domain name",
+    ]
+    failures = [
+        "app/dns: failed to lookup ip for private.invalid",
+        "lookup private.invalid on local resolver: i/o timeout",
+        "app/dns: failed to query > SERVFAIL",
+        "lookup private.invalid: server misbehaving",
+        "app/dns: failed to lookup ip\nlookup private.invalid: context deadline exceeded",
+    ]
+    ignored = [
+        "app/dns: failed to lookup ip > NXDOMAIN",
+        "app/dns: failed to lookup ip > RCodeNameError",
+        "app/dns: failed to lookup ip > rcode: 3",
+        "failed to lookup private.invalid: no such host",
+        "app/dns: query succeeded",
+        "failed to dial tcp: i/o timeout",
+        "invalid domain name on unrelated web form",
+    ]
+    for messages, expected in ((invalid, (False, True)), (failures, (True, False)), (ignored, (False, False))):
+        for message in messages:
+            assert tuple(bool(re.search(p, message)) for p in (metrics.DNS_ERRORS, metrics.DNS_INVALID)) == expected
+            if any(expected):
+                assert re.search(metrics.DNS_CANDIDATES, message)
+
+    host.journal = _journal(*(m for m in invalid + failures + ignored if re.search(metrics.DNS_CANDIDATES, m)))
+    point = metrics.collect({"ts": 100}, now=110, enabled={"DNS", "DNS_INVALID"})
+    assert (point["dns_delta"], point["dns_invalid_delta"]) == (5, 62)
+    assert len(host.commands) == 1
+    assert all(v is None or type(v) in (int, float) for v in point.values())
+    assert "private.invalid" not in repr(host.commands) + caplog.text
+    assert capsys.readouterr() == ("", "")
+    host.journal = _journal(*([bad_query] * 58))
+    assert metrics._dns_deltas(110, 120) == (0, 58)
+    assert metrics._dns_delta(110, 120) == 0
+    host.journal = _journal(*ignored)
+    assert metrics._dns_deltas(120, 130) == (0, 0)
+
+
+def test_dns_incomplete_window_never_returns_zero_or_partial_counts(host, capsys, caplog):
+    valid = host.journal.stdout
+    for suffix in (b"partial", b"private.invalid\n", b'{"MESSAGE":null}\n', b"{}\n",
+                   b"x" * metrics.JOURNAL_LIMIT + b"\n"):
+        host.journal.stdout = valid + suffix
+        assert metrics._dns_deltas(100, 110) == (None, None)
+    host.journal.stdout = valid
+    host.journal.returncode = 1
+    assert metrics._dns_deltas(100, 110) == (None, None)
+    assert "private.invalid" not in caplog.text
+    assert capsys.readouterr() == ("", "")
+
+
+def test_journal_reader_stops_on_overflow_stderr_or_deadline(monkeypatch):
+    class Selector:
+        def __enter__(self):
+            self.streams = []
+            return self
+
+        def __exit__(self, *exc):
+            pass
+
+        def register(self, stream, mask):
+            self.streams.append(stream)
+
+        def get_map(self):
+            return self.streams
+
+        def unregister(self, stream):
+            self.streams.remove(stream)
+
+        def select(self, timeout):
+            assert 0 < timeout <= metrics.JOURNAL_TIMEOUT
+            return [(SimpleNamespace(fileobj=s), 1) for s in self.streams]
+
+    class Process:
+        def __init__(self, args, **kw):
+            assert args[0] == "/usr/bin/journalctl" and not kw.get("shell")
+            assert kw["stdout"] == kw["stderr"] == subprocess.PIPE
+            self.stdout, self.stderr = BytesIO(output), BytesIO(warning)
+            self.killed, self.status = False, None
+            children.append(self)
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            pass
+
+        def wait(self, timeout):
+            assert 0 < timeout <= metrics.JOURNAL_TIMEOUT
+            self.status = 0
+            return self.status
+
+        def poll(self):
+            return self.status
+
+        def kill(self):
+            self.killed = True
+
+    children = []
+    monkeypatch.setattr(metrics.selectors, "DefaultSelector", Selector)
+    monkeypatch.setattr(metrics.subprocess, "Popen", Process)
+    output, warning = _journal("app/dns: failed to lookup ip").stdout, b""
+    limit = len(output)
+    monkeypatch.setattr(metrics, "JOURNAL_LIMIT", limit)
+    assert metrics._dns_deltas(100, 110) == (1, 0)
+    assert not children[-1].killed
+    output *= 2
+    assert metrics._dns_deltas(100, 110) == (None, None)
+    assert children[-1].killed and children[-1].stdout.tell() == limit + 1
+    output, warning = b"", b"permission denied"
+    assert metrics._dns_deltas(100, 110) == (None, None)
+    assert children[-1].killed
+    warning = b""
+    monkeypatch.setattr(metrics, "time", SimpleNamespace(monotonic=iter([0, 10]).__next__))
+    assert metrics._dns_deltas(100, 110) == (None, None)
+    assert children[-1].killed

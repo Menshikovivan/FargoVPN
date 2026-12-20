@@ -5,6 +5,7 @@ from http.client import HTTPConnection, HTTPException
 import json
 from pathlib import Path
 import re
+import selectors
 import shlex
 import subprocess
 import time
@@ -17,6 +18,9 @@ EVENTS = ("high", "max", "oom", "oom_kill")
 CPU = ("user", "nice", "system", "idle", "iowait", "irq", "softirq", "steal")
 MAX_GAP = 20  # Two bot ticks. Never replay a backlog after downtime.
 MAX_RESPONSE = 1024 * 1024
+JOURNAL = "/usr/bin/journalctl"
+JOURNAL_LIMIT = 1024 * 1024
+JOURNAL_TIMEOUT = 2
 
 
 def _counter(value):
@@ -123,10 +127,37 @@ def _xray_process(group):
 
 
 def _run(*args):
-    return subprocess.run(
-        list(args), timeout=2, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE, env={"LC_ALL": "C", "PATH": "/usr/bin:/bin"},
-    )
+    options = dict(stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                   env={"LC_ALL": "C", "PATH": "/usr/bin:/bin"})
+    if args[0] != JOURNAL:
+        return subprocess.run(list(args), timeout=2, **options)
+
+    # Never spool journal data to disk. A timeout, warning or overflow invalidates
+    # the whole interval, even when the last complete record happens to fit.
+    deadline = time.monotonic() + JOURNAL_TIMEOUT
+    with selectors.DefaultSelector() as selector, subprocess.Popen(args, **options) as proc:
+        try:
+            selector.register(proc.stdout, selectors.EVENT_READ)
+            selector.register(proc.stderr, selectors.EVENT_READ)
+            output = bytearray()
+            while selector.get_map():
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    return None
+                for key, _ in selector.select(remaining):
+                    stream = key.fileobj
+                    chunk = stream.read1(min(65536, JOURNAL_LIMIT + 1 - len(output)))
+                    if not chunk:
+                        selector.unregister(stream)
+                    elif stream is proc.stderr or len(output) + len(chunk) > JOURNAL_LIMIT:
+                        return None
+                    else:
+                        output.extend(chunk)
+            status = proc.wait(timeout=max(0, deadline - time.monotonic()))
+            return subprocess.CompletedProcess(args, status, output, b"")
+        finally:
+            if proc.poll() is None:
+                proc.kill()
 
 
 def _limit_value(value):
@@ -160,38 +191,70 @@ def _go_limit(process, unit):
     return None
 
 
-# Let the journal match MESSAGE internally. Only a numeric PRIORITY per matching
-# record crosses the pipe. A chain of several errors on one line counts once.
-DNS_ERRORS = (
-    r"(?i)\b(?:app/dns:\s*(?:failed|error|timeout)\b|failed to lookup\b|"
-    r"lookup\s+.{1,512}?(?:i/o timeout|no such host|server misbehaving|"
-    r"temporary failure in name resolution|context deadline exceeded)\b)"
+# Filter candidates in journalctl. A single local pipe carries only matching
+# records; parse JSON boundaries so a multiline error chain counts just once.
+_RESOLVER = (
+    r"\b(?:i/o timeout|timed? out|timeout|server misbehaving|servfail|RCodeServerFailure|"
+    r"rcode\s*[:= ]\s*2|temporary failure in name resolution|context deadline exceeded)\b"
 )
+_INVALID_NAME = (
+    r"\b(?:zero[- ]length (?:segment|label)|empty (?:segment|label)|non[- ]canonical name|"
+    r"(?:segment|label|name|domain)(?: is)? too long|"
+    r"(?:invalid|malformed|bad) (?:dns )?(?:domain|host(?:name)?|name|label|fqdn))\b"
+)
+_NEGATIVE_REPLY = (
+    r"\b(?:NXDOMAIN|no such host|(?:rcode[:= ]*)?name[ _-]?error|"
+    r"rcode\s*[:= ]\s*3|non[- ]?existent domain)\b"
+)
+_DNS_CONTEXT = r"\b(?:app/dns:|failed to pack dns query\b|packing question:\s*name:|lookup\b)"
+_LOOKUP = (
+    r"\b(?:failed to lookup\b|app/dns:\s*failed to (?:query|resolve|retrieve response|send (?:dns )?query)\b|"
+    rf"(?:app/dns:|lookup\b).{{0,512}}?{_RESOLVER})"
+)
+DNS_CANDIDATES = (
+    rf"(?is)(?:{_LOOKUP}|{_DNS_CONTEXT}.{{0,512}}?{_INVALID_NAME})"
+)
+DNS_ERRORS = rf"(?is)^(?!.*(?:{_NEGATIVE_REPLY}|{_INVALID_NAME}|failed to pack dns query)).*{_LOOKUP}"
+DNS_INVALID = rf"(?is){_DNS_CONTEXT}.*?{_INVALID_NAME}"
 
 
-def _dns_delta(start, end):
+def _dns_deltas(start, end):
     # journalctl includes both endpoints. Use disjoint half-open seconds [start, end).
     try:
         result = _run(
-            "/usr/bin/journalctl", "--system", "--no-pager", "--no-hostname",
+            JOURNAL, "--system", "--no-pager",
             *(f"--unit={unit}" for unit in UNITS),
             f"--since=@{start}", f"--until=@{end - 1}.999999",
-            "--grep=" + DNS_ERRORS, "--output=cat", "--output-fields=PRIORITY",
+            "--grep=" + DNS_CANDIDATES, "--output=json", "--output-fields=MESSAGE",
         )
-    except (OSError, subprocess.SubprocessError):
-        return None
-    if result.stderr:
-        return None  # Includes permission warnings on a partially readable journal.
-    if result.returncode in (0, 1) and result.stdout.strip() in (b"", b"-- No entries --"):
-        return 0  # journalctl --grep returns 1 for an empty selection.
-    if result.returncode == 0 and re.fullmatch(rb"(?:[0-7]\n)+", result.stdout):
-        return result.stdout.count(b"\n")
-    return None
+        if result is None or result.stderr or len(result.stdout) > JOURNAL_LIMIT:
+            return None, None
+        if result.returncode in (0, 1) and result.stdout.strip() in (b"", b"-- No entries --"):
+            return 0, 0  # --grep exits with code 1 for an empty selection.
+        if result.returncode != 0 or not result.stdout.endswith(b"\n"):
+            return None, None
+        errors = invalid = 0
+        for line in result.stdout.splitlines():
+            message = json.loads(line)["MESSAGE"]
+            if not isinstance(message, str):
+                return None, None  # journalctl emits null for oversized fields.
+            if re.search(DNS_INVALID, message):
+                invalid += 1
+            elif re.search(DNS_ERRORS, message):
+                errors += 1
+        return errors, invalid
+    except (OSError, subprocess.SubprocessError, ValueError, KeyError, TypeError, RecursionError):
+        return None, None
+
+
+def _dns_delta(start, end):
+    """Compatibility for callers that only need DNS resolution failures."""
+    return _dns_deltas(start, end)[0]
 
 
 def collect(previous=None, *, now=None, limit_bytes=None, enabled=None):
     """Run in a worker thread every 10 s. Return this dict as previous on the next tick."""
-    rules = {"CPU", "GC", "GO", "MEMORY", "DNS"} if enabled is None else set(enabled)
+    rules = {"CPU", "GC", "GO", "MEMORY", "DNS", "DNS_INVALID"} if enabled is None else set(enabled)
     ts = int(time.time() if now is None else now)
     previous = previous if isinstance(previous, dict) else {}
     start = _counter(previous.get("ts"))
@@ -199,24 +262,29 @@ def collect(previous=None, *, now=None, limit_bytes=None, enabled=None):
         previous, start = {}, None
 
     result = dict(ts=ts, cpu_pct=None, iowait_pct=None, steal_pct=None, xray_id=None,
-                  gc_total=None, gc_delta=None, xray_bytes=None, limit_bytes=None, dns_delta=None)
+                  gc_total=None, gc_delta=None, xray_bytes=None, limit_bytes=None,
+                  dns_delta=None, dns_invalid_delta=None)
     result.update({key + "_delta": None for key in EVENTS})
     if "CPU" in rules:
         result.update(_cpu(previous))
-    if not rules.intersection(("MEMORY", "GC", "GO", "DNS")):
+    if not rules.intersection(("MEMORY", "GC", "GO", "DNS", "DNS_INVALID")):
         return result
 
     group, group_id = _group()
     if "MEMORY" in rules:
         result.update(_events(group, group_id, previous))
-    if not rules.intersection(("GC", "GO", "DNS")):
+    if not rules.intersection(("GC", "GO", "DNS", "DNS_INVALID")):
         return result
 
     # DNS also needs the process generation to reset its window after a restart.
     process, xray_id = _xray_process(group)
     result["xray_id"] = xray_id
-    if "DNS" in rules and start is not None:
-        result["dns_delta"] = _dns_delta(start, ts)
+    if start is not None and rules.intersection(("DNS", "DNS_INVALID")):
+        errors, invalid = _dns_deltas(start, ts)
+        if "DNS" in rules:
+            result["dns_delta"] = errors
+        if "DNS_INVALID" in rules:
+            result["dns_invalid_delta"] = invalid
     if not rules.intersection(("GC", "GO")):
         return result
 

@@ -20,8 +20,9 @@ THRESHOLDS = {
     "SERVER_ALERT_GO_PERCENT": (90, 1, 100),
     "SERVER_ALERT_MEMORY_EVENTS": (1, 1, 1000000),
     "SERVER_ALERT_DNS_COUNT": (20, 1, 1000000),
+    "SERVER_ALERT_DNS_INVALID_COUNT": (100, 1, 1000000),
 }
-RULES = ("CPU", "GC", "GO", "MEMORY", "DNS")
+RULES = ("CPU", "GC", "GO", "MEMORY", "DNS", "DNS_INVALID")
 SWITCHES = tuple(f"SERVER_ALERT_{name}_ENABLED" for name in RULES)
 STATE = Path("/var/lib/vpn-service/server-alerts/active.json")
 INTERVAL = 10
@@ -50,6 +51,11 @@ def _number(value):
     return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value) and value >= 0
 
 
+def enabled(config, key):
+    fallback = getattr(config, "SERVER_ALERT_DNS_ENABLED", True) if key == "SERVER_ALERT_DNS_INVALID_ENABLED" else True
+    return getattr(config, key, fallback) in (True, 1)
+
+
 def setting(config, key):
     default, minimum, maximum = THRESHOLDS[key]
     value = getattr(config, key, default)
@@ -61,15 +67,15 @@ class Monitor:
         self.target = recipient(config)
         self.enabled = {
             rule for rule, key in zip(RULES, SWITCHES)
-            if getattr(config, key, True) in (True, 1)
+            if enabled(config, key)
         }
         self.limits = {k.removeprefix("SERVER_ALERT_"): setting(config, k) for k in THRESHOLDS}
         self.path = Path(path)
         self.owner = hashlib.sha256(str(self.target).encode()).hexdigest()
         self.active = set()
         self.healthy = {}
-        self.retry_after = 0
-        self.failures = 0
+        self.retry_after = {}
+        self.failures = {}
         self.last = None
         self.xray = None
         self.cpu_since = None
@@ -80,6 +86,9 @@ class Monitor:
                 data = json.loads(self.path.read_bytes())
                 if data.get("owner") == self.owner and self.target:
                     self.active = self.enabled.intersection(data["active"])
+                    # The pre-split DNS incident may have been caused by either category.
+                    if data.get("dns_schema") != 2:
+                        self.active.difference_update(("DNS", "DNS_INVALID"))
                 self.dirty = set(data["active"]) != self.active
         except FileNotFoundError:
             pass
@@ -91,7 +100,7 @@ class Monitor:
             return
         dest = self.path
         dest.parent.mkdir(parents=True, mode=0o700, exist_ok=True)
-        payload = {"owner": self.owner, "active": sorted(self.active)}
+        payload = {"owner": self.owner, "active": sorted(self.active), "dns_schema": 2}
         handle = tempfile.NamedTemporaryFile(dir=dest.parent, delete=False)
         tmp = Path(handle.name)
         try:
@@ -154,7 +163,7 @@ class Monitor:
         same_process = point.get("xray_id") == self.xray
         self.xray = point.get("xray_id")
         if not same_process:
-            for rule in ("GO", "GC", "DNS"):
+            for rule in ("GO", "GC", "DNS", "DNS_INVALID"):
                 self.healthy.pop(rule, None)
         gc = self._sum("GC", point.get("gc_delta") if same_process else None, 30,
                        now, start, limits["GC_COUNT"] + 1)
@@ -177,10 +186,19 @@ class Monitor:
             result["MEMORY"] = (True, f"Память 3x-ui и Xray за минуту. {details}. Порог {limits['MEMORY_EVENTS']}.")
         elif all(n is not None for n in events.values()):
             result["MEMORY"] = (False, "Ограничения памяти 3x-ui и Xray ниже порога.")
-        dns = self._sum("DNS", point.get("dns_delta") if same_process else None, 60,
-                        now, start, limits["DNS_COUNT"])
-        if dns is not None:
-            result["DNS"] = (dns >= limits["DNS_COUNT"], f"Ошибки DNS в Xray за минуту — {dns}. Порог {limits['DNS_COUNT']}.")
+        for rule, counter, label in (
+            ("DNS", "dns_delta", "Ошибки разрешения имён в Xray"),
+            ("DNS_INVALID", "dns_invalid_delta", "Некорректные имена в DNS-запросах"),
+        ):
+            threshold = limits[rule + "_COUNT"]
+            count = self._sum(rule, point.get(counter) if same_process else None, 60,
+                              now, start, threshold)
+            if count is not None:
+                alarm = count >= threshold
+                detail = f"{label} за минуту — {count}. Порог {threshold}."
+                if rule == "DNS_INVALID" and alarm:
+                    detail += " Xray не смог сформировать запросы. Это само по себе не означает сбой DNS."
+                result[rule] = (alarm, detail)
         return result
 
     def changes(self, point):
@@ -206,26 +224,41 @@ class Monitor:
             return
         updates = self.changes(point)
         now = point["ts"]
-        if not updates or now < self.retry_after:
-            return
+        sent = False
+        for quiet in (False, True):
+            group = {k: v for k, v in updates.items() if (k == "DNS_INVALID") == quiet}
+            if not group or now < self.retry_after.get(quiet, 0):
+                continue
+            if sent:
+                # Avoid two deliveries to the same private chat within one second.
+                await asyncio.sleep(1.05)
+            sent = await self._send_group(bot, group, now, quiet)
+
+    async def _send_group(self, bot, updates, now, quiet):
         lines = []
-        for alarm, title in ((True, "⚠️ FargoVPN · Предупреждение сервера"), (False, "✅ FargoVPN · Восстановление")):
+        title_alarm = ("ℹ️ FargoVPN · Некорректные запросы" if quiet
+                       else "⚠️ FargoVPN · Предупреждение сервера")
+        title_ok = ("✅ FargoVPN · Некорректные запросы ниже порога" if quiet
+                    else "✅ FargoVPN · Восстановление")
+        for alarm, title in ((True, title_alarm), (False, title_ok)):
             details = [text for state, text in updates.values() if state is alarm]
             if details:
                 lines.append(title + "\n" + "\n".join("• " + text for text in details))
         import message_journal
         try:
             with message_journal.suppress():
-                sent = await bot.send_message(self.target, "\n\n".join(lines), parse_mode=None)
+                options = {"disable_notification": True} if quiet else {}
+                sent = await bot.send_message(self.target, "\n\n".join(lines), parse_mode=None, **options)
                 if not sent:
                     raise RuntimeError("Telegram did not acknowledge the alert")
         except Exception as exc:
-            self.failures = min(5, self.failures + 1)
-            delay = max(60 * 2 ** (self.failures - 1), getattr(exc, "retry_after", 0) or 0)
-            self.retry_after = now + delay
+            self.failures[quiet] = min(5, self.failures.get(quiet, 0) + 1)
+            delay = max(60 * 2 ** (self.failures[quiet] - 1), getattr(exc, "retry_after", 0) or 0)
+            self.retry_after[quiet] = now + delay
             log.warning("Предупреждения сервера. Telegram недоступен (%s)", type(exc).__name__)
-            return
-        self.failures = self.retry_after = 0
+            return False
+        self.failures.pop(quiet, None)
+        self.retry_after.pop(quiet, None)
         for rule, (alarm, _) in updates.items():
             if alarm:
                 self.active.add(rule)
@@ -234,6 +267,7 @@ class Monitor:
             self.healthy.pop(rule, None)
         self.dirty = True
         await self.checkpoint()
+        return True
 
 
 async def run(bot, config):

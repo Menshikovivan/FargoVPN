@@ -83,15 +83,16 @@ def check_panel(work):
     base = dict(csrf_token="local-test", service_name="TestVPN", web_username=config.WEB_USERNAME,
                 admin_ids="11,22", settings_tab="notifications", reminder_days="7,3,1,0")
     limits = {key.lower(): str(hi) for key, (_, _, hi) in THRESHOLDS.items()}
-    fields = dict(base, **limits, server_alerts_present="1", server_alert_admin_id="22")
+    fields = dict(base, **limits, server_alerts_present="1", server_alerts_schema="2", server_alert_admin_id="22")
     switches = {key.lower() for key in SWITCHES}
-    assert len(switches) == 5 and len(limits) == 6
+    assert len(switches) == 6 and len(limits) == 7
 
     def page():
         response = client.get("/settings?tab=notifications")
         assert response.status_code == 200 and 'id="push-preferences"' in response.text
         block = response.text.split('id="notifications"', 1)[1].split('id="server-telegram"', 1)[1].split('</section>', 1)[0]
         assert "Сервер · Telegram" in block and "push-detached" not in block
+        assert "Ошибки разрешения имён в DNS" in block and "Некорректные имена в DNS-запросах" in block
         return Controls(block)
 
     def disk():
@@ -118,10 +119,35 @@ def check_panel(work):
     assert not restarts and not disk()
     initial = page()
     assert initial.warning and [v["value"] for v in initial.options] == ["", "0", "11", "22"]
+    assert initial.inputs["server_alerts_present"]["value"] == "1"
+    assert initial.inputs["server_alerts_schema"]["value"] == "2"
     assert {k for k, v in initial.inputs.items() if "checked" in v and v.get("role") == "switch"} == switches
     for key, bounds in THRESHOLDS.items():
         attrs = initial.inputs[key.lower()]
         assert tuple(int(attrs[k]) for k in ("value", "min", "max")) == bounds
+
+    # An administrator who disabled DNS in 5.4.3 must see both switches off on upgrade.
+    legacy = {k: v for k, v in fields.items() if k not in ("server_alerts_schema", "server_alert_dns_invalid_count")}
+    legacy["server_alert_dns_count"] = "37"
+    post(legacy)
+    assert not any(key.startswith("SERVER_ALERT_DNS_INVALID_") for key in disk())
+    inherited = page()
+    for kind in ("dns", "dns_invalid"):
+        assert "checked" not in inherited.inputs[f"server_alert_{kind}_enabled"]
+        assert inherited.inputs[f"server_alert_{kind}_count"]["value"] == ("37" if kind == "dns" else "100")
+
+    # Save the two rules independently, then submit an older tab with a different threshold.
+    post({**fields, "server_alert_dns_count": "41", "server_alert_dns_invalid_enabled": "1",
+          "server_alert_dns_invalid_count": "7"})
+    assert disk()["SERVER_ALERT_DNS_COUNT"] == 41 and disk()["SERVER_ALERT_DNS_INVALID_COUNT"] == 7
+    post(legacy)
+    migrated = disk()
+    assert migrated["SERVER_ALERT_DNS_ENABLED"] is False and migrated["SERVER_ALERT_DNS_COUNT"] == 37
+    assert migrated["SERVER_ALERT_DNS_INVALID_ENABLED"] is True and migrated["SERVER_ALERT_DNS_INVALID_COUNT"] == 7
+    distinct = page()
+    assert "checked" not in distinct.inputs["server_alert_dns_enabled"]
+    assert "checked" in distinct.inputs["server_alert_dns_invalid_enabled"]
+    assert distinct.inputs["server_alert_dns_invalid_count"]["value"] == "7"
 
     enabled = {"server_alert_cpu_enabled", "server_alert_dns_enabled"}
     post({**fields, **dict.fromkeys(enabled, "1")})
@@ -135,8 +161,12 @@ def check_panel(work):
     for bad in ({"server_alert_cpu_percent": "100"}, {"server_alert_cpu_seconds": "9"},
                 {"server_alert_gc_count": "1.5"}, {"server_alert_go_percent": ""},
                 {"server_alert_memory_events": "0"}, {"server_alert_dns_count": "1000001"},
+                {"server_alert_dns_invalid_count": "0"}, {"server_alert_dns_invalid_count": "1000001"},
+                {"server_alert_dns_invalid_enabled": "unsafe"}, {"server_alerts_schema": "unknown"},
                 {"server_alert_gc_enabled": "unsafe"}, {"server_alert_admin_id": "33"}, {"admin_ids": "11"}):
         post({**fields, **bad}, valid=False)
+    post({**legacy, "server_alerts_schema": "2"}, valid=False)  # Missing a required threshold.
+    post({**legacy, "server_alert_dns_invalid_count": "7"}, valid=False)  # Inconsistent schema.
     post(base)  # A page left open before the upgrade must not clear current rules.
     assert disk() == expected
     post(fields)  # All switches unchecked still persists every threshold.
