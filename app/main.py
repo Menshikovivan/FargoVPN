@@ -3691,8 +3691,9 @@ async def main():
     awards = asyncio.create_task(recheck_holiday_awards()) if new_year_greeting() else None
     from services import car_memes
     workers = [asyncio.create_task(monitoring_loop()), asyncio.create_task(car_memes.run(bot))]
-    from services import server_alerts
+    from services import holiday_notifications, server_alerts
     workers.append(asyncio.create_task(server_alerts.run(bot, config)))
+    workers.append(asyncio.create_task(holiday_notifications.run(bot, config)))
     try:
         await dp.start_polling(bot)
     finally:

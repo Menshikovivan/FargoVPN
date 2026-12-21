@@ -6430,6 +6430,13 @@ def _bot_new_year_field() -> str:
         '<div class="setting"><label for="setting-holiday-limit">Попыток в день на игрока</label>'
         f'<select id="setting-holiday-limit" name="holiday_attempts" aria-describedby="attempts-info">{limits}</select>'
         '<div class="muted" id="attempts-info">Новый день начинается в полночь по времени сервиса. Уже сделанные ходы учитываются. Если увеличить лимит с 1 до 3, после первого хода останется ещё два.</div></div>'
+        '<div class="setting"><input type="hidden" name="holiday_win_telegram_present" value="1">'
+        '<div class="check-row"><label for="holiday-win-telegram">'
+        '<input type="checkbox" name="holiday_win_telegram" value="1" id="holiday-win-telegram" '
+        f'{_config_checked("HOLIDAY_WIN_TELEGRAM_ENABLED", True)} aria-describedby="holiday-win-help"> '
+        'Сообщать администраторам о выигрышах в Telegram</label></div>'
+        '<div class="muted" id="holiday-win-help">Бот напишет после начисления дня. Если число угадал VIP-игрок, '
+        'придёт сообщение с пометкой «без начисления». Push настраивается отдельно во вкладке «Уведомления».</div></div>'
     )
 
 
@@ -7032,6 +7039,8 @@ def _save_settings(request: Request, form):
     support_prompt = text_value("bot_support_prompt")
     bot_community_url = _bot_community_url_from_form(form)
     new_year_settings = {}
+    if checked("holiday_win_telegram_present"):
+        new_year_settings["HOLIDAY_WIN_TELEGRAM_ENABLED"] = checked("holiday_win_telegram")
     if "holiday_attempts" in form:
         attempts = text_value("holiday_attempts")
         if attempts not in tuple("123456789"):

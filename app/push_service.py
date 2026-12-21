@@ -391,7 +391,9 @@ def notify_panel(db_path: str, username: str, title: str, body: str, url: str = 
         "title": str(title)[:120],
         "body": str(body)[:500],
         "url": str(url or "/")[:1000],
-        "tag": str(tag)[:100],
+        # Distinct winners should not replace each other on a lock screen.
+        # Personal preferences and privacy above always use the stable topic.
+        "tag": f"holiday-win-{push_id}" if tag == "holiday-win" else str(tag)[:100],
         "urgency": str(urgency or "normal"),
         "server_sent_at_ms": int(time.time() * 1000),
     }

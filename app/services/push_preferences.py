@@ -5,6 +5,7 @@ import json
 
 # Keys are stable across upgrades. The last field is the lock-screen text.
 EVENTS = {
+    "holiday-win": ("Выигрыши в игре", "Начислен бонусный день или VIP-игрок угадал число", "/logs/holiday", "В игре «Угадай число» есть победитель."),
     "cascade-health": ("Состояние каскадов", "Устойчивое снижение скорости и восстановление", "/monitoring", "Изменилось состояние каскада."),
     "incoming-message": ("Сообщения", "Входящие обращения в Telegram", "/messages", "Поступило новое сообщение."),
     "payment-received": ("Новые чеки", "Все полученные чеки до проверки", "/payments", "Получен чек об оплате."),
@@ -15,7 +16,7 @@ EVENTS = {
     "backup-ok": ("Копия создана", "Успешная резервная копия", "/backups", "Резервная копия создана."),
     "backup-error": ("Проблемы с копиями", "Не удалось создать или доставить копию", "/backups", "Проверьте резервное копирование."),
 }
-DEFAULTS = {k: k in ("incoming-message", "payment-received") for k in EVENTS}
+DEFAULTS = {k: k in ("incoming-message", "payment-received", "holiday-win") for k in EVENTS}
 DEFAULTS["private"] = True
 
 

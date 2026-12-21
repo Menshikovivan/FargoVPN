@@ -21,6 +21,7 @@ SERVER_ALERT_DNS_INVALID_ENABLED = True
 SERVER_ALERT_DNS_INVALID_COUNT = 100
 SUBSCRIPTION_DAYS = 30
 BOT_NEW_YEAR_THEME = "auto"  # auto: Dec 15 through Jan 10, service time. Also on / off.
+HOLIDAY_WIN_TELEGRAM_ENABLED = True  # Private notices to Telegram admins only.
 BOT_WELCOME_TEXT = ""  # optional; {service} is replaced with SERVICE_NAME
 BOT_SUPPORT_PROMPT = ""
 # Публичная ссылка Telegram-сообщества; пустое значение скрывает кнопку в меню бота.

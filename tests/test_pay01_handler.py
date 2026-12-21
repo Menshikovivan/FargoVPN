@@ -180,7 +180,7 @@ class Scenario:
     ("Отменён", "150 ₽", 150, False),
     ("Черновик", "150 ₽", 150, False),
     ("На уточнении", "150 ₽", 150, False),
-    ("", "150 ₽", 150, False),
+    ("", "150 ₽", 150, True),  # default since 5.4.5, exact payee and amount
     ("Выполнено\nСтатус Отказано", "150 ₽", 150, False),
     ("Выполнено", "150 ₸", None, False),
     ("Выполнено", "150 USD", None, False),
@@ -261,9 +261,21 @@ def test_unconfigured_receiver_needs_review(case, monkeypatch):
     assert case.payment()["status"] == "pending" and not case.grants
 
 
-def test_auto_replay_and_family_resubmission_do_not_grant_twice(case):
+def test_strict_no_status_requires_admin(case, monkeypatch):
+    monkeypatch.setattr(case.app.config, "RECEIPT_ALLOW_MISSING_STATUS", False, raising=False)
+    case.submit(receipt(status=""))
+    payment = case.payment()
+    assert not case.grants and payment["status"] == "pending"
+    assert payment["ocr_status"] == "manual" and not payment["auto_approved"]
+    assert payment["processed_by"] is None
+    assert payment["receipt_amount"] == payment["expected_amount"] == 150
+    assert "ждёт проверки" in case.reply and f"approve_{OWNER}_1" in case.actions
+
+
+@pytest.mark.parametrize("status", ["Выполнено", ""], ids=["with-status", "no-status"])
+def test_auto_replay_and_family_resubmission_do_not_grant_twice(case, status):
     case.db.execute("INSERT INTO telegram_profile_links VALUES (?,?)", (MEMBER, OWNER))
-    original = receipt(amount="300 ₽")
+    original = receipt(status=status, amount="300 ₽")
     case.submit(original, payer=MEMBER)
     assert case.payment()["auto_approved"] == 1
     assert case.payment()["payer_tg_id"] == MEMBER

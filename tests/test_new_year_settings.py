@@ -145,6 +145,21 @@ response = client.post("/settings", data=form)
 assert response.status_code == 303 and "BOT_HOLIDAY_ATTEMPTS" not in saved[-1]
 assert config.BOT_HOLIDAY_ATTEMPTS == 2
 
+# Only the current form may switch off Telegram notices. Web Push stays independent.
+page = check_page("off")
+assert 'id="push-holiday-win"' in page and 'name="holiday_win_telegram_present"' in page
+assert 'id="holiday-win-telegram" checked' in page
+for enabled in (False, True):
+    values = {**form, "holiday_win_telegram_present": "1"}
+    if enabled:
+        values["holiday_win_telegram"] = "1"
+    response = client.post("/settings", data=values)
+    assert response.status_code == 303 and saved[-1]["HOLIDAY_WIN_TELEGRAM_ENABLED"] is enabled
+    assert ('id="holiday-win-telegram" checked' in check_page("off")) is enabled
+    response = client.post("/settings", data=form)
+    assert response.status_code == 303 and "HOLIDAY_WIN_TELEGRAM_ENABLED" not in saved[-1]
+    assert config.HOLIDAY_WIN_TELEGRAM_ENABLED is enabled
+
 # The separate connection save, monitoring and user card must keep their authorization boundaries.
 from services import monitor_history, car_memes
 monitor_history.history = lambda hours: dict(hours=hours, speed=[], disk=[])

@@ -32,3 +32,43 @@ def test_service_worker_never_cache_firsts_api_or_json_responses():
     assert fetch_block.index("const cached = await cache.match(request)") > api_branch
     assert "caches.match(request)" not in fetch_block
     assert "const cache = await caches.open(CACHE)" in fetch_block
+
+
+def test_wins_open_only_the_same_origin_game_log(tmp_path):
+    import shutil
+    import subprocess
+
+    import pytest
+    node = shutil.which("node")
+    if not node:
+        pytest.skip("Node.js is not installed")
+    worker = (ROOT / "service-worker.js").read_text(encoding="utf-8")
+    (tmp_path / "worker.js").write_text(worker.replace("__FARGOVPN_BASE__", "/app/"), encoding="utf-8")
+    script = r"""
+const assert = require("node:assert/strict");
+const handlers = {};
+let shown, opened;
+global.self = {
+  location: new URL("https://fargo.test/app/service-worker.js"),
+  addEventListener(name, fn) { handlers[name] = fn; },
+  registration: { async showNotification(title, opts) { shown = opts; } },
+  clients: { async matchAll() { return []; }, async openWindow(path) { opened = path; } }
+};
+require("./worker.js");
+async function run(tag, target) {
+  let finished;
+  const waitUntil = pending => { finished = pending; };
+  handlers.push({data: {json: () => ({tag, url:"https://other.invalid/example"})}, waitUntil});
+  await finished;
+  assert.equal(shown.tag, tag);
+  handlers.notificationclick({notification: {...shown, close() {}}, waitUntil});
+  await finished;
+  assert.equal(opened, "https://fargo.test/app/" + target);
+}
+(async () => {
+  await run("holiday-win-112233445566aabb", "logs/holiday");
+  await run("holiday-win-112233445566aabb/bad", "");
+  await run("payment-review", "payments");
+})().catch(err => {console.error(err); process.exitCode = 1;});
+"""
+    subprocess.run([node, "-e", script], cwd=tmp_path, check=True, timeout=15)

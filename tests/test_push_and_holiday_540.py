@@ -78,6 +78,23 @@ def test_invalid_preferences(data):
         prefs.validate(data)
 
 
+def test_legacy_push_choices_and_distinct_holiday_notices(sender):
+    push, sent, db = sender
+    before = {key: False for key in prefs.DEFAULTS if key != "holiday-win"}
+    before["private"] = True
+    with sqlite3.connect(db) as conn:
+        conn.execute("INSERT INTO panel_push_preferences VALUES (?, ?)", ("operator", json.dumps(before)))
+    assert push.preferences(db, "operator") == {**before, "holiday-win": True}
+    for text in ("Player wins a day", "Another VIP winner"):
+        push.publish_event("holiday-win", text)
+    assert len(sent) == 2 and all(target == "a" for target, _ in sent)
+    assert len({msg["tag"] for _, msg in sent}) == 2
+    for _, msg in sent:
+        assert msg["tag"].startswith("holiday-win-")
+        assert msg["body"] == prefs.EVENTS["holiday-win"][3]
+        assert msg["url"] == "/panel/logs/holiday"
+
+
 def test_failed_provider_does_not_log_secrets(sender):
     push, _, db = sender
     push._send_push = lambda *a: (False, 503, "sensitive endpoint")

@@ -9,7 +9,7 @@ import secrets
 import config
 import db
 from holiday_calendar import greeting
-from services import holiday_limit, holiday_reward, subscriptions
+from services import holiday_limit, holiday_notifications, holiday_reward, subscriptions
 from time_utils import now_local
 
 log = logging.getLogger(__name__)
@@ -115,15 +115,18 @@ def _settle(row, db_path):
         target = holiday_reward.grant_day_sync(row["owner_id"], plan, save_plan, db_path)
         with db.connect(db_path) as conn:
             updated = conn.execute(
-                """UPDATE holiday_plays SET state='won',expiry_time=?
+                """UPDATE holiday_plays SET state='won',expiry_time=?,win_notice=?
                      WHERE player_id=? AND play_date=? AND attempt_no=? AND owner_id=? AND profile_hash=?
                      AND state='pending' AND plan IS NOT NULL""",
-                (target, *key),
+                (target, holiday_notifications.BOTH, *key),
             )
-            return updated.rowcount == 1
+            won = updated.rowcount == 1
     except Exception as error:
         log.warning("Новогодний бонус ожидает сверки (%s)", type(error).__name__)
         return False
+    if won:
+        holiday_notifications.wake()
+    return won
 
 
 def _settle_queue(identity, db_path, *, verify_only=False):
@@ -223,10 +226,11 @@ def play(player_id: int, guess: int, expected_day: str, db_path=None, *,
                 drawn = secrets.randbelow(9) + 1
                 created = conn.execute(
                     """INSERT INTO holiday_plays
-                         (player_id,play_date,attempt_no,message_id,owner_id,guess,drawn,state,profile_hash)
-                       VALUES(?,?,?,?,?,?,?,?,?) ON CONFLICT DO NOTHING""",
+                         (player_id,play_date,attempt_no,message_id,owner_id,guess,drawn,state,profile_hash,win_notice)
+                       VALUES(?,?,?,?,?,?,?,?,?,?) ON CONFLICT DO NOTHING""",
                     (player_id, expected_day, attempt, message_id, owner_id, guess, drawn,
-                     "vip" if mode == "vip" else ("pending" if guess == drawn else "lost"), fingerprint),
+                     "vip" if mode == "vip" else ("pending" if guess == drawn else "lost"), fingerprint,
+                     holiday_notifications.BOTH if mode == "vip" and guess == drawn else 0),
                 )
                 repeat = created.rowcount != 1
                 row = _turn(conn, player_id, expected_day, attempt)
@@ -235,6 +239,8 @@ def play(player_id: int, guess: int, expected_day: str, db_path=None, *,
                 return {"status": "ineligible"}
             if row["play_date"] != expected_day:
                 return {"status": "stale"}
+        if not repeat and row["state"] == "vip" and row["win_notice"]:
+            holiday_notifications.wake()
         if row["state"] == "pending":
             _settle_queue(profile, db_path)
             with db.connect(db_path) as conn:

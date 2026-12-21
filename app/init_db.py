@@ -218,6 +218,7 @@ CREATE TABLE IF NOT EXISTS holiday_plays (
     created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
     attempt_no SMALLINT NOT NULL DEFAULT 1 CHECK (attempt_no BETWEEN 1 AND 9),
     message_id BIGINT CHECK (message_id > 0),
+    win_notice SMALLINT NOT NULL DEFAULT 0 CHECK (win_notice BETWEEN 0 AND 3),
     PRIMARY KEY (player_id, play_date, attempt_no),
     CONSTRAINT uq_holiday_player_message UNIQUE (player_id, message_id),
     CHECK ((guess = drawn AND state IN ('pending','won')) OR (guess <> drawn AND state = 'lost')
@@ -488,7 +489,8 @@ def _migrate_holiday_plays(conn) -> None:
     conn.execute("""
         ALTER TABLE holiday_plays
           ADD COLUMN IF NOT EXISTS attempt_no SMALLINT NOT NULL DEFAULT 1 CHECK (attempt_no BETWEEN 1 AND 9),
-          ADD COLUMN IF NOT EXISTS message_id BIGINT CHECK (message_id > 0)
+          ADD COLUMN IF NOT EXISTS message_id BIGINT CHECK (message_id > 0),
+          ADD COLUMN IF NOT EXISTS win_notice SMALLINT NOT NULL DEFAULT 0 CHECK (win_notice BETWEEN 0 AND 3)
     """)
     pk = conn.execute("""
         SELECT c.conname, string_agg(a.attname, ',' ORDER BY k.pos)
@@ -506,6 +508,9 @@ def _migrate_holiday_plays(conn) -> None:
         raise RuntimeError("Неожиданный первичный ключ истории игры")
     conn.execute("CREATE UNIQUE INDEX IF NOT EXISTS uq_holiday_player_message "
                  "ON holiday_plays(player_id,message_id)")
+    # Only new wins enter the queue. Existing draws stay silent on upgrade.
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_holiday_win_notice "
+                 "ON holiday_plays(play_date,created_at,player_id,attempt_no) WHERE win_notice > 0")
 
 
 def migrate() -> None:

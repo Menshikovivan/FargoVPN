@@ -69,8 +69,12 @@ self.addEventListener('notificationclick', event => {
       ['payment-review', 'payments'], ['payment-approved', 'payments'],
       ['payment-declined', 'payments'], ['broadcast-complete', 'broadcast'],
       ['backup-ok', 'backups'], ['backup-error', 'backups'],
+      ['holiday-win', 'logs/holiday'],
       ['fargovpn-panel-test', 'settings?tab=notifications#notifications']
     ]);
+    if (/^holiday-win-[a-f0-9]{16}$/.test(event.notification.tag)) {
+      destinations.set(event.notification.tag, 'logs/holiday');
+    }
     const target = appPrefix + (destinations.get(event.notification.tag) || '');
     const clients = await self.clients.matchAll({ type: 'window', includeUncontrolled: true });
     for (const client of clients) {
