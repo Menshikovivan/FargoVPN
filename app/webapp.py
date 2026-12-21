@@ -5471,11 +5471,23 @@ def receipt(request: Request, payment_id: int):
         ("Сумма не ниже порога", bool(details.get("amount_match")), bool(filters.get("amount", True))),
         ("Свежая дата", bool(details.get("date_match")), bool(filters.get("date", True))),
     ]
+    basis = details.get("missing_status_basis")
+    if basis in ("name", "phone", "masked"):
+        proof = {"phone": "Совпадает полный телефон", "name": "Совпадает имя",
+                 "masked": "Совпадают инициалы и видимые цифры телефона"}[basis]
+        checks[:3] = [(f"{proof} получателя", True, True),
+                      ("Сумма не ниже тарифа", True, True)]
+        if row["ocr_status"] == "passed":
+            status = "Мягкая проверка"
+    elif "status_match" in details and filters.get("status", True):
+        checks.append(("Успешный статус перевода", bool(details["status_match"]), True))
     checks_html = "".join(
         f'<div class="check-row"><span class="badge {"good" if (not enabled or ok) else "bad"}">{"○" if not enabled else ("✓" if ok else "✗")}</span><span>{html.escape(label)}{" (фильтр выключен)" if not enabled else ""}</span></div>'
         for label, ok, enabled in checks
     )
     duplicate = details.get("duplicate_payment_id")
+    if basis in ("name", "phone"):
+        checks_html += '<p class="muted">Статуса банка нет. Бот проверил сумму и получателя по мягкому правилу.</p>'
     duplicate_html = f'<div class="notice">Этот чек уже использовался или совпал с платежом #{int(duplicate)}.</div>' if duplicate else ""
     reasons = details.get("reasons") or []
     reasons_html = "" if not reasons else '<p class="muted">Причины ручной проверки: ' + html.escape("; ".join(map(str, reasons))) + '</p>'
@@ -6681,7 +6693,10 @@ def settings(request: Request):
             <div class="check-row"><label><input type="checkbox" name="receipt_filter_phone" value="1" {_config_checked('RECEIPT_FILTER_PHONE', False)}> Проверять телефон</label></div>
             <div class="check-row"><label><input type="checkbox" name="receipt_filter_amount" value="1" {_config_checked('RECEIPT_FILTER_AMOUNT', True)}> Проверять сумму</label></div>
             <div class="check-row"><label><input type="checkbox" name="receipt_filter_date" value="1" {_config_checked('RECEIPT_FILTER_DATE', False)}> Проверять дату</label></div>
-            <div class="check-row"><label><input type="checkbox" name="receipt_filter_status" value="1" {_config_checked('RECEIPT_FILTER_STATUS', True)}> Блокировать отменённые / ошибочные чеки</label></div>
+            <div class="check-row"><label><input type="checkbox" name="receipt_filter_status" value="1" {_config_checked('RECEIPT_FILTER_STATUS', True)}> Проверять статус перевода</label></div>
+            <input type="hidden" name="receipt_missing_status_present" value="1">
+            <div class="check-row"><label><input type="checkbox" name="receipt_allow_missing_status" value="1" {_config_checked('RECEIPT_ALLOW_MISSING_STATUS', True)} aria-describedby="receipt-missing-help"> Мягкая проверка чеков без статуса</label></div>
+            <p class="muted" id="receipt-missing-help">Для всех клиентов. Без статуса нужны сумма в рублях не ниже цены тарифа и имя или полный телефон получателя. Если разрешены скрытые телефоны, для двухколоночных квитанций в RUR подойдут совпавшие инициалы и семь видимых цифр номера при свежей дате (не более суток). Эта проверка менее надёжна. По снимку нельзя подтвердить поступление денег. Для строгой проверки оставьте фильтр статуса включённым и отключите мягкий режим.</p>
             <div class="check-row"><label><input type="checkbox" name="receipt_filter_duplicate" value="1" {_config_checked('RECEIPT_FILTER_DUPLICATE', True)}> Блокировать дубликаты</label></div>
           </div>
           <div>
@@ -7081,6 +7096,8 @@ def _save_settings(request: Request, form):
         "RECEIPT_FILTER_AMOUNT": checked("receipt_filter_amount"),
         "RECEIPT_FILTER_DATE": checked("receipt_filter_date"),
         "RECEIPT_FILTER_STATUS": checked("receipt_filter_status"),
+        **({"RECEIPT_ALLOW_MISSING_STATUS": checked("receipt_allow_missing_status")}
+           if checked("receipt_missing_status_present") else {}),
         "RECEIPT_FILTER_DUPLICATE": checked("receipt_filter_duplicate"),
         "RECEIPT_RECEIVER_ALIASES": aliases,
         "RECEIPT_MIN_AMOUNT": _form_float(form, "receipt_min_amount", 150.0, 0, 10_000_000, "Минимальная сумма"),

@@ -2342,6 +2342,7 @@ def receipt_ocr_options(minimum_amount: float | None = None) -> dict:
         "check_amount": bool(getattr(config, "RECEIPT_FILTER_AMOUNT", True)),
         "check_date": bool(getattr(config, "RECEIPT_FILTER_DATE", False)),
         "check_status": bool(getattr(config, "RECEIPT_FILTER_STATUS", True)),
+        "allow_missing_status": getattr(config, "RECEIPT_ALLOW_MISSING_STATUS", True) is True,
         "check_duplicate": bool(getattr(config, "RECEIPT_FILTER_DUPLICATE", True)),
     }
 

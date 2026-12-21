@@ -75,6 +75,11 @@ RECEIPT_FILTER_PHONE = False
 RECEIPT_FILTER_AMOUNT = True
 RECEIPT_FILTER_DATE = False
 RECEIPT_FILTER_STATUS = True
+# Missing status only. Requires a sufficient RUB amount and the recipient's
+# name or full phone number. When masked phones are enabled, a fresh RUR slip
+# can also qualify with matching initials and seven visible phone digits.
+# Does not verify bank settlement.
+RECEIPT_ALLOW_MISSING_STATUS = True
 RECEIPT_FILTER_DUPLICATE = True
 RECEIPT_SUBMIT_LIMIT = 5
 RECEIPT_SUBMIT_WINDOW_SECONDS = 3600

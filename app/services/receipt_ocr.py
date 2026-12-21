@@ -98,6 +98,8 @@ class ReceiptAnalysis:
     check_duplicate: bool = True
     reasons: tuple[str, ...] = ()
     error: str = ""
+    status_match: bool | None = None
+    missing_status_basis: str = ""
 
     @property
     def receipt_date_text(self) -> str:
@@ -116,6 +118,8 @@ class ReceiptAnalysis:
             "amount_match": self.amount_match,
             "date_match": self.date_match,
             "explicit_failure": self.explicit_failure,
+            "missing_status_basis": self.missing_status_basis,
+            "status_match": self.status_match,
             "phone_evidence": self.phone_evidence,
             "name_evidence": self.name_evidence,
             "duplicate_payment_id": self.duplicate_payment_id,
@@ -145,9 +149,15 @@ class ReceiptAnalysis:
              else "Не удалось определить сумму в рублях") + (" (фильтр выкл.)" if not self.check_amount else ""),
             f"{mark(self.check_date, self.date_match)} Дата: {date}" + (" (фильтр выкл.)" if not self.check_date else ""),
         ]
-        if self.check_status:
+        if self.missing_status_basis:
+            proof = {"phone": "Совпадает полный телефон", "name": "Совпадает имя",
+                     "masked": "Совпадают инициалы и видимые цифры телефона"}[self.missing_status_basis]
+            rows[:3] = [f"✓ {proof} получателя", "✓ Сумма по тарифу или выше"]
+            rows.append("○ Нет статуса банка · мягкая проверка")
+        elif self.check_status:
+            success = self.status_match if self.status_match is not None else _successful_status(self.text)
             rows.append("✗ Платёж не завершён или отклонён" if self.explicit_failure else
-                        "✓ Успешный статус на чеке" if _successful_status(self.text) else "✗ Неясный статус на чеке")
+                        "✓ Успешный статус на чеке" if success else "✗ Неясный статус на чеке")
         else:
             rows.append("○ Фильтр статуса отключён")
         if self.check_duplicate:
@@ -235,19 +245,28 @@ def _edit_distance_at_most_one(left: str, right: str) -> bool:
     return differences + (i < len(left) or j < len(right)) <= 1
 
 
-def match_receiver_name(text: str, receiver: str, aliases: str | Iterable[str] | None = None) -> tuple[bool, str]:
+def match_receiver_name(
+    text: str, receiver: str, aliases: str | Iterable[str] | None = None, *, legacy: bool = False,
+) -> tuple[bool, str]:
     # OCR may put the value on the next line, or both parties on the same line.
     # An explicitly named recipient takes precedence over any unrelated mention.
     lines = [_word_text(line) for line in text.splitlines() if line.strip()]
+    if not legacy:
+        if _MASKED_RUR.search(text):
+            return False, ""
+        lines = [re.sub(r"\bф и о (?=получателя|отправителя)", "фио ", line) for line in lines]
     candidates: list[str] = []
     sender_present = False
     for i, line in enumerate(lines):
         sender_present |= bool(_SENDER.search(line))
         for label in _PAYEE.finditer(line):
             # A bare surname/alias can itself end in "Получатель".
-            if label.start() and not line[label.end():].strip() and not _SENDER.search(line):
+            if (label.start() and not line[label.end():].strip() and not _SENDER.search(line)
+                    and (legacy or label.group() == "получатель")):
                 continue
             value = line[label.end():].strip()
+            if not legacy and label.group().endswith("получателя") and value == "перевода":
+                value = ""
             if not value and i + 1 < len(lines):
                 value = lines[i + 1]
             value = _FIELD_BREAK.split(value, maxsplit=1)[0].strip()
@@ -347,8 +366,21 @@ _LABELLED_MONEY = re.compile(r"[\s:₽=+\-−–—]*" + _MONEY + r"(?!\s+\d)")
 _AMOUNT_SPLIT = re.compile(rf"(?={_TOTAL.pattern}|{_EXTRA.pattern}|{_TRANSFER.pattern})")
 
 
-def extract_amount(text: str) -> float | None:
+# Two adjacent columns. Do not treat a masked surname and initials as identity.
+_MASKED_RUR = re.compile(
+    r"^[ \t]*сумма[ \t]+перевода\s+получатель[ \t]*\r?\n[ \t]*"
+    r"(?P<rub>\d{1,3}(?:[ \u00a0\u202f]\d{3})+|\d+)(?P<frac>[.,]\d{1,2})?[ \t]+rur\s+"
+    r"[а-яё][*•]{2,}[а-яё][ \t]+[а-яё]\.[ \t]*[а-яё]\.?[ \t]*\r?$", re.I | re.M,
+)
+_FOREIGN_CURRENCY = re.compile(r"[$€¥£₸₴]|\b(?:usd|eur|gbp|kzt|byn|uah|cny|gel|amd|try|chf|aed)\b", re.I)
+
+
+def extract_amount(text: str, *, legacy: bool = False) -> float | None:
     """Prefer the actual transfer over the payer's total including fees."""
+    if not legacy:
+        if _FOREIGN_CURRENCY.search(text):
+            return None
+        text = _MASKED_RUR.sub(r"Сумма перевода \g<rub>\g<frac> ₽", text)
     transfers: set[float] = set()
     totals: set[float] = set()
     standalone: set[float] = set()
@@ -517,7 +549,10 @@ class _NoReceiptText(RuntimeError):
     """OCR completed without reading any characters."""
 
 
-def recognize_text(content: bytes, languages: str = "rus+eng", timeout_seconds: int = 20) -> str:
+def recognize_text(
+    content: bytes, languages: str = "rus+eng", timeout_seconds: int = 20,
+    layouts: list[str] | None = None,
+) -> str:
     if not content:
         raise ValueError("Пустой файл чека")
     if len(content) > 20 * 1024 * 1024:
@@ -562,6 +597,10 @@ def recognize_text(content: bytes, languages: str = "rus+eng", timeout_seconds: 
         if last_error is not None:
             raise RuntimeError(str(last_error)) from last_error
         raise _NoReceiptText("OCR не нашёл текст")
+    # Keep the original reading order for field validation. The merged text
+    # below is also the fingerprint for older receipts and must stay stable.
+    if layouts is not None:
+        layouts.extend(texts)
     unique_lines: list[str] = []
     seen: set[str] = set()
     for block in texts:
@@ -597,6 +636,107 @@ def _read_light_text(content: bytes, languages: str, timeout_seconds: int) -> st
                                        timeout=max(5, min(int(timeout_seconds), 20))).strip()
 
 
+_BROKEN_TOTAL = re.compile(r"итого\s*[:=]?\s*\d(?:[.,]\d){2,}[.,]?\s*" + _RUBLE)
+_DOTTED_TOTAL_VALUE = re.compile(r"(\d+)\.\s+" + _RUBLE)
+_REFERENCE = re.compile(
+    r"\b(?:(?:номер|идентификатор|id)\s+(операции|перевода|платежа|транзакции|квитанции)\s*[:№#-]?\s*"
+    r"|(квитанция|операция|перевод|платеж|транзакция)\s*[№#]\s*)([a-z0-9-]+)\b", re.I,
+)
+_RECIPIENT_NUMBER = re.compile(
+    r"\b(?:телефон|номер телефона)\s+получателя\s*[:\-]?\s*\+?([78](?:[ ().-]*\d){10})(?!\d)", re.I,
+)
+
+
+def _layout_conflict(
+    layouts: list[str], *, check_amount: bool, check_date: bool, check_phone: bool,
+    phone: str, timezone_name: str, now: datetime | None,
+) -> bool:
+    """Keep adverse evidence even if it is absent from the accepted reading."""
+    references = {}
+    dates = set()
+    amounts = set()
+    for raw in layouts:
+        for label, kind, value in _REFERENCE.findall(raw.lower().replace("ё", "е")):
+            key = (label or kind).rstrip("ияа")
+            if references.setdefault(key, value) != value:
+                return True
+        if check_amount:
+            if _FOREIGN_CURRENCY.search(raw):
+                return True
+            amount = extract_amount(raw)
+            if amount is not None:
+                amounts.add(amount)
+        if check_date:
+            date = extract_receipt_datetime(raw, timezone_name, now=now)
+            if date:
+                dates.add(date)
+        if check_phone:
+            for number in _RECIPIENT_NUMBER.findall(raw):
+                if not match_recipient_phone(number, phone, allow_masked=False)[0]:
+                    return True
+    return len(dates) > 1 or len(amounts) > 1
+
+
+def _agreed_layout(layouts: list[str], receiver: str, aliases: str | Iterable[str] | None) -> str | None:
+    """Recover a complete reading, never a payment assembled from different passes."""
+    if len(layouts) < 2:
+        return None
+    amounts: set[float] = set()
+    totals: set[float] = set()
+    damaged = False
+    chosen = None
+    for raw in layouts:
+        lines = list(filter(None, map(_normalize_space, raw.splitlines())))
+        if _UNSETTLED.search(" ".join(lines)):
+            return None
+        # A dotted OCR artifact in the redundant total can only be set aside
+        # if this pass has an explicit transfer and another confirms its total.
+        indices = [i for i, line in enumerate(lines) if re.match(r"итого\b", line)]
+        if len(indices) > 1:
+            return None
+        if indices:
+            i = indices[0]
+            separate = lines[i] == "итого" and i + 1 < len(lines)
+            dotted = _DOTTED_TOTAL_VALUE.fullmatch(lines[i + 1]) if separate else None
+            if dotted or _BROKEN_TOTAL.fullmatch(lines[i]):
+                if not any(_TRANSFER.match(line) for line in lines):
+                    return None
+                damaged = True
+                if dotted:
+                    # The number is legible; a lower or conflicting total is a veto.
+                    amounts.add(float(dotted[1]))
+                del lines[i:i + (2 if dotted else 1)]
+            else:
+                field = lines[i] + " " + lines[i + 1] if separate else lines[i]
+                total = extract_amount(field)
+                if total is None:
+                    return None
+                totals.add(total)
+        ordered = "\n".join(lines)
+        amount = extract_amount(ordered)
+        if amount is None:
+            return None
+        amounts.add(amount)
+        if not match_receiver_name(ordered, receiver, aliases)[0]:
+            return None
+        if _successful_status(ordered):
+            chosen = chosen or ordered
+            continue
+        # Sparse OCR sometimes reads the right column before the left.
+        # This can corroborate an independent success, never establish it.
+        markers = [i for i, line in enumerate(lines) if _STATUS_FIELD.match(line)]
+        if len(markers) != 1:
+            return None
+        idx = markers[0]
+        if (not 0 < idx < len(lines) - 1 or lines[idx] != "статус"
+                or not _SUCCESS.fullmatch(lines[idx - 1]) or not _TRANSFER.match(lines[idx + 1])
+                or not _successful_status("\n".join(lines[:idx] + lines[idx + 1:]))):
+            return None
+    if len(amounts) != 1 or len(totals) > 1 or (damaged and amounts != totals):
+        return None
+    return chosen
+
+
 def analyze_receipt(
     content: bytes,
     receiver: str,
@@ -615,47 +755,81 @@ def analyze_receipt(
     check_status: bool = True,
     now: datetime | None = None,
     ocr_text: str | None = None,
+    allow_missing_status: bool = False,
 ) -> ReceiptAnalysis:
+    check_status = check_status or allow_missing_status
+    if aliases is not None and not isinstance(aliases, str):
+        aliases = tuple(aliases)
     file_hash = hashlib.sha256(content).hexdigest()
     phash = perceptual_hash(content)
     text = ""
     error = ""
+    layouts: list[str] = []
     try:
-        text = ocr_text if ocr_text is not None else recognize_text(content, languages, timeout_seconds)
+        text = ocr_text if ocr_text is not None else recognize_text(content, languages, timeout_seconds, layouts)
     except _NoReceiptText:
         pass
     except Exception as exc:
         error = str(exc)[:500]
+    if text and not layouts:
+        layouts.append(text)
+
+    # A two-column receipt has no unmasked name to recover with the pale-text
+    # filter. Only stop after BOTH primary scans have the complete bank row.
+    # Keep the original text for duplicate detection, even when removing noise.
+    masked_candidate = (allow_missing_status and allow_masked_phone and not _successful_status(text)
+                        and any(re.search(r"\brur\b", raw, re.I) for raw in layouts))
+    masked_value = None
+    if masked_candidate and (len(layouts) == 2 or ocr_text is not None):
+        from services.receipt_relaxed import masked_amount, trim_screen_noise
+        layouts = [trim_screen_noise(raw) for raw in layouts]
+        masked_value = masked_amount(
+            layouts, _split_aliases(receiver, aliases), _phone_digits(phone),
+            extract_amount=extract_amount, successful_status=_successful_status, failure=_UNSETTLED,
+        )
 
     # A second OCR pass may recover a field, but must never override a known
     # underpayment, conflicting amount or cancellation from the first pass.
     if ocr_text is None and not error:
         aliases = aliases if isinstance(aliases, (str, type(None))) else tuple(aliases)
-        primary_amount = extract_amount(text)
+        # Preserve the old conditions for including the third pass in the
+        # duplicate-detection text, even when newer parsers can recover a field.
+        primary_amount = extract_amount(text, legacy=True)
         missing_amount = check_amount and primary_amount is None
-        missing_name = check_name and not match_receiver_name(text, receiver, aliases)[0]
+        missing_name = check_name and not match_receiver_name(text, receiver, aliases, legacy=True)[0]
         known_underpayment = check_amount and primary_amount is not None and primary_amount < float(minimum_amount)
         cancelled = check_status and bool(_UNSETTLED.search(_normalize_space(text)))
-        if (missing_amount or missing_name) and not known_underpayment and not cancelled:
+        if (missing_amount or missing_name) and not known_underpayment and not cancelled and masked_value is None:
             try:
                 light_text = _read_light_text(content, languages, timeout_seconds)
             except Exception:
                 logger.warning("Дополнительный проход OCR для светлого текста недоступен")
             else:
-                light_amount = extract_amount(light_text)
+                if light_text:
+                    layouts.append(light_text)
+                light_amount = extract_amount(light_text, legacy=True)
                 agrees = primary_amount is None or light_amount == primary_amount
                 if (light_text and agrees and (not check_amount or light_amount is not None)
-                        and (not check_name or match_receiver_name(light_text, receiver, aliases)[0])):
+                        and (not check_name or match_receiver_name(light_text, receiver, aliases, legacy=True)[0])):
                     text = "\n".join(filter(None, (text, light_text)))
         if not text:
             error = "OCR не нашёл текст"
 
     normalized_text = _normalize_space(text)
     text_hash = hashlib.sha256(normalized_text.encode("utf-8")).hexdigest() if normalized_text else ""
-    name_match, name_evidence = match_receiver_name(text, receiver, aliases)
-    phone_match, phone_evidence = match_recipient_phone(text, phone, allow_masked_phone)
-    amount = extract_amount(text)
-    receipt_datetime = extract_receipt_datetime(text, timezone_name, now=now) if text else None
+    recovered = None
+    if len(layouts) >= 2 and (extract_amount(text) is None or not _successful_status(text)):
+        recovered = _agreed_layout(layouts, receiver, aliases)
+    reading = recovered or text
+    conflict = _layout_conflict(
+        layouts, check_amount=check_amount or allow_missing_status,
+        check_date=check_date or masked_candidate, check_phone=check_phone or masked_candidate,
+        phone=phone, timezone_name=timezone_name, now=now,
+    )
+    name_match, name_evidence = match_receiver_name(reading, receiver, aliases)
+    phone_match, phone_evidence = match_recipient_phone(reading, phone, allow_masked_phone)
+    amount = extract_amount(reading)
+    receipt_datetime = extract_receipt_datetime(reading, timezone_name, now=now) if reading else None
     zone = _timezone(timezone_name)
     reference = now.astimezone(zone) if now and now.tzinfo else (now.replace(tzinfo=zone) if now else datetime.now(zone))
     if receipt_datetime:
@@ -664,13 +838,36 @@ def analyze_receipt(
     else:
         date_match = False
     amount_match = amount is not None and amount >= float(minimum_amount)
-    explicit_failure = bool(_UNSETTLED.search(normalized_text))
-    status_ok = not explicit_failure and _successful_status(text)
+    all_readings = _normalize_space("\n".join(layouts))
+    explicit_failure = bool(_UNSETTLED.search(all_readings) or re.search(r"\bне подтвержден[аоы]?\b", all_readings))
+    status_ok = not explicit_failure and _successful_status(reading)
+    if status_ok and not recovered:
+        # A repeated success inside one scan can disappear during line deduplication.
+        for raw in layouts:
+            markers = any(_STATUS_FIELD.match(line) or _SUCCESS.fullmatch(line)
+                          for line in map(_normalize_space, raw.splitlines()))
+            if markers and not _successful_status(raw):
+                status_ok = False
+                break
 
+    basis = ""
+    if (masked_candidate and not error and not conflict and not explicit_failure
+            and date_match and age <= timedelta(hours=24)):
+        value = masked_value
+        if value is not None and value > 0 and value >= float(minimum_amount) and amount in (None, value):
+            amount, amount_match, check_date, basis = value, True, True, "masked"
+    elif (allow_missing_status and not status_ok and not explicit_failure and not masked_candidate
+            and amount_match and amount > 0 and not conflict and not error
+            and (not check_date or date_match)):
+        from services.receipt_relaxed import missing_status_basis
+        basis = missing_status_basis(
+            layouts, _split_aliases(receiver, aliases), _phone_digits(phone), amount,
+            extract_amount=extract_amount, successful_status=_successful_status, failure=_UNSETTLED,
+        )
     reasons: list[str] = []
     enabled_checks = [
-        (bool(check_name), name_match, "не найдено имя получателя"),
-        (bool(check_phone), phone_match, "не найден номер получателя"),
+        (bool(check_name) and not basis, name_match, "не найдено имя получателя"),
+        (bool(check_phone) and not basis, phone_match, "не найден номер получателя"),
         (bool(check_amount), amount_match, "не удалось прочитать сумму" if amount is None
          else f"сумма должна быть не меньше {float(minimum_amount):g} ₽"),
         (bool(check_date), date_match, f"дата должна быть не старше {int(max_age_hours)} ч"),
@@ -680,18 +877,21 @@ def analyze_receipt(
             reasons.append(reason)
     if check_status and explicit_failure:
         reasons.append("платёж не завершён, отменён или отклонён")
-    elif check_status and not status_ok:
+    elif check_status and not status_ok and not basis:
         reasons.append("нет однозначного статуса успешного перевода")
     if check_amount and amount is None:
         reasons.append("сверьте сумму и валюту перевода в рублях")
     if error:
         reasons.append("OCR не смог надёжно прочитать изображение")
+    if conflict:
+        reasons.append("расходятся реквизиты или данные перевода, нужна сверка")
 
     passed = (
         bool(text)
         and not error
+        and not conflict
         and all((not enabled) or matched for enabled, matched, _reason in enabled_checks)
-        and (not check_status or status_ok)
+        and (not check_status or status_ok or bool(basis))
     )
     return ReceiptAnalysis(
         passed=passed,
@@ -714,6 +914,8 @@ def analyze_receipt(
         check_amount=bool(check_amount),
         check_date=bool(check_date),
         check_status=bool(check_status),
+        status_match=status_ok,
+        missing_status_basis=basis,
         reasons=tuple(reasons),
         error=error,
     )
@@ -862,5 +1064,5 @@ def analyze_payment_receipt(
     **kwargs: Any,
 ) -> ReceiptAnalysis:
     analysis = analyze_receipt(content, **kwargs)
-    analysis = replace(analysis, check_duplicate=bool(check_duplicate))
+    analysis = replace(analysis, check_duplicate=bool(check_duplicate or analysis.missing_status_basis))
     return save_analysis(db_path, payment_id, analysis)
