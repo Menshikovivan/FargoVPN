@@ -8,10 +8,52 @@ from __future__ import annotations
 import base64
 import hashlib
 import json
-from typing import Any
+from collections.abc import Callable, Mapping
+from typing import Any, ContextManager
 from urllib.parse import urlsplit
 
 import config
+
+
+def revoke_all_passkeys(connection: Any) -> int:
+    """Revoke this single-account panel's keys, including prior login names."""
+    count = connection.execute("DELETE FROM webauthn_credentials").rowcount
+    connection.execute(
+        "INSERT INTO audit_log(actor,action,details) VALUES(?,?,?)",
+        ("security", "passkeys_revoked", str(count)),
+    )
+    return count
+
+
+def save_with_passkey_revocation(
+    form: Mapping[str, Any],
+    save: Callable[[], None],
+    database: Callable[[], ContextManager[Any]],
+) -> int | None:
+    """Called only for a validated password change. Old forms default to revocation."""
+    if form.get("revoke_passkeys_present") == "1" and "revoke_passkeys" not in form:
+        save()
+        return None
+    with database() as connection:
+        # A concurrent registration must either finish before deletion or
+        # recheck its session against the changed credentials after this lock.
+        connection.execute("LOCK TABLE webauthn_credentials IN SHARE ROW EXCLUSIVE MODE")
+        count = revoke_all_passkeys(connection)
+        save()
+    return count
+
+
+def confirm_authentication(
+    connection: Any, credential_id: str, username: str, public_key: str, sign_count: int
+) -> None:
+    """Reject an assertion if its key was revoked during verification."""
+    updated = connection.execute(
+        "UPDATE webauthn_credentials SET sign_count=?,last_used_at=CURRENT_TIMESTAMP "
+        "WHERE credential_id=? AND user_name=? AND public_key=?",
+        (sign_count, credential_id, username, public_key),
+    )
+    if updated.rowcount != 1:
+        raise ValueError("Ключ входа отозван или изменён")
 
 
 def _b64u_encode(value: bytes) -> str:
@@ -83,7 +125,19 @@ def get_webauthn() -> dict[str, Any]:
         )
     except ImportError as error:
         raise RuntimeError("Модуль WebAuthn не установлен; обновите зависимости FargoVPN") from error
-    return locals()
+    return {
+        "base64url_to_bytes": base64url_to_bytes,
+        "generate_authentication_options": generate_authentication_options,
+        "generate_registration_options": generate_registration_options,
+        "options_to_json": options_to_json,
+        "verify_authentication_response": verify_authentication_response,
+        "verify_registration_response": verify_registration_response,
+        "AuthenticatorAttachment": AuthenticatorAttachment,
+        "AuthenticatorSelectionCriteria": AuthenticatorSelectionCriteria,
+        "PublicKeyCredentialDescriptor": PublicKeyCredentialDescriptor,
+        "ResidentKeyRequirement": ResidentKeyRequirement,
+        "UserVerificationRequirement": UserVerificationRequirement,
+    }
 
 
 def stable_user_id(username: str) -> bytes:

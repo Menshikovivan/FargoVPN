@@ -227,7 +227,6 @@ def inspect_archive(path: Path) -> dict[str, Any]:
         raise UpdateError(f"Архив превышает допустимый размер {max_size // (1024 * 1024)} МБ")
 
     version_member: tarfile.TarInfo | None = None
-    version_path = ""
     root_prefix = ""
     install_names: set[str] = set()
     total_unpacked = 0
@@ -251,7 +250,6 @@ def inspect_archive(path: Path) -> dict[str, Any]:
                     candidate_root = candidate_prefix[:-4].rstrip("/") if candidate_is_app_layout else candidate_prefix
                     if version_member is None or len(candidate_root) < len(root_prefix):
                         version_member = member
-                        version_path = name
                         root_prefix = candidate_root
             if version_member is None:
                 raise UpdateError("В архиве не найден VERSION (поддерживаются VERSION и app/VERSION)")
@@ -431,8 +429,8 @@ def _preupdate_version(path: Path) -> str:
                     candidates.append(m.group(1))
             if candidates:
                 return sorted(candidates, key=version_key, reverse=True)[0]
-    except Exception:
-        pass
+    except Exception as error:
+        LOGGER.warning("Не удалось определить версию резервной копии (%s)", type(error).__name__)
     return ""
 
 
@@ -624,8 +622,10 @@ def store_manual_update(
             active_path = str(active_info.get("path") or "") if isinstance(active_info, dict) else ""
             if active_path:
                 protected.add(Path(active_path).resolve(strict=False))
-    except Exception:
-        pass
+    except Exception as error:
+        # Until the active archive is identified, every candidate may be in use.
+        LOGGER.warning("Очистка архивов обновления отложена, активная задача неизвестна (%s)", type(error).__name__)
+        return metadata
     candidates = sorted(
         (
             item for item in root.glob("manual_*.tar.gz")
@@ -637,8 +637,8 @@ def store_manual_update(
     for old in candidates[4:]:
         try:
             old.unlink()
-        except OSError:
-            pass
+        except OSError as error:
+            LOGGER.warning("Не удалось удалить старый архив обновления (%s)", type(error).__name__)
     return metadata
 
 
@@ -1172,8 +1172,8 @@ def github_asset_name(version: str, original_name: str = "") -> str:
     if configured:
         try:
             configured = configured.format(version=version)
-        except Exception:
-            pass
+        except Exception as error:
+            LOGGER.warning("Не удалось подставить версию в имя архива GitHub (%s)", type(error).__name__)
     if configured:
         return Path(configured).name
     return f"VPN_Service_Platform_{version}_FULL.tar.gz"
@@ -2214,8 +2214,10 @@ def write_publish_status(state: str, **details: Any) -> None:
             loaded = json.loads(path.read_text(encoding="utf-8"))
             if isinstance(loaded, dict):
                 previous = loaded
-        except Exception:
-            pass
+        except FileNotFoundError:
+            previous = {}
+        except Exception as error:
+            LOGGER.warning("Не удалось прочитать предыдущий статус публикации (%s)", type(error).__name__)
         progress = details.get("progress", previous.get("progress", 0))
         try:
             progress = max(0, min(100, int(progress)))
@@ -2822,22 +2824,26 @@ def status_path() -> Path:
 
 def write_status(state: str, **details: Any) -> None:
     """Atomically update persistent installation state across web and workers."""
+    from logging import getLogger
+
     path = status_path()
     path.parent.mkdir(parents=True, exist_ok=True)
     lock_path = path.with_name(path.name + ".lock")
     with _STATUS_LOCK, lock_path.open("a+") as lock_handle:
         try:
             os.chmod(lock_path, 0o600)
-        except OSError:
-            pass
+        except OSError as error:
+            getLogger(__name__).warning("Не удалось ограничить права файла блокировки обновления (%s)", type(error).__name__)
         fcntl.flock(lock_handle.fileno(), fcntl.LOCK_EX)
         previous: dict[str, Any] = {}
         try:
             loaded = json.loads(path.read_text(encoding="utf-8"))
             if isinstance(loaded, dict):
                 previous = loaded
-        except Exception:
-            pass
+        except FileNotFoundError:
+            previous = {}
+        except Exception as error:
+            getLogger(__name__).warning("Не удалось прочитать предыдущий статус установки (%s)", type(error).__name__)
 
         previous_job = str(previous.get("job_id") or "")
         incoming_job = str(details.get("job_id") or previous_job)
@@ -3040,7 +3046,6 @@ def start_update_job(
             job_id,
         ]
         launcher = ""
-        launcher_error = ""
         process_id = 0
         try:
             launcher_script = _make_update_launcher(job_id, command)

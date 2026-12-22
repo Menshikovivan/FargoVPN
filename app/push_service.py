@@ -349,7 +349,6 @@ def _send_push(endpoint: str, p256dh: str, auth: str, payload: bytes, urgency: s
         encrypted = _encrypt(sub, payload)
         key = _load(_path())
         audience = _origin(endpoint)
-        subject = _subject()
         token = _jwt(key, audience)
         headers = {
             "Content-Type": "application/octet-stream",
@@ -365,7 +364,7 @@ def _send_push(endpoint: str, p256dh: str, auth: str, payload: bytes, urgency: s
             if isinstance(decoded,dict) and decoded.get("reason"):
                 detail=f"reason={decoded.get('reason')}"
         except Exception:
-            pass
+            log.debug("Ответ службы Web Push обработан как текст")
         return response.is_success, response.status_code, detail
     except Exception as exc:
         return False, 0, str(exc)[:500]

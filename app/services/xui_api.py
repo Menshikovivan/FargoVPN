@@ -17,7 +17,7 @@ import re
 import sqlite3
 import threading
 import time
-from concurrent.futures import Future, ThreadPoolExecutor, as_completed
+from concurrent.futures import Future
 from contextlib import closing
 from datetime import datetime
 from pathlib import Path
@@ -124,7 +124,6 @@ def _db_xui_internal_base_url() -> str:
     PostgreSQL settings table and retain a read-only SQLite fallback for older
     installations. This function never writes to the 3x-ui database.
     """
-    keys = ("webPort", "webBasePath", "webCertFile", "webKeyFile")
     values: dict[str, str] = {}
     dsn = _xui_postgres_dsn()
     if dsn:

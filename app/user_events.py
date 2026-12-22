@@ -15,10 +15,9 @@ import logging
 import sqlite3
 import threading
 import time
-from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Iterable, Iterator
+from typing import Any, Iterable
 
 from sqlalchemy.exc import DBAPIError
 

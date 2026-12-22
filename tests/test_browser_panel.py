@@ -172,7 +172,8 @@ def test_logs_page_does_not_read_journal_synchronously_on_initial_render_511():
     logs = (ROOT / "app" / "static" / "logs.js").read_text(encoding="utf-8")
     marker='@app.get("/logs", response_class=HTMLResponse)'
     page = source[source.index(marker):source.index('def replace_assignment', source.index(marker))]
-    assert 'initial_text = ""' in page
+    assert '<pre id="logs-output"' in page
+    assert '_read_service_logs(' not in page
     assert '_read_service_logs(service, lines, level, q)' not in page.split('    body = f', 1)[0]
     assert 'public_path("/static/logs.js")' in page
     assert "history.replaceState" in logs

@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 from __future__ import annotations
-import ast, os, re, stat, subprocess, sys, tempfile, time
+import os, re, stat, subprocess, sys, time
 from pathlib import Path
 
 from security_policy import PANEL_CONTENT_SECURITY_POLICY

@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import db as database_adapter
 
-import asyncio
 import collections
 import hashlib
 import hmac
@@ -19,7 +18,6 @@ import shutil
 import sqlite3
 import subprocess
 import sys
-import tarfile
 import threading
 import tempfile
 import time
@@ -34,7 +32,7 @@ import httpx
 import psutil
 from fastapi import BackgroundTasks, FastAPI, File, Form, HTTPException, Request, UploadFile
 from fastapi.exception_handlers import http_exception_handler
-from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, PlainTextResponse, RedirectResponse, Response, StreamingResponse
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, PlainTextResponse, RedirectResponse, Response
 from fastapi.staticfiles import StaticFiles
 from sqlalchemy.exc import DBAPIError
 from starlette.middleware.sessions import SessionMiddleware
@@ -89,6 +87,7 @@ from services.subscriptions import (
     decline_payment_sync,
     release_stale_ocr_sync,
     ensure_subscription_sync,
+    ManualRequestAlreadyProcessed,
     import_local_users_to_3xui_sync,
     repair_panel_client_identities_sync,
     reset_payment_processing_sync,
@@ -106,7 +105,6 @@ from services.xui_api import (
     update_client_sync,
     fetch_control_snapshot_sync,
     invalidate_snapshot_cache,
-    request_json_sync,
     set_client_status_sync,
     current_subscription_url_sync,
     inbound_selection_status_sync,
@@ -197,7 +195,6 @@ class ReverseProxyAssetRewriteMiddleware:
                 # Canonicalise root-relative redirects so they contain exactly one prefix.
                 adjusted = []
                 prefix_text = self.prefix
-                prefix_bytes = prefix_text.encode("utf-8")
                 for k, v in headers:
                     if k.lower() == b"location" and v.startswith(b"/") and not v.startswith(b"//"):
                         try:
@@ -503,8 +500,8 @@ def audit(actor: str, action: str, details: str = "") -> None:
                 "INSERT INTO audit_log(actor,action,details) VALUES(?,?,?)",
                 (actor, action, details[:4000]),
             )
-    except Exception:
-        pass
+    except Exception as exc:
+        LOGGER.warning("Не удалось сохранить событие в журнал панели (%s)", type(exc).__name__)
 
 
 def panel_timezone_name() -> str:
@@ -652,6 +649,8 @@ def _user_subscription_summary(item: dict[str, Any], now_ms: int) -> str:
     except (TypeError, ValueError, OverflowError):
         expiry = None
     if expiry is None:
+        if "срок не указан" in status.casefold():
+            return badge
         if "бессроч" in status.casefold():
             return '<span class="badge warn">Срок не указан</span>'
         return badge + '<span>Срок не указан</span>'
@@ -1164,15 +1163,17 @@ def live_users(force: bool = False) -> tuple[list[dict[str, Any]], dict[str, Any
             continue
         family = family_profiles.get(local_tg_id, {})
         family_has_subscription = bool(family.get("family_owner_has_subscription"))
-        expiry = int(
-            family.get("family_owner_expiry_time")
-            if family_has_subscription else row.get("expiry_time") or 0
-        )
+        raw_expiry = family.get("family_owner_expiry_time") if family_has_subscription else row.get("expiry_time")
+        try:
+            expiry = int(raw_expiry)
+            expiry_known = True
+        except (ValueError, TypeError, OverflowError):
+            expiry, expiry_known = 0, False
         enabled = bool(
             family.get("family_owner_enable")
             if family else row.get("enable", 1)
         )
-        remaining = remaining_days(expiry, now_ms)
+        remaining = None if family_has_subscription and not expiry_known else remaining_days(expiry, now_ms)
         merged.append({
             "registered_at": row.get("registered_at") or "",
             "registration_status": str(row.get("registration_status") or "active"),
@@ -1186,7 +1187,7 @@ def live_users(force: bool = False) -> tuple[list[dict[str, Any]], dict[str, Any
             "identity_conflict": False,
             "display_name": str(row.get("display_name") or ""),
             "comment": str(row.get("notes") or "")[:255],
-            "expiry_known": (family.get("family_owner_expiry_time") if family_has_subscription else row.get("expiry_time")) not in (None, ""),
+            "expiry_known": expiry_known,
             "expiry_time": expiry,
             "up": int(row.get("up") or 0),
             "down": int(row.get("down") or 0),
@@ -1196,7 +1197,7 @@ def live_users(force: bool = False) -> tuple[list[dict[str, Any]], dict[str, Any
             "last_online_ts": int(row.get("last_online_ts") or 0),
             "online": False,
             "enable": enabled,
-            "active": bool(family_has_subscription if family else
+            "active": bool(family_has_subscription and expiry_known if family else
                            str(row.get("email") or "").strip() or str(row.get("uuid") or "").strip() or str(row.get("sub_id") or "").strip())
             and enabled
             and (expiry <= 0 or expiry > now_ms),
@@ -1217,16 +1218,7 @@ def get_user(tg_id: int) -> dict[str, Any] | None:
         if database_adapter.postgres_sqlstate(error) != "42P01":
             raise
         row = None
-    if row:
-        return dict(row)
-    try:
-        from services.subscriptions import ensure_telegram_user_shell_sync
-        # The journal stores historical username snapshots; never use them as
-        # the current Telegram handle after a user has renamed/removed it.
-        return ensure_telegram_user_shell_sync(int(tg_id), None, config.DB_PATH)
-    except Exception as error:
-        LOGGER.warning("Не удалось восстановить локального пользователя %s: %s", tg_id, error)
-        return None
+    return dict(row) if row else None
 
 
 _CABINET_BOT_USERNAME = ""
@@ -1304,12 +1296,18 @@ def _cabinet_personal_url(tg_id: int, sub_id: str = "") -> str:
 
 
 def _cabinet_markup(username: str, user: dict[str, Any], sub_url: str) -> str:
-    expiry = int((user.get("family_owner_expiry_time") if user.get("family_subscription") else user.get("expiry_time")) or 0)
+    raw_expiry = user.get("family_owner_expiry_time") if user.get("family_subscription") else user.get("expiry_time") or 0
+    try:
+        expiry = int(raw_expiry)
+    except (ValueError, TypeError, OverflowError):
+        expiry = None
     now_ms = int(time.time() * 1000)
     status_label = user_subscription_label(user, now_ms)
     has_vpn_subscription = billing.has_subscription(user)
     if not has_vpn_subscription:
         expiry_text, remaining = status_label, "—"
+    elif expiry is None:
+        expiry_text, remaining = "Срок не указан", "—"
     elif expiry < 0:
         expiry_text, remaining = fmt_date(expiry), "—"
     elif expiry == 0:
@@ -1679,8 +1677,8 @@ def update_banner() -> str:
                 f'{version}</strong><span>Новая версия готова к установке.</span>'
                 f'<a class="button small" href="{html.escape(public_path("/updates"), quote=True)}">Обновить</a></div>'
             )
-    except Exception:
-        pass
+    except Exception as exc:
+        LOGGER.warning("Не удалось проверить наличие обновления для панели (%s)", type(exc).__name__)
     return ""
 
 
@@ -1885,12 +1883,17 @@ def login_page(request: Request):
 def login_post(request: Request, username: str = Form(), password: str = Form()):
     ip_address = request_ip(request)
     clean_username = str(username or "").strip()[:200]
-    username_state = auth_security.check_login(ip_address, clean_username, db_path=config.DB_PATH)
-    ip_state = auth_security.check_login(ip_address, auth_security.GLOBAL_USERNAME_KEY, db_path=config.DB_PATH)
-    blocked_states = [item for item in (username_state, ip_state) if not item.allowed]
+
+    def verify():
+        # Keep the password check even if the supplied name does not match.
+        valid_username = _secure_text_compare(clean_username, str(config.WEB_USERNAME))
+        valid_password = verify_password(password)
+        return valid_username and valid_password
+
+    attempt = auth_security.login_attempt(ip_address, clean_username, verify, db_path=config.DB_PATH)
     wants_json = "application/json" in request.headers.get("accept", "").lower() or request.headers.get("x-requested-with") == "XMLHttpRequest"
-    if blocked_states:
-        state = max(blocked_states, key=lambda item: item.retry_after)
+    if not attempt.checked:
+        state = attempt.state
         retry_after = max(1, state.retry_after)
         audit("security", "login_blocked", f"ip={ip_address}; retry={state.retry_after}")
         if wants_json:
@@ -1903,13 +1906,7 @@ def login_post(request: Request, username: str = Form(), password: str = Form())
         )
         return HTMLResponse(page(request, "Вход", body), 429, headers={"Retry-After": str(retry_after)})
 
-    valid_username = _secure_text_compare(clean_username, str(config.WEB_USERNAME))
-    # Always perform the password hash, even for a wrong username, so response
-    # timing does not reveal the configured panel login.
-    valid_password = verify_password(password)
-    if valid_username and valid_password:
-        auth_security.record_success(ip_address, clean_username, db_path=config.DB_PATH)
-        auth_security.record_success(ip_address, auth_security.GLOBAL_USERNAME_KEY, db_path=config.DB_PATH)
+    if attempt.authenticated:
         auth_security.prune(db_path=config.DB_PATH)
         if not str(config.WEB_PASSWORD_HASH).startswith("pbkdf2_sha256$"):
             save_config_values({"WEB_PASSWORD_HASH": _password_hash(password)})
@@ -1932,10 +1929,7 @@ def login_post(request: Request, username: str = Form(), password: str = Form())
             return JSONResponse({"ok": True, "redirect": destination, "offer_passkey": not has_passkey})
         return RedirectResponse(destination, 303)
 
-    failed_username = auth_security.record_failure(ip_address, clean_username, db_path=config.DB_PATH)
-    failed_ip = auth_security.record_failure(ip_address, auth_security.GLOBAL_USERNAME_KEY, db_path=config.DB_PATH)
-    failed_states = [item for item in (failed_username, failed_ip) if not item.allowed]
-    failed = max(failed_states, key=lambda item: item.retry_after) if failed_states else failed_ip
+    failed = attempt.state
     audit("security", "login_failure", f"ip={ip_address}; blocked={not failed.allowed}")
     retry = max(1, failed.retry_after)
     detail = (
@@ -2099,10 +2093,10 @@ def _passkey_imports() -> dict[str, Any]:
         raise HTTPException(503, str(error)) from error
 
 
-def _passkey_session_login(request: Request, username: str, ip_address: str) -> None:
+def _passkey_session_login(request: Request, username: str, ip_address: str, login_version: str) -> None:
     request.session.clear()
     request.session["auth"] = True
-    request.session["auth_version"] = auth_credentials_version()
+    request.session["auth_version"] = login_version
     request.session["user"] = username
     request.session["login_at"] = int(time.time())
     request.session["csrf_token"] = secrets.token_urlsafe(32)
@@ -2145,6 +2139,7 @@ async def passkey_authentication_verify(request: Request):
         if (rp_id, origin) != (current_rp, current_origin):
             raise ValueError("Домен панели изменился во время проверки passkey")
         credential_id = str(credential.get("id") or credential.get("rawId") or "")
+        login_version = auth_credentials_version()
         with database() as connection:
             row = connection.execute(
                 "SELECT credential_id,user_name,public_key,sign_count FROM webauthn_credentials WHERE credential_id=?",
@@ -2159,14 +2154,12 @@ async def passkey_authentication_verify(request: Request):
             credential, challenge, rp_id, origin, str(row[2] or ""), int(row[3] or 0)
         )
         with database() as connection:
-            connection.execute(
-                "UPDATE webauthn_credentials SET sign_count=?,last_used_at=CURRENT_TIMESTAMP WHERE credential_id=? AND user_name=?",
-                (int(verification.new_sign_count or 0), credential_id, username),
+            webauthn_service.confirm_authentication(
+                connection, credential_id, username, str(row[2] or ""), int(verification.new_sign_count or 0)
             )
-        auth_security.record_success(ip_address, username, db_path=config.DB_PATH)
-        auth_security.record_success(ip_address, auth_security.GLOBAL_USERNAME_KEY, db_path=config.DB_PATH)
+        auth_security.record_success(ip_address, username, reset_ip=True, db_path=config.DB_PATH)
         auth_security.prune(db_path=config.DB_PATH)
-        _passkey_session_login(request, username, ip_address)
+        _passkey_session_login(request, username, ip_address, login_version)
         return {"ok": True, "redirect": public_path("/")}
     except HTTPException:
         raise
@@ -2228,6 +2221,8 @@ async def passkey_registration_verify(request: Request):
         public_key = webauthn_service.encode_bytes(verified.credential_public_key)
         transports = webauthn_service.clean_transports((credential.get("response") or {}).get("transports"))
         with database() as connection:
+            connection.execute("LOCK TABLE webauthn_credentials IN ROW EXCLUSIVE MODE")
+            require_auth(request)
             connection.execute(
                 "INSERT INTO webauthn_credentials(credential_id,user_name,public_key,sign_count,device_type,backed_up,transports,label) VALUES(?,?,?,?,?,?,?,?)",
                 (credential_id, username, public_key, int(verified.sign_count or 0), str(getattr(verified, "credential_device_type", "") or ""), int(bool(getattr(verified, "credential_backed_up", False))), transports, label or "Passkey на этом устройстве"),
@@ -3141,7 +3136,7 @@ def import_users_to_3xui(request: Request):
     require_auth(request)
     actor = str(request.session.get("user", "web"))
     try:
-        repair = repair_panel_client_identities_sync(config.DB_PATH)
+        repair = repair_panel_client_identities_sync(config.DB_PATH, for_import=True)
         result = import_local_users_to_3xui_sync(config.DB_PATH)
         errors = list(result.get("errors") or []) + list(repair.get("errors") or [])
         msg = (
@@ -4699,12 +4694,12 @@ window.__fargovpnUnreadMap=new Map();if(chat)chat.scrollTop=chat.scrollHeight;ap
 @app.get("/users/new", response_class=HTMLResponse)
 def new_user_page(request: Request):
     require_auth(request)
-    body = '''<header><div><h1>Новый пользователь</h1><div class="subtitle">Создание доступа одновременно в 3x-ui и базе бота</div></div></header><div class="card" style="max-width:650px"><form method="post"><div class="setting"><label for="new-tg-id">Telegram ID <span class="muted">(необязательно)</span></label><input id="new-tg-id" aria-describedby="new-tg-help" inputmode="numeric" name="tg_id" type="number" min="1" placeholder="Можно оставить пустым"><div id="new-tg-help" class="muted" style="margin-top:5px">Если Telegram ID пока неизвестен, пользователь создаётся без Telegram-привязки. Позже ID можно привязать в карточке.</div></div><div class="setting"><label for="new-username">Имя пользователя</label><input id="new-username" name="username" required maxlength="80" placeholder="Например: Иван"></div><div class="setting"><label for="new-days">Количество дней</label><input id="new-days" inputmode="numeric" name="days" type="number" value="30" min="1" max="3650" required></div><button>Создать доступ</button></form></div>'''
+    body = f'''<header><div><h1>Новый пользователь</h1><div class="subtitle">Создание доступа одновременно в 3x-ui и базе бота</div></div></header><div class="card" style="max-width:650px"><form method="post" ><input type="hidden" name="manual_request_id" value="{secrets.token_urlsafe(24)}"><div class="setting"><label for="new-tg-id">Telegram ID <span class="muted">(необязательно)</span></label><input id="new-tg-id" aria-describedby="new-tg-help" inputmode="numeric" name="tg_id" type="number" min="1" placeholder="Можно оставить пустым"><div id="new-tg-help" class="muted" style="margin-top:5px">Если Telegram ID пока неизвестен, пользователь создаётся без Telegram-привязки. Позже ID можно привязать в карточке.</div></div><div class="setting"><label for="new-username">Имя пользователя</label><input id="new-username" name="username" required maxlength="80" placeholder="Например: Иван"></div><div class="setting"><label for="new-days">Количество дней</label><input id="new-days" inputmode="numeric" name="days" type="number" value="30" min="1" max="3650" required></div><button type="submit">Создать доступ</button></form></div>'''
     return page(request, "Новый пользователь", body, "users")
 
 
 @app.post("/users/new")
-def create_user(request: Request, tg_id: str = Form(""), username: str = Form(), days: int = Form(30)):
+def create_user(request: Request, tg_id: str = Form(""), username: str = Form(), days: int = Form(30), manual_request_id: str = Form("")):
     require_auth(request)
     username = username.strip().replace("@", "")[:80]
     text_id = str(tg_id or "").strip()
@@ -4714,16 +4709,18 @@ def create_user(request: Request, tg_id: str = Form(""), username: str = Form(),
         raise HTTPException(400, "Telegram ID должен быть числом или пустым") from exc
     if parsed < 0 or not username or not 1 <= days <= 3650:
         raise HTTPException(400, "Некорректные параметры")
-    if parsed == 0:
-        with database() as connection:
-            row = connection.execute("SELECT MIN(tg_id) FROM users WHERE tg_id<0").fetchone()
-            parsed = min(-1, int(row[0] or 0) - 1)
+    if parsed == 0 and not re.fullmatch(r"[a-zA-Z0-9_-]{32}", manual_request_id):
+        raise HTTPException(400, "Заново откройте форму создания доступа и повторите отправку.")
     try:
         result = ensure_subscription_sync(
             parsed, username, days=days, db_path=config.DB_PATH,
             trust_username=(parsed <= 0),
+            **({"manual_request_id": "web:" + manual_request_id} if not parsed else {}),
         )
+        parsed = result.tg_id if not parsed else parsed
         email = result.email
+    except ManualRequestAlreadyProcessed as error:
+        raise HTTPException(409, str(error)) from error
     except Exception as error:
         raise HTTPException(502, "Не удалось подтвердить создание или продление в 3x-ui. Проверьте профиль перед повтором.") from error
     sync_warning = refresh_warning(
@@ -5026,9 +5023,8 @@ def message_user(
     if has_media and len(message) > 1024:
         raise HTTPException(400, "Подпись к фото или видео не должна превышать 1024 символа")
 
-    metadata: dict[str, Any] = {}
     if has_media and media is not None:
-        ok, detail, metadata, event_type, event_text, event = telegram_send_media(
+        ok, detail, _metadata, _event_type, event_text, event = telegram_send_media(
             tg_id, media, message, return_event=True, background_tasks=background_tasks
         )
     else:
@@ -5036,7 +5032,7 @@ def message_user(
             tg_id, message, event_type="admin_message", return_event=True,
             background_tasks=background_tasks,
         )
-        event_type, event_text = "admin_message", message
+        event_text = message
     actor = str(request.session.get("user", "web"))
     # Telegram delivery is the primary side effect. Auxiliary persistence and
     # UI echo are deliberately best-effort so a DB/journal problem can never
@@ -6164,11 +6160,10 @@ def reminders_page(request: Request):
     by_bucket: dict[int, int] = {}
     recent_html = []
     for row in rows:
-        days = None; username = ""; tg_id = 0
+        days = None; tg_id = 0
         try:
             payload = json.loads(str(row[1] or "{}"))
             days = int(payload.get("days")) if payload.get("days") is not None else None
-            username = str(payload.get("username") or "")
             tg_id = int(payload.get("tg_id") or 0)
         except Exception:
             pass
@@ -6245,7 +6240,6 @@ def logs(request: Request, service: str = "app", lines: int = 300, level: str = 
     service = service if service in {"app", "bot", "web", "backup", "reminders", "update", "github-publish", "github-launcher", "push", "backup-live"} else "app"
     lines = max(50, min(lines, 2000))
     initial_live = read_live_state() if service == "backup-live" else {}
-    initial_text = ""
     def selected(key: str) -> str:
         return "selected" if service == key else ""
     state = str(initial_live.get("status") or "idle")
@@ -6262,7 +6256,6 @@ def logs(request: Request, service: str = "app", lines: int = 300, level: str = 
 <div class="toolbar"><div class="logs-toolbar"><label class="logs-filter"><span>Журнал</span><select id="logs-service" name="service"><option value="app" {selected('app')}>/var/log/vpn_bot.log</option><option value="bot" {selected('bot')}>Telegram-бот · systemd</option><option value="web" {selected('web')}>Веб-панель · systemd</option><option value="update" {selected('update')}>Обновление · live</option><option value="github-publish" {selected('github-publish')}>Загрузка на GitHub</option><option value="github-launcher" {selected('github-launcher')}>GitHub launcher</option><option value="push" {selected('push')}>Push / Service Worker</option><option value="backup" {selected('backup')}>Бэкапы</option><option value="backup-live" {selected('backup-live')}>Процесс бэкапа · live</option><option value="reminders" {selected('reminders')}>Напоминания</option></select></label><label class="logs-filter"><span>Строк</span><select id="logs-lines"><option value="100" {"selected" if lines==100 else ""}>100</option><option value="500" {"selected" if lines==500 else ""}>500</option><option value="1000" {"selected" if lines==1000 else ""}>1000</option><option value="2000" {"selected" if lines>=2000 else ""}>2000</option></select></label><label class="logs-filter"><span>Уровень</span><select id="logs-level"><option value="" {"selected" if not level else ""}>Все</option><option value="ERROR">ERROR</option><option value="WARNING">WARNING</option><option value="INFO">INFO</option><option value="DEBUG">DEBUG</option></select></label><label class="logs-filter"><span>Фильтр</span><input id="logs-query" value="{html.escape(str(q or ""), quote=True)}" placeholder="текст / job-id"></label><button id="logs-refresh" type="button" class="secondary">Обновить</button><label class="logs-check"><input id="logs-auto" type="checkbox"> авто 2 сек</label><span id="logs-loading" class="muted" aria-live="polite"></span><button id="logs-retry" type="button" class="button secondary small" hidden>Повторить</button><a id="logs-download" class="button secondary small" href="{html.escape(public_path('/api/logs/download?service=app&lines=300'), quote=True)}" download>Скачать</a></div></div>
 <div id="backup-live-panel" class="card" style="display:{'block' if service == 'backup-live' else 'none'}"><div class="section-title"><h2>Процесс текущего/последнего бэкапа</h2><span id="backup-live-status" class="badge">{html.escape(state)}</span></div><div class="muted" id="backup-live-archive">Архив: {html.escape(archive_name)}</div><div class="muted" id="backup-live-phase" style="margin-top:6px">Этап: {phase}</div><div class="progress large" style="margin-top:12px"><span id="backup-live-progress-bar" style="width:{progress}%"></span></div><div class="progress-meta"><span id="backup-live-progress-text">{progress}%</span><span>опрос 1 сек. только при открытом live-разделе</span></div><div id="backup-live-events" class="backup-live-events">{''.join(event_html) or '<div class="muted">Событий пока нет.</div>'}</div></div>
 <pre id="logs-output" class="auto-scroll-bottom" style="display:{'none' if service == 'backup-live' else 'block'}">{'Нажмите «Обновить» или дождитесь автоматической загрузки…' if service != 'backup-live' else ''}</pre>'''
-    live_api_url = json.dumps(public_path("/api/backup/live"))
     script = f'<script src="{html.escape(public_path("/static/logs.js"), quote=True)}?v={_panel_asset_version()}" defer></script>'
     return page(request, "Журналы", body, "logs", script)
 
@@ -6537,7 +6530,6 @@ def settings(request: Request):
     publisher_username = str(request.session.get("user") or "").strip() if publisher else ""
     role_label = "GitHub Publisher" if publisher else ("GitHub Setup" if github_setup else "GitHub Client")
     role_class = "good" if publisher else "warn"
-    current_username = str(getattr(config, "WEB_USERNAME", ""))
     subscription_days = int(getattr(config, "SUBSCRIPTION_DAYS", 30))
     xui_ready = bool((str(getattr(config, "MASTER_API_TOKEN", "") or "").strip() or (getattr(config, "XUI_USERNAME", "") and getattr(config, "XUI_PASSWORD", ""))) and str(getattr(config, "BASE_URL", "") or "").strip())
     inbound_status = inbound_selection_status_sync(force=False) if xui_ready else {"ok": False, "items": [], "selected": [], "missing": [], "error": "Сначала сохраните URL и токен либо логин/пароль 3x-ui."}
@@ -6760,6 +6752,11 @@ def settings(request: Request):
             <div class="setting"><label for="setting-web_username">Логин панели</label><input id="setting-web_username" name="web_username" value="{_config_text('WEB_USERNAME', 'admin')}" maxlength="100" required></div>
             <div class="setting"><label for="setting-web_password">Новый пароль</label><input id="setting-web_password" type="password" name="web_password" placeholder="Пусто — оставить текущий" autocomplete="new-password"></div>
             <div class="setting"><label for="setting-web_password_confirm">Подтверждение пароля</label><input id="setting-web_password_confirm" type="password" name="web_password_confirm" placeholder="Только при смене пароля" autocomplete="new-password"></div>
+            <div class="setting">
+              <input type="hidden" name="revoke_passkeys_present" value="1">
+              <label class="check-row"><input type="checkbox" name="revoke_passkeys" value="1" checked> Отозвать все ключи</label>
+              <div class="muted">Только при смене пароля. Для входа по Face ID или Touch ID потребуется заново добавить устройство.</div>
+            </div>
             <div class="setting"><label for="setting-web_session_max_age_seconds">Срок сессии, сек.</label><input id="setting-web_session_max_age_seconds" type="number" name="web_session_max_age_seconds" value="{int(getattr(config, 'WEB_SESSION_MAX_AGE_SECONDS', 604800))}" min="900" max="604800"></div>
             <div class="setting"><label for="setting-web_login_max_attempts">Максимум ошибок входа</label><input id="setting-web_login_max_attempts" type="number" name="web_login_max_attempts" value="{int(getattr(config, 'WEB_LOGIN_MAX_ATTEMPTS', 5))}" min="2" max="20"></div>
             <div class="setting"><label for="setting-web_login_window_seconds">Окно ошибок, сек.</label><input id="setting-web_login_window_seconds" type="number" name="web_login_window_seconds" value="{int(getattr(config, 'WEB_LOGIN_WINDOW_SECONDS', 900))}" min="30" max="86400"></div>
@@ -7002,7 +6999,6 @@ def _save_settings(request: Request, form):
     sub_raw = text_value("sub_url")
     sub_url = _http_url(sub_raw, "URL подписок", allow_empty=True, trailing_slash=True)
     faq_incy_url = _http_url(text_value("faq_incy_url"), "Ссылка Incy", allow_empty=True)
-    current_session_username = str(request.session.get("user") or "").strip()
     current_is_publisher = update_publisher_for_request(request)
     github_configurable = current_is_publisher or (not update_manager.github_token() and "github_repository_owner" in form)
     if not current_is_publisher and update_manager.is_publisher_username(web_username):
@@ -7132,8 +7128,6 @@ def _save_settings(request: Request, form):
         "XUI_MANAGED_INBOUND_IDS": inbound_ids if inbound_selection_present else current_inbound_config,
         "REMINDER_DAYS": reminder_days,
         "WEB_USERNAME": web_username,
-        "WEB_COOKIE_HTTPS_ONLY": True,
-        "WEB_TRUST_PROXY_HEADERS": True,
         "WEB_SESSION_MAX_AGE_SECONDS": _form_int(form, "web_session_max_age_seconds", 604_800, 900, 604_800, "Срок сессии"),
         "WEB_LOGIN_MAX_ATTEMPTS": _form_int(form, "web_login_max_attempts", 5, 2, 20, "Ошибки входа"),
         "WEB_LOGIN_WINDOW_SECONDS": _form_int(form, "web_login_window_seconds", 900, 30, 86_400, "Окно ошибок"),
@@ -7189,7 +7183,10 @@ def _save_settings(request: Request, form):
             raise HTTPException(400, "GitHub token имеет недопустимую длину")
         values["GITHUB_API_TOKEN"] = github_token
 
-    save_config_values(values)
+    if web_password:
+        webauthn_service.save_with_passkey_revocation(form, lambda: save_config_values(values), database)
+    else:
+        save_config_values(values)
     for _key, _value in values.items():
         setattr(config, _key, _value)
     request.session["user"] = web_username
@@ -7470,7 +7467,6 @@ def updates_page(request: Request):
         publish_history_block = ""
         publisher_block = '<div class="card half"><h2>Центр обновлений</h2><p class="muted">Для этой учётной записи доступны только проверка и установка обновлений.</p></div>'
         manual_block = ""
-    downgrade_block = ""
     error = f'<div class="notice">{html.escape(str(info.get("error")))}</div>' if info.get("error") else ""
     progress_value = max(0, min(100, int(status.get("progress") or 0)))
     status_message = str(status.get("message") or status.get("detail") or "Установка ещё не запускалась")

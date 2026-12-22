@@ -1,6 +1,5 @@
 """Telegram device views. All ownership is resolved anew for every action."""
 import html
-from datetime import datetime
 from services import billing, xui_api
 from services.subscription_status import has_subscription
 from time_utils import from_timestamp

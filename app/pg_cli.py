@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from contextlib import contextmanager
+import logging
 import os
 from pathlib import Path
 import re
@@ -56,7 +57,7 @@ def connection_options(dsn: str) -> dict[str, str]:
             raise ValueError
         return values
     except Exception:
-        pass
+        logging.getLogger(__name__).debug("Параметры подключения PostgreSQL отклонены")
     raise ValueError("Недопустимый адрес или неподдерживаемые параметры PostgreSQL")
 
 

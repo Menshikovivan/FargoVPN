@@ -1,10 +1,12 @@
 #!/usr/bin/env python3
 """Reproducible SQLite -> PostgreSQL migration and verification tool."""
 from __future__ import annotations
-import argparse, copy, hashlib, json, os, sqlite3, sys, datetime as dt
+import argparse, hashlib, json, logging, os, sqlite3, sys, datetime as dt
 from pathlib import Path
 from typing import Any
 import db as database_adapter
+
+logger = logging.getLogger(__name__)
 
 def sha256_file(path: Path) -> str:
     h=hashlib.sha256()
@@ -85,7 +87,8 @@ def table_fingerprint(conn, table:str, pk_cols:list[str], chunk:int=2000)->dict[
                 try:
                     min_id=v if min_id is None else min(min_id,v)
                     max_id=v if max_id is None else max(max_id,v)
-                except Exception: pass
+                except Exception:
+                    logger.debug("Пропущено сравнение идентификатора при сверке SQLite")
     hrows.sort()
     h=hashlib.sha256(); [h.update(x.encode()) for x in hrows]
     return {'rows':count,'min_id':min_id,'max_id':max_id,'null_counts':null_counts,
@@ -172,7 +175,7 @@ def recreate_sequences(conn_pg, snap:dict[str,Any]):
                 f"COALESCE(MAX(\"id\"), 1), MAX(\"id\") IS NOT NULL) FROM \"{table.replace(chr(34),chr(34)*2)}\""
             )
         except Exception:
-            pass
+            logger.warning("Не удалось обновить последовательность PostgreSQL при миграции")
 
 def row_dicts_sqlite(conn, table):
     q='"'+table.replace('"','""')+'"'
@@ -227,7 +230,8 @@ def pg_fingerprint(pg, table:str, pk_cols:list[str], cols:list[str]) -> dict[str
             if 'id' in cols:
                 try:
                     v=vals[cols.index('id')]; min_id=v if min_id is None else min(min_id,v); max_id=v if max_id is None else max(max_id,v)
-                except Exception: pass
+                except Exception:
+                    logger.debug("Пропущено сравнение идентификатора при сверке PostgreSQL")
     row_digests.sort(); h=hashlib.sha256()
     for digest in row_digests: h.update(digest.encode())
     return {'rows':count,'min_id':min_id,'max_id':max_id,'null_counts':null_counts,
@@ -461,16 +465,20 @@ def migrate(sqlite_path:Path, dsn:str, manifest_path:Path, report_path:Path, res
         report["failed_at"]=dt.datetime.now(dt.timezone.utc).isoformat()
         persist()
         if pg is not None:
-            try: pg.rollback()
-            except Exception: pass
+            try:
+                pg.rollback()
+            except Exception:
+                logger.error("Не удалось откатить транзакцию миграции PostgreSQL")
         raise RuntimeError(f"Ошибка миграции на этапе {stage} ({type(exc).__name__})") from None
     finally:
         try:
             if pg is not None: pg.close()
-        except Exception: pass
+        except Exception:
+            logger.warning("Не удалось закрыть соединение PostgreSQL после миграции")
         try:
             if sconn is not None: sconn.close()
-        except Exception: pass
+        except Exception:
+            logger.warning("Не удалось закрыть соединение SQLite после миграции")
         for name, old_url in old_urls.items():
             if old_url is not None:
                 os.environ[name] = old_url

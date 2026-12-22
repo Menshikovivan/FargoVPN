@@ -17,6 +17,15 @@ def test_placeholder_handles_do_not_depend_on_the_profile_id():
         assert normalize_username("@id_123a", tg_id) == "id_123a"
 
 
+def test_family_unknown_term_is_not_an_active_perpetual_subscription():
+    from services.user_list import filter_status
+    row = dict(family_subscription=True, family_owner_has_subscription=True, expiry_time=0)
+    assert filter_status(row, True, 100) == "family unknown"
+    for value in (None, "", "invalid"):
+        assert filter_status({**row, "family_owner_expiry_time": value}, True, 100) == "family unknown"
+    assert filter_status({**row, "family_owner_expiry_time": 0}, True, 100) == "family active"
+
+
 def test_family_filters_use_owner_status_and_keep_legacy_fallback():
     from services.user_list import filter_status
     row = dict(family_subscription=True, expiry_time=20, enable=True)

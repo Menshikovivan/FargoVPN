@@ -185,6 +185,10 @@ def test_restart_service_does_not_emit_unhandled_500_on_systemd_run_failure():
 
 
 def test_audit_is_already_best_effort_and_remains_non_fatal():
-    src = WEB[WEB.index("def audit("):WEB.index("def panel_timezone_name")]
-    assert "except Exception:" in src
-    assert "pass" in src
+    log = Mock()
+    namespace = {"database": Mock(side_effect=RuntimeError("private-detail")), "LOGGER": log}
+    exec(func("audit"), namespace)
+    assert namespace["audit"]("private-actor", "private-action") is None
+    log.warning.assert_called_once()
+    assert "private" not in repr(log.warning.call_args)
+    assert "RuntimeError" in repr(log.warning.call_args)

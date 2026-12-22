@@ -35,6 +35,10 @@ def filter_status(item: dict[str, Any], has_subscription: bool, now_ms: int) -> 
         status = "none"
     elif not enabled:
         status = "blocked"
+    elif family and (item.get("family_owner_has_subscription") or "family_owner_expiry_time" in item) and (
+        not item.get("expiry_known", True) or not re.fullmatch(r"-?\d+", str(item.get("family_owner_expiry_time", "")))
+    ):
+        status = "unknown"
     elif 0 < int(expiry or 0) <= now_ms:
         status = "expired"
     else:

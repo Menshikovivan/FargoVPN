@@ -4,8 +4,7 @@ from __future__ import annotations
 
 import argparse
 import json
-import os
-import re
+import logging
 import shutil
 import subprocess
 import time
@@ -213,7 +212,7 @@ def fix() -> dict[str, Any]:
                     fragment.unlink()
                     actions.append(f"removed {fragment}")
                 except OSError:
-                    pass
+                    logging.getLogger(__name__).info("Не удалось удалить файл дублирующей службы")
             actions.append(f"disabled {name}")
         if before["duplicate_units"]:
             run(["systemctl", "daemon-reload"], timeout=30)

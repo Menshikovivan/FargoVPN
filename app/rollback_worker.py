@@ -62,8 +62,8 @@ def prepare_files(backup: Path, target: Path, staged: Path) -> None:
             archive.extract(member, staged, filter="data")
     if not all((staged / name).is_file() for name in ("config.py", "main.py")):
         raise RuntimeError("В снимке отсутствует main.py или config.py")
-    # Keep the original interpreter and all dependencies untouched until both
-    # bot and panel have passed their readiness checks. Preserve internal links.
+    # Keep the running interpreter and patched dependencies, including Pillow.
+    # Restoring a 5.4.6 snapshot must not reinstall its older pinned packages.
     shutil.copytree(target / ".venv", staged / ".venv", symlinks=True)
     if not os.access(staged / ".venv/bin/python", os.X_OK):
         raise RuntimeError("Скопированное окружение не содержит исполняемого Python")

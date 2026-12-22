@@ -22,11 +22,10 @@ import sqlite3
 import tarfile
 import tempfile
 import time
-from contextlib import contextmanager
-from dataclasses import asdict, dataclass
+from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path, PurePosixPath
-from typing import Any, Iterator
+from typing import Any
 
 import config
 import user_events
@@ -684,7 +683,6 @@ def assign_existing_panel_client(
         # old panel binding can be released after the new assignment succeeds.
         target_old = dict(target)
         target_old_email = str(target_old.get('email') or '').strip()
-        target_old_uuid = str(target_old.get('uuid') or '').strip()
 
         target_fields = {
             'email': actual_email,

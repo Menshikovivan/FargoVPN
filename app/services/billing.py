@@ -25,17 +25,16 @@ def subscription_label(user: dict | None, now_ms: int | None = None) -> str:
     family = bool(user.get('family_subscription'))
     if not has_subscription(user):
         return "Семейная · без подписки" if family else "Без подписки"
-    try:
-        expiry = int(
-            user.get('family_owner_expiry_time')
-            if family else user.get('expiry_time') or 0
-        )
-    except (TypeError, ValueError):
-        expiry = 0
     enabled = user.get('family_owner_enable', True) if family else user.get('enable', True)
     prefix = "Семейная · " if family else ""
     if not bool(enabled):
         return prefix + ("доступ отключён" if family else "Доступ отключён")
+    try:
+        expiry = int(user.get('family_owner_expiry_time') if family else user.get('expiry_time') or 0)
+    except (TypeError, ValueError):
+        if family:
+            return "Семейная · срок не указан"
+        expiry = 0
     if expiry < 0:
         return prefix + ("ожидает первого подключения" if family else "Ожидает первого подключения")
     if expiry == 0:
@@ -51,7 +50,7 @@ def subscription_status_tone(label: str | None) -> str:
     normalized = str(label or "").casefold()
     if any(marker in normalized for marker in ("заблокирован", "отключён")):
         return "bad"
-    if any(marker in normalized for marker in ("нет профиля", "не зарегистрирован", "без подписки", "истек")):
+    if any(marker in normalized for marker in ("нет профиля", "не зарегистрирован", "без подписки", "истек", "срок не указан")):
         return "warn"
     return "good"
 
@@ -104,7 +103,7 @@ def family_profile_map(
         profile = {
             "family_subscription": True,
             "family_owner_tg_id": profile_tg_id,
-            "family_owner_expiry_time": int(row[5] or 0),
+            "family_owner_expiry_time": row[5],
             "family_owner_enable": bool(row[6]) if row[6] is not None else False,
             "family_owner_has_subscription": any(
                 str(row[index] or "").strip() for index in (2, 3, 4)
@@ -138,10 +137,10 @@ def expected_payment_amount(tg_id: int, db_path: str | None = None) -> int:
             "SELECT custom_payment_price FROM users WHERE tg_id=?", (owner,)
         ).fetchone()
     override = row[0] if row else None
-    return _renewal_amount(override, 1 if override is not None else linked_count(owner, db_path))
+    return renewal_amount(override, 1 if override is not None else linked_count(owner, db_path))
 
 
-def _renewal_amount(override: int | None, accounts: int) -> int:
+def renewal_amount(override: int | None, accounts: int) -> int:
     if override is not None:
         return max(0, int(override))
     base = max(0, int(round(float(getattr(config, 'PAYMENT_PRICE', 0) or 0))))
@@ -174,7 +173,7 @@ def expected_payment_amounts(connection: Any, profile_ids: Iterable[int]) -> dic
              GROUP BY o.id, u.custom_payment_price""",
         ids,
     ).fetchall()
-    return {int(row[0]): _renewal_amount(row[1], int(row[2])) for row in rows}
+    return {int(row[0]): renewal_amount(row[1], int(row[2])) for row in rows}
 
 
 def payment_profile_id(tg_id: int, db_path: str | None = None) -> int:

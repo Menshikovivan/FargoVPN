@@ -26,6 +26,11 @@ def _render(app):
     spec.loader.exec_module(config)
     config.BOT_TOKEN = config.MASTER_API_TOKEN = config.WEB_PUBLIC_PREFIX = ""
     config.DB_PATH = ":memory:"
+    from tempfile import TemporaryDirectory
+    import atexit
+    updates = TemporaryDirectory(prefix="fargo-panel-fixture-")
+    atexit.register(updates.cleanup)
+    config.UPDATE_DIR = Path(updates.name)
     if sys.platform == "win32":
         sys.modules["fcntl"] = types.ModuleType("fcntl")  # unused POSIX file locking
     with patch("logging.FileHandler", return_value=logging.NullHandler()), patch.object(

@@ -9,8 +9,6 @@ import fcntl
 import html
 import logging
 import json
-import re
-import sqlite3
 import time
 from pathlib import Path
 
@@ -19,7 +17,6 @@ from aiogram import Bot
 import config
 from services import billing
 import message_journal
-import user_events
 from services.xui_api import fetch_and_sync
 from time_utils import format_subscription_expiry, subscription_datetime
 

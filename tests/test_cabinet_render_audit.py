@@ -212,7 +212,9 @@ def test_family_cabinet_keeps_member_identity_and_owner_subscription():
     assert user['family_owner_username'] == 'owner'
     assert user['family_owner_display_name'] == 'Owner'
     assert user['family_owner_has_subscription'] is True
-    assert user['family_owner_expiry_time'] == 0
+    assert user['family_owner_expiry_time'] is None
+    members[10]['expiry_time'] = 0
+    assert namespace['resolve_user_for_cabinet'](20, 'unused')['family_owner_expiry_time'] == 0
     assert user['family_owner_enable'] is True
 
 

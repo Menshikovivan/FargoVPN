@@ -503,15 +503,19 @@ def extract_receipt_datetime(text: str, timezone_name: str = "Europe/Moscow", no
     return min(candidates, key=lambda item: abs((now - item).total_seconds()))
 
 
+# Match the receipt images accepted by services.media, regardless of filename or MIME.
+_RECEIPT_IMAGE_FORMATS = ("JPEG", "PNG", "GIF", "BMP", "TIFF", "WEBP")
+
+
 def _prepare_image(content: bytes):
     from PIL import Image, ImageOps
 
     Image.MAX_IMAGE_PIXELS = 30_000_000
-    source = Image.open(io.BytesIO(content))
-    if source.width * source.height > 30_000_000:
-        raise ValueError("Изображение чека содержит слишком много пикселей")
-    source.load()
-    source = ImageOps.exif_transpose(source).convert("RGB")
+    with Image.open(io.BytesIO(content), formats=_RECEIPT_IMAGE_FORMATS) as image:
+        if image.width * image.height > 30_000_000:
+            raise ValueError("Изображение чека содержит слишком много пикселей")
+        image.load()
+        source = ImageOps.exif_transpose(image).convert("RGB")
     width, height = source.size
     if width < 1400:
         scale = min(3.0, 1600 / max(1, width))
@@ -527,12 +531,12 @@ def perceptual_hash(content: bytes) -> str:
     try:
         from PIL import Image, ImageOps
 
-        image = Image.open(io.BytesIO(content))
-        if image.width * image.height > 30_000_000:
-            return ""
-        image.load()
-        image = ImageOps.exif_transpose(image).convert("L").resize((9, 8))
-        pixels = list(image.getdata())
+        with Image.open(io.BytesIO(content), formats=_RECEIPT_IMAGE_FORMATS) as source:
+            if source.width * source.height > 30_000_000:
+                return ""
+            source.load()
+            image = ImageOps.exif_transpose(source).convert("L").resize((9, 8))
+        pixels = image.get_flattened_data()
         bits = []
         for row in range(8):
             start = row * 9
@@ -618,7 +622,7 @@ def _read_light_text(content: bytes, languages: str, timeout_seconds: int) -> st
     import pytesseract
     from PIL import Image, ImageChops, ImageOps
 
-    with Image.open(io.BytesIO(content)) as source:
+    with Image.open(io.BytesIO(content), formats=_RECEIPT_IMAGE_FORMATS) as source:
         if source.width * source.height > 30_000_000:
             return ""
         source.thumbnail((1600, 2000))

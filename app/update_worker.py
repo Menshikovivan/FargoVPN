@@ -170,8 +170,10 @@ def _run_locked(job_id: str, startup_delay: float, lock_fd: int) -> int:
             log.write(f"[{datetime.now(timezone.utc).isoformat()}] задача {job_id} завершена\n")
             try:
                 update_manager.write_status("completed", job_id=job_id, progress=100, phase="complete", message="Обновление успешно установлено", version=version, finished_at=datetime.now(timezone.utc).isoformat(timespec="seconds"))
-            except Exception:
-                pass
+            except Exception as status_error:
+                # The installer has already confirmed success. A second status
+                # write must not trigger a retry or disclose the exception text.
+                log.write(f"Не удалось повторно записать статус завершения ({type(status_error).__name__})\n")
             return 0
         except Exception as error:
             log.write(traceback.format_exc() + "\n")

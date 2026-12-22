@@ -31,6 +31,7 @@ def render(user,app=APP):
  (True,'active',True,False,0,'Семейная · доступ отключён','bad'),
  (True,'active',True,True,NOW-1,'Семейная · подписка истекла','warn'),
  (True,'active',True,True,0,'Семейная · бессрочная подписка','good'),
+ (True,'active',True,True,None,'Семейная · срок не указан','warn'),
  (True,'active',True,True,NOW+1000,'Семейная · подписка активна','good'),
  (False,'active',False,True,0,'Без подписки','warn'),
  (False,'awaiting_invite',False,True,0,'Не зарегистрирован','warn'),
@@ -48,4 +49,5 @@ def test_rendered_badge_matches_canonical_status(family,registration,credentials
     output,billing=render(user)
     assert billing.subscription_label(user,NOW)==label
     assert f'<span class="badge {tone}">{label}</span>' in output
-    if not credentials:assert '∞' not in output and '<b>Бессрочно</b>' not in output
+    if not credentials or expiry is None:
+        assert '∞' not in output and '<b>Бессрочно</b>' not in output

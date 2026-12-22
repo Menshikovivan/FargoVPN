@@ -65,11 +65,14 @@ def test_public_surface_filters_runtime_material():
         (root/"install.sh").write_text("#!/bin/bash\n")
         (root/"README.md").write_text("# FargoVPN\n")
         (root/"LICENSE").write_text("license\n")
+        attributes = (ROOT.parent / ".gitattributes").read_bytes()
+        (root/".gitattributes").write_bytes(attributes)
         (root/"old.zip").write_bytes(b"zip")
         (root/"secret.pem").write_text("PRIVATE")
         (root/".env").write_text("TOKEN=x\n")
         files=m._github_main_public_files(root, root/"x.tar.gz", "5.1.11", hashlib.sha256(b"x").hexdigest())
-        assert set(files)=={"install.sh","README.md","LICENSE","app/VERSION"}
+        assert set(files)=={".gitattributes","install.sh","README.md","LICENSE","app/VERSION"}
+        assert files[".gitattributes"] == attributes
 
 def test_pruning_contract():
     source=(ROOT/"update_manager.py").read_text(encoding="utf-8")
@@ -202,7 +205,9 @@ def test_main_sync_builds_exact_tree_without_base_tree(monkeypatch, failure):
 def test_repository_root_is_minimal():
     repo = ROOT.parent
     files = sorted(p.name for p in repo.iterdir() if p.is_file())
-    assert files == ["LICENSE", "README.md", "diagnose.sh", "install.sh"]
+    assert files == [".gitattributes", "LICENSE", "README.md", "diagnose.sh", "install.sh"]
+    attributes = (repo / ".gitattributes").read_text(encoding="utf-8").splitlines()
+    assert {"*.py text eol=lf", "*.sh text eol=lf"} <= set(attributes)
 
 
 def test_publish_progress_contract():
@@ -371,7 +376,8 @@ def test_logs_page_loads_data_asynchronously_and_updates_url_without_reload_511(
     logs=(ROOT/"static/logs.js").read_text(encoding="utf-8")
     marker='@app.get("/logs", response_class=HTMLResponse)'
     block=web[web.index(marker):web.index('def replace_assignment', web.index(marker))]
-    assert 'initial_text = ""' in block
+    assert '<pre id="logs-output"' in block
+    assert '_read_service_logs(' not in block
     assert 'public_path("/static/logs.js")' in block
     assert "history.replaceState" in logs
     assert "select.addEventListener('change',load)" in logs

@@ -28,7 +28,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
-from maintenance_lock import MaintenanceBusyError, ensure_maintenance_idle, maintenance_lock
+from maintenance_lock import MaintenanceBusyError, ensure_maintenance_idle as ensure_maintenance_idle, maintenance_lock
 from pg_cli import connection_options, connection_url, pg_environment, pg_integer, run_pg_cli
 
 APP_DIR = Path(__file__).resolve().parent
@@ -1476,7 +1476,7 @@ def _restore_users_only(root: Path, manifest: dict[str, Any], safety_archive: Pa
         try:
             stop_services(include_xui=False)
         except Exception:
-            pass
+            logger.error("Не удалось остановить службы перед откатом восстановления пользователей")
         if snapshot_schema:
             try:
                 _restore_selected_snapshot(target_dsn, snapshot_schema)

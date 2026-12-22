@@ -11,11 +11,9 @@ import importlib
 import json
 import logging
 import os
-import shlex
 import shutil
 import sqlite3
 import subprocess
-import tarfile
 import tempfile
 import time
 
@@ -306,7 +304,7 @@ def _copy_application_tree(source: Path, destination: Path) -> None:
         try:
             shutil.copystat(current_path, dest_dir, follow_symlinks=False)
         except OSError:
-            pass
+            logger.warning("Не удалось сохранить атрибуты каталога в резервной копии")
 
 
 def _copy_systemd(destination: Path) -> None:
@@ -746,7 +744,7 @@ def create_backup() -> Path:
         _live_event("files", "Исходники и runtime-конфигурация FargoVPN подготовлены", progress=12)
 
         _live_event("database", "Снимается согласованная копия базы FargoVPN", progress=20)
-        app_dump = postgres_snapshot(databases / "fargovpn.sql", timeout_seconds=int(getattr(config, "BACKUP_DATABASE_TIMEOUT_SECONDS", 300)))
+        postgres_snapshot(databases / "fargovpn.sql", timeout_seconds=int(getattr(config, "BACKUP_DATABASE_TIMEOUT_SECONDS", 300)))
         app_counts = _application_row_counts(_postgres_dsn_for_cli())
         _live_event("database", "Копия FargoVPN готова; таблица users проверена", progress=40, detail=json.dumps(app_counts, ensure_ascii=False))
 

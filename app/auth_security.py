@@ -1,18 +1,15 @@
 """Persistent login rate limiting for the web control panel."""
 from __future__ import annotations
 
-import db as database_adapter
-
 import hashlib
-import sqlite3
 import threading
 import time
-from contextlib import contextmanager
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Iterator
 
 import config
+import db as database_adapter
 from init_db import migrate as migrate_database
 
 # A separate per-IP bucket prevents attackers from bypassing the limit by
@@ -30,6 +27,13 @@ class LoginState:
     blocked_until: int = 0
     retry_after: int = 0
     blocks: int = 0
+
+
+@dataclass(frozen=True)
+class LoginAttempt:
+    checked: bool
+    authenticated: bool
+    state: LoginState
 
 
 def _db_path(db_path: str | Path | None = None) -> str:
@@ -50,6 +54,7 @@ def ensure_schema(db_path: str | Path | None = None) -> None:
             return
         migrate_database()
         _SCHEMA_READY.add(key)
+
 
 def _identity(ip_address: str, username: str) -> str:
     value = f"{str(ip_address or 'unknown').strip().lower()}\0{str(username or '').strip().lower()}"
@@ -76,6 +81,10 @@ def check_login(
     key = _identity(ip_address, username)
     with _connect(db_path) as connection:
         row = connection.execute("SELECT * FROM login_security WHERE identity=?", (key,)).fetchone()
+    return _state(row, now)
+
+
+def _state(row, now: int) -> LoginState:
     if not row:
         return LoginState(True)
     blocked_until = int(row["blocked_until"] or 0)
@@ -89,6 +98,101 @@ def check_login(
     )
 
 
+def _lock_bucket(connection, key: str):
+    row = connection.execute(
+        "SELECT * FROM login_security WHERE identity=? FOR UPDATE", (key,)
+    ).fetchone()
+    if row is not None:
+        return row
+    # A concurrent first attempt may insert the same identity. The upsert
+    # locks that row and returns its current counters, including any block.
+    return connection.execute(
+        """
+        INSERT INTO login_security(
+            identity,failures,first_failed_at,last_failed_at,blocked_until,blocks
+        ) VALUES(?,0,0,0,0,0)
+        ON CONFLICT(identity) DO UPDATE SET identity=excluded.identity
+        RETURNING *
+        """,
+        (key,),
+    ).fetchone()
+
+
+def _reserve(connection, row, now: int, settings: tuple[int, int, int, int]) -> LoginState:
+    attempts, window, base_block, max_block = settings
+    state = _state(row, now)
+    if not state.allowed:
+        return state
+    failures = state.failures
+    first = int(row["first_failed_at"] or 0)
+    blocks = state.blocks
+    if first <= 0 or now - first > window:
+        failures = 0
+        first = now
+    failures += 1
+    duration = 0
+    blocked_until = 0
+    if failures >= attempts:
+        blocks += 1
+        duration = min(max_block, base_block * (2 ** max(0, blocks - 1)))
+        blocked_until = now + duration
+        failures = 0
+        first = 0
+    connection.execute(
+        """
+        UPDATE login_security SET failures=?,first_failed_at=?,last_failed_at=?,
+            blocked_until=?,blocks=? WHERE identity=?
+        """,
+        (failures, first, now, blocked_until, blocks, row["identity"]),
+    )
+    return LoginState(duration == 0, failures, blocked_until, duration, blocks)
+
+
+def login_attempt(
+    ip_address: str,
+    username: str,
+    verify: Callable[[], bool],
+    *,
+    now: int | None = None,
+    db_path: str | Path | None = None,
+) -> LoginAttempt:
+    """Reserve both counters before calling the local password verifier.
+
+    Always lock the IP first. Keep both locks through verification and reset
+    so a success cannot erase a later concurrent failure. The last available
+    attempt can still succeed, even when its reservation starts a block.
+    """
+    ensure_schema(db_path)
+    ip_key = _identity(ip_address, GLOBAL_USERNAME_KEY)
+    user_key = _identity(ip_address, username)
+    with _connect(db_path) as connection:
+        ip_row = _lock_bucket(connection, ip_key)
+        stamp = int(now if now is not None else time.time())
+        ip_state = _state(ip_row, stamp)
+        if not ip_state.allowed:
+            # Do not create a bucket for each new name sent by a blocked IP.
+            user_row = connection.execute(
+                "SELECT * FROM login_security WHERE identity=?", (user_key,)
+            ).fetchone()
+            state = max(ip_state, _state(user_row, stamp), key=lambda item: item.retry_after)
+            return LoginAttempt(False, False, state)
+        rows = [ip_row]
+        if user_key != ip_key:
+            user_row = _lock_bucket(connection, user_key)
+            user_state = _state(user_row, stamp)
+            if not user_state.allowed:
+                return LoginAttempt(False, False, user_state)
+            rows.append(user_row)
+        settings = _settings()
+        charged = [_reserve(connection, row, stamp, settings) for row in rows]
+        if verify():
+            connection.execute(
+                "DELETE FROM login_security WHERE identity IN (?,?)", (ip_key, user_key)
+            )
+            return LoginAttempt(True, True, LoginState(True))
+        return LoginAttempt(True, False, max(charged, key=lambda item: item.retry_after))
+
+
 def record_failure(
     ip_address: str,
     username: str,
@@ -97,73 +201,25 @@ def record_failure(
     db_path: str | Path | None = None,
 ) -> LoginState:
     ensure_schema(db_path)
-    attempts, window, base_block, max_block = _settings()
-    now = int(now or time.time())
     key = _identity(ip_address, username)
     with _connect(db_path) as connection:
-        # Materialise the bucket first, then lock it.  SQLite's BEGIN IMMEDIATE
-        # is intentionally ignored by the PostgreSQL compatibility adapter and
-        # cannot protect concurrent login attempts.
-        connection.execute(
-            """
-            INSERT INTO login_security(
-                identity,failures,first_failed_at,last_failed_at,blocked_until,blocks
-            ) VALUES(?,0,0,0,0,0)
-            ON CONFLICT(identity) DO NOTHING
-            """,
-            (key,),
-        )
-        row = connection.execute(
-            "SELECT * FROM login_security WHERE identity=? FOR UPDATE", (key,)
-        ).fetchone()
-        failures = int(row["failures"] or 0) if row else 0
-        first = int(row["first_failed_at"] or 0) if row else 0
-        blocked_until = int(row["blocked_until"] or 0) if row else 0
-        blocks = int(row["blocks"] or 0) if row else 0
-
-        # An attempt made during an active block does not run another password
-        # hash and does not endlessly extend the lock.
-        if blocked_until > now:
-            return LoginState(False, failures, blocked_until, blocked_until - now, blocks)
-
-        if first <= 0 or now - first > window:
-            failures = 0
-            first = now
-        failures += 1
-        blocked_until = 0
-        if failures >= attempts:
-            blocks += 1
-            duration = min(max_block, base_block * (2 ** max(0, blocks - 1)))
-            blocked_until = now + duration
-            failures = 0
-            first = 0
-
-        connection.execute(
-            """
-            INSERT INTO login_security(
-                identity,failures,first_failed_at,last_failed_at,blocked_until,blocks
-            ) VALUES(?,?,?,?,?,?)
-            ON CONFLICT(identity) DO UPDATE SET
-                failures=excluded.failures,
-                first_failed_at=excluded.first_failed_at,
-                last_failed_at=excluded.last_failed_at,
-                blocked_until=excluded.blocked_until,
-                blocks=excluded.blocks
-            """,
-            (key, failures, first, now, blocked_until, blocks),
-        )
-    retry = max(0, blocked_until - now)
-    return LoginState(retry <= 0, failures, blocked_until, retry, blocks)
+        row = _lock_bucket(connection, key)
+        return _reserve(connection, row, int(now if now is not None else time.time()), _settings())
 
 
 def record_success(
     ip_address: str,
     username: str,
     *,
+    reset_ip: bool = False,
     db_path: str | Path | None = None,
 ) -> None:
     ensure_schema(db_path)
     with _connect(db_path) as connection:
+        if reset_ip:
+            ip_key = _identity(ip_address, GLOBAL_USERNAME_KEY)
+            _lock_bucket(connection, ip_key)
+            connection.execute("DELETE FROM login_security WHERE identity=?", (ip_key,))
         connection.execute("DELETE FROM login_security WHERE identity=?", (_identity(ip_address, username),))
 
 

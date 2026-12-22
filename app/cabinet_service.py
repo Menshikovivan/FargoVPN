@@ -222,7 +222,7 @@ def resolve_user_for_cabinet(tg_id: int, db_path: str | Path | None = None) -> d
                 "family_owner_has_subscription": any(
                     str(user.get(key) or "").strip() for key in ("uuid", "email", "sub_id")
                 ),
-                "family_owner_expiry_time": int(user.get("expiry_time") or 0),
+                "family_owner_expiry_time": user.get("expiry_time"),
                 "family_owner_enable": bool(user.get("enable", True)),
             }
         )

@@ -12,7 +12,6 @@ import time
 import json
 import secrets
 from pathlib import Path
-from urllib.parse import quote
 from datetime import datetime
 from time_utils import format_subscription_expiry, now_local
 from typing import Any, Awaitable, Callable
@@ -27,7 +26,6 @@ from aiogram.types import (
     Message,
     ReplyKeyboardMarkup,
     ReplyKeyboardRemove,
-    UsersShared,
     MenuButtonDefault,
 )
 from aiogram.utils.keyboard import InlineKeyboardBuilder
@@ -68,7 +66,6 @@ from services.subscriptions import (
     ensure_subscription_sync,
     recover_user_identity_sync,
     bind_database_user_tg_id_sync,
-    ensure_telegram_user_shell_sync,
 )
 from services.media import download_telegram_file
 from services.telegram_events import (
@@ -1267,7 +1264,6 @@ async def send_home(
         client = await get_client_from_panel(str(user.get("email") or ""))
         source = client or user
         expiry = int(source.get("expiry_time") or 0)
-        enabled = bool(source.get("enable", True))
         now_ms = int(time.time() * 1000)
         label = billing.subscription_label({**user, **source}, now_ms)
         status = billing.subscription_status_emoji(label)
@@ -2913,7 +2909,7 @@ async def run_admin_backup(message: Message) -> None:
             parse_mode="HTML",
             reply_markup=get_admin_menu(),
         )
-    except Exception as error:  # noqa: BLE001
+    except Exception:  # noqa: BLE001
         logger.exception("Ошибка запуска ручной резервной копии")
         await message.answer("Не удалось запустить резервную копию. Проверьте журнал службы.", reply_markup=get_admin_menu())
 
@@ -3458,8 +3454,8 @@ async def manual_grant_from_shared_user(msg: Message, state: FSMContext):
             metadata={"expiry_time": subscription.expiry_time, "source": "telegram_user_picker"},
             db_path=config.DB_PATH,
         )
-    except Exception:
-        pass
+    except Exception as exc:
+        logger.warning("Не удалось записать событие ручной выдачи (%s)", type(exc).__name__)
     with message_journal.service_message():
         await msg.answer(
             f"✅ Подписка {action} для <b>@{html.escape(username)}</b>.\n"
@@ -3503,6 +3499,7 @@ async def manual_grant_process(msg: Message, state: FSMContext):
             target_username,
             SUBSCRIPTION_DAYS,
             config.DB_PATH,
+            **({"manual_request_id": f"bot:{msg.from_user.id}:{msg.message_id}"} if target_tg_id == 0 else {}),
         )
     except Exception as error:
         logger.exception("Ошибка ручной выдачи для Telegram ID %s", target_tg_id)
@@ -3636,7 +3633,6 @@ async def main():
                     "",
                 ]
                 for item in items:
-                    username = str(item.get("username") or "").strip()
                     who = get_display_name(item, int(item.get('tg_id') or 0))
                     count = int(item.get("count") or 0)
                     preview = " ".join(str(item.get("preview") or "").split())[:140]

@@ -8,6 +8,7 @@
 """
 from __future__ import annotations
 
+import logging
 import os
 import re
 import shutil
@@ -133,8 +134,10 @@ def launch_detached(
             raise DetachedJobError("Нельзя писать журнал фоновой задачи через символическую ссылку")
         try:
             os.chmod(output_file, 0o600)
-        except OSError:
-            pass
+        except OSError as error:
+            # The worker may create its log only after systemd starts it.
+            if not isinstance(error, FileNotFoundError):
+                logging.getLogger(__name__).warning("Не удалось ограничить доступ к журналу фоновой задачи")
     errors: list[str] = []
     systemd_run = shutil.which("systemd-run")
     if systemd_run:

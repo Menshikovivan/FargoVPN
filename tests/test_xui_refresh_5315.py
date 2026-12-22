@@ -4,6 +4,7 @@ import importlib.util
 import json
 import logging
 import os
+import re
 from pathlib import Path
 import subprocess
 import sys
@@ -45,6 +46,7 @@ def exercise_panel():
 
     web.navigation = web.update_banner = lambda *a, **k: ""
     web.live_users = lambda: ([], {"stale": False})
+    original_get_user = web.get_user
     web.get_user = lambda _: {"email": "Sample", "enable": True}
     web.audit = web.user_events.safe_record_event = Mock()
     web.database = MagicMock()
@@ -101,6 +103,32 @@ def exercise_panel():
         assert rejection.status_code == 502 and secret not in rejection.text
         web.fetch_and_sync.assert_not_called()
 
+    with patch.object(web, "get_user", original_get_user):
+        cursor = web.database.return_value.__enter__.return_value.execute
+        cursor.return_value.fetchone.return_value = None
+        cursor.reset_mock()
+        assert client.get("/users/54321").status_code == 404
+        assert not any(
+            re.search(r"\b(?:INSERT|UPDATE|DELETE)\b", c.args[0], re.I)
+            for c in cursor.call_args_list
+        )
+    web.ensure_subscription_sync.reset_mock()
+    data = {"username": "Sample"}
+    assert client.post("/users/new", data=data, headers=csrf).status_code == 400
+    web.ensure_subscription_sync.assert_not_called()
+    pattern = r'name="manual_request_id" value="([a-zA-Z0-9_-]{32})"'
+    tokens = [re.search(pattern, client.get("/users/new").text)[1] for _ in range(2)]
+    assert tokens[0] != tokens[1]
+    data["manual_request_id"] = tokens[0]
+    web.ensure_subscription_sync.side_effect = [
+        SimpleNamespace(email="Sample", expiry_time=expires, created=True, tg_id=-123),
+        web.ManualRequestAlreadyProcessed("duplicate"),
+    ]
+    web.fetch_and_sync = Mock(return_value=fresh)
+    assert client.post("/users/new", data=data, headers=csrf, follow_redirects=False).status_code == 303
+    assert client.post("/users/new", data=data, headers=csrf).status_code == 409
+    assert [c.kwargs["manual_request_id"] for c in web.ensure_subscription_sync.call_args_list] == ["web:" + tokens[0]] * 2
+    web.fetch_and_sync.assert_called_once()
     exercise_binding(web, client, csrf, TimestampSigner(cfg.WEB_SECRET_KEY), secret)
 
 

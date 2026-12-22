@@ -11,11 +11,10 @@ import os
 import re
 import logging
 import time
-from dataclasses import dataclass
 from typing import Any, Iterable, Sequence
 
 from sqlalchemy import create_engine, text
-from sqlalchemy.engine import Connection, Engine, Row
+from sqlalchemy.engine import Connection, Engine
 from sqlalchemy.exc import DBAPIError
 
 _ENGINE: Engine | None = None
@@ -177,8 +176,10 @@ class CompatResult:
         self._prefetched = prefetched
         self._lastrowid = None
         if prefetched is not None:
-            try: self._lastrowid = prefetched[0]
-            except Exception: pass
+            try:
+                self._lastrowid = prefetched[0]
+            except Exception:
+                LOGGER.warning("Не удалось прочитать идентификатор добавленной записи")
     def fetchone(self):
         if self._prefetched is not None:
             row, self._prefetched = self._prefetched, None

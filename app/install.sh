@@ -251,14 +251,21 @@ preflight() {
   bash -n "$SRC/scripts/setup_postgresql.sh"
   [[ -f "$SRC/postgresql_rollback.py" ]] || { echo 'Неполный пакет: отсутствует postgresql_rollback.py' >&2; exit 1; }
   [[ -f "$SRC/pg_cli.py" ]] || { echo 'Неполный пакет: отсутствует pg_cli.py' >&2; exit 1; }
+  [[ -s "$SRC/requirements.txt" ]] || { echo 'Неполный пакет: отсутствуют требования Python.' >&2; exit 1; }
   [[ -f "$SRC/broadcast_worker.py" && -f "$SRC/broadcast_checkpoint.py" ]] || { echo 'Неполный пакет для возобновления рассылок' >&2; exit 1; }
 
-  python3 - <<'PY'
+  # Older panel workers also run the incoming installer. Reject an unsupported
+  # system Python before stopping services, taking backups or replacing files.
+  if ! python3 - <<'PY'
 import sys
-if sys.version_info < (3, 10):
-    raise SystemExit(f"Требуется Python 3.10 или новее; обнаружена версия {sys.version.split()[0]}")
+if sys.version_info < (3, 11):
+    raise SystemExit(f"Требуется Python 3.11 или новее. Обнаружена версия {sys.version.split()[0]}")
 print(f"Python {sys.version.split()[0]}: версия подходит")
 PY
+  then
+    write_update_status "failed" "Для установки требуется системный Python 3.11 или новее. Службы и файлы не изменены." 50 "preflight"
+    exit 1
+  fi
 
   if [[ ! -d /run/systemd/system ]]; then
     echo 'systemd не запущен. Для установки нужен обычный сервер Ubuntu/Debian, загруженный с systemd.' >&2
@@ -424,7 +431,7 @@ summary_postgresql() {
 for n in ast.parse(t).body:
     if isinstance(n, ast.Assign) and any(isinstance(x, ast.Name) and x.id=="DATABASE_URL" for x in n.targets):
         try: print(ast.literal_eval(n.value) or "")
-        except Exception: pass
+        except (ValueError, TypeError, SyntaxError): print("")
         break' 2>/dev/null || true)
     fi
   fi
@@ -520,10 +527,6 @@ print_update_summary() {
   echo '========================================'
 }
 
-summary_running preflight "Проверка Python/systemd/disk"
-preflight
-summary_ok preflight "Система готова к установке"
-
 write_update_status() {
   local state=$1
   local detail=${2:-}
@@ -539,8 +542,8 @@ lock_path = path.with_name(path.name + ".lock")
 with lock_path.open("a+") as lock_handle:
     try:
         os.chmod(lock_path, 0o600)
-    except OSError:
-        pass
+    except OSError as error:
+        print(f"Не удалось ограничить права файла блокировки обновления ({type(error).__name__})", file=sys.stderr)
     fcntl.flock(lock_handle.fileno(), fcntl.LOCK_EX)
     try:
         previous = json.loads(path.read_text(encoding="utf-8"))
@@ -583,6 +586,10 @@ with lock_path.open("a+") as lock_handle:
         tmp.unlink(missing_ok=True)
 PY
 }
+
+summary_running preflight "Проверка Python/systemd/disk"
+preflight
+summary_ok preflight "Система готова к установке"
 
 cleanup() {
   [[ -z ${PREUPDATE_BACKUP_PART:-} ]] || rm -f -- "$PREUPDATE_BACKUP_PART"
@@ -904,8 +911,8 @@ try:
             elif isinstance(value, (str, int, float)):
                 print(value)
             break
-except Exception:
-    pass
+except Exception as error:
+    print(f"Не удалось прочитать параметр конфигурации ({type(error).__name__})", file=sys.stderr)
 PY
 }
 
@@ -1301,7 +1308,7 @@ VPN_UPDATE_PROGRESS=75
 summary_running python "Проверяется Python-окружение и pip-зависимости"
 write_update_status "installing" "Проверяется Python-окружение" "$VPN_UPDATE_PROGRESS" "python"
 if [[ ! -x "$TARGET/.venv/bin/python" ]] \
-   || ! "$TARGET/.venv/bin/python" -c 'import sys; raise SystemExit(0 if sys.version_info >= (3, 10) else 1)' >/dev/null 2>&1; then
+   || ! "$TARGET/.venv/bin/python" -c 'import sys; raise SystemExit(0 if sys.version_info >= (3, 11) else 1)' >/dev/null 2>&1; then
   log_step "Создаётся новое виртуальное окружение Python"
   rm -rf "$TARGET/.venv"
   python3 -m venv "$TARGET/.venv"
@@ -1647,10 +1654,6 @@ elif configured_dsn.startswith("postgresql") and pg_reachable and pg_tables == 0
         dsn = configured_dsn
         if snapshot_db.is_file():
             source_db = snapshot_db
-        elif source_db.is_file():
-            pass
-        else:
-            source_db = Path("")
         if not source_db.is_file():
             raise SystemExit("Обнаружена пустая PostgreSQL, но legacy SQLite база для миграции не найдена.")
         try:
@@ -1677,8 +1680,10 @@ elif configured_dsn.startswith("postgresql") and pg_reachable and pg_tables == 0
         command = [sys.executable, str(migration_tool), "--sqlite", str(source_db), "--dsn-stdin", "--manifest", str(manifest), "--report", str(report), "--failure-report", str(durable_report), "--reset-target"]
         result = run_migration(command, dsn)
         if manifest.is_file():
-            try: shutil.copy2(manifest, durable_manifest)
-            except Exception: pass
+            try:
+                shutil.copy2(manifest, durable_manifest)
+            except OSError as error:
+                print(f"Не удалось сохранить копию манифеста миграции ({type(error).__name__})", file=sys.stderr)
         if result.returncode != 0:
             write_pg_state("migration_failed", dsn, sqlite_sha256=source_sha)
             raise SystemExit("SQLite → PostgreSQL завершился ошибкой. Старые службы не запускаются.")
@@ -1702,9 +1707,8 @@ else:
             raise SystemExit("Не найден scripts/setup_postgresql.sh; PostgreSQL миграция невозможна.")
         try:
             pg_setup.chmod(pg_setup.stat().st_mode | 0o700)
-        except OSError:
-            pass
-        import subprocess
+        except OSError as error:
+            print(f"Не удалось изменить права скрипта настройки PostgreSQL ({type(error).__name__})", file=sys.stderr)
         try:
             output = subprocess.check_output(
                 ["bash", str(pg_setup)],
@@ -1786,10 +1790,9 @@ else:
         result = run_migration(command, dsn)
         if manifest.is_file():
             try:
-                import shutil
                 shutil.copy2(manifest, durable_manifest)
-            except Exception:
-                pass
+            except OSError as error:
+                print(f"Не удалось сохранить копию манифеста миграции ({type(error).__name__})", file=sys.stderr)
         if result.returncode != 0:
             write_pg_state("migration_failed", dsn, sqlite_sha256=source_sha)
             print(f"❌ Подробный отчёт миграции сохранён: {durable_report}", file=sys.stderr)
@@ -1804,8 +1807,10 @@ else:
         for path_to_protect in (manifest, report, durable_report, durable_manifest, state_file):
             try:
                 path_to_protect.chmod(0o600)
-            except OSError:
-                pass
+            except FileNotFoundError:
+                continue  # Some reports are created only on failure.
+            except OSError as error:
+                print(f"Не удалось ограничить права отчёта миграции ({type(error).__name__})", file=sys.stderr)
         print("✓ SQLite → PostgreSQL миграция завершена; состояние сохранено вне каталога приложения.", file=sys.stderr)
 ensure("PUBLIC_PANEL_URL", str(literal("BOT_PANEL_URL", "") or ""))
 set_value("BACKUP_DIR", os.environ["BACKUP"])
