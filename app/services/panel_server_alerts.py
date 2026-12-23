@@ -3,6 +3,7 @@ import re
 
 from fastapi import HTTPException
 
+from services import node_alerts
 from services.server_alerts import SWITCHES, THRESHOLDS, enabled, recipient, setting
 
 
@@ -37,6 +38,33 @@ _RULES = {
     ),
 }
 
+_CAPACITIES = (
+    ("SERVER_ALERT_TRAFFIC_BY_MBIT", "Беларусь"),
+    ("SERVER_ALERT_TRAFFIC_LV_MBIT", "Латвия"),
+    ("SERVER_ALERT_TRAFFIC_DE_MBIT", "Германия"),
+)
+_NODE_RULES = {
+    "SERVER_ALERT_NODE_CONFIG_ENABLED": (
+        "Задержка применения настроек",
+        "Центр ждёт подтверждения от выхода или Xray сообщает об ошибке применения настроек.",
+        (("SERVER_ALERT_NODE_CONFIG_SECONDS", "Длительность, с"),),
+    ),
+    "SERVER_ALERT_TRAFFIC_ENABLED": (
+        "Загрузка канала",
+        "Приём или передача выше порога весь указанный период. В каждом замере учитывается большее из двух значений.",
+        (("SERVER_ALERT_TRAFFIC_PERCENT", "Порог, %"), ("SERVER_ALERT_TRAFFIC_SECONDS", "Длительность, с"),
+         *_CAPACITIES),
+    ),
+    "SERVER_ALERT_CLIENT_ENABLED": (
+        "Расход трафика клиента",
+        "Одна запись 3x-ui превысила лимит за последние минуты. Учитывается сумма загрузки и отправки. "
+        "В сообщении будут число таких клиентов и максимальный расход без имён.",
+        (("SERVER_ALERT_CLIENT_GIB", "Порог, ГиБ"), ("SERVER_ALERT_CLIENT_MINUTES", "Период, мин")),
+    ),
+}
+_LIMITS = {**THRESHOLDS, **node_alerts.THRESHOLDS}
+_ALL_RULES = {**_RULES, **_NODE_RULES}
+
 
 def _recipient_field(config):
     ids = dict.fromkeys(
@@ -63,25 +91,38 @@ def _recipient_field(config):
 
 
 def _number(config, key, label):
-    _, minimum, maximum = THRESHOLDS[key]
+    _, minimum, maximum = _LIMITS[key]
     name = key.lower()
-    value = setting(config, key)
+    value = (node_alerts.setting if key in node_alerts.THRESHOLDS else setting)(config, key)
+    preview = ""
+    if key in ("SERVER_ALERT_NODE_CONFIG_SECONDS", "SERVER_ALERT_TRAFFIC_SECONDS"):
+        preview = f'<output for="setting-{name}" data-duration hidden></output>'
     return f"""<div class="setting"><label for="setting-{name}">{label}</label>
       <input id="setting-{name}" type="number" inputmode="numeric" name="{name}"
-             value="{value}" min="{minimum}" max="{maximum}" step="1" required></div>"""
+             value="{value}" min="{minimum}" max="{maximum}" step="1" required>{preview}</div>"""
 
 
 def _rule(config, key):
-    title, hint, fields = _RULES[key]
+    title, hint, fields = _ALL_RULES[key]
     name = key.lower()
-    checked = " checked" if enabled(config, key) else ""
-    numbers = "".join(_number(config, field, label) for field, label in fields)
+    active = node_alerts.enabled if key in _NODE_RULES else enabled
+    checked = " checked" if active(config, key) else ""
+    numbers = "".join(_number(config, field, label) for field, label in fields if (field, label) not in _CAPACITIES)
+    capacity = ""
+    if key == "SERVER_ALERT_TRAFFIC_ENABLED":
+        capacity = f"""<div class="node-capacities" role="group" aria-labelledby="node-capacity-title">
+          <strong id="node-capacity-title">Скорость по тарифу, Мбит/с</strong>
+          <small>Укажите 0, чтобы отключить проверку канала для отдельного выхода.</small>
+          <div class="server-limits">{"".join(_number(config, *entry) for entry in _CAPACITIES)}</div>
+          <output id="node-traffic-preview" hidden></output>
+        </div>"""
     return f"""<div class="server-rule" role="group" aria-labelledby="{name}-title">
       <label class="server-switch" for="setting-{name}">
         <input id="setting-{name}" type="checkbox" role="switch" name="{name}" value="1"{checked}>
         <span><strong id="{name}-title">{title}</strong><small>{hint}</small></span>
       </label>
       <div class="server-limits">{numbers}</div>
+      {capacity}
     </div>"""
 
 
@@ -95,11 +136,22 @@ def form(config):
       {"".join(_rule(config, key) for key in SWITCHES)}
       <p class="muted">Пороги сохраняются и для выключенных правил.
       Нажмите «Сохранить настройки» внизу страницы. Уведомления браузера настраиваются отдельно.</p>
+    </section>
+    <section class="card full" id="node-telegram" aria-labelledby="node-telegram-title">
+      <h2 id="node-telegram-title">Выходы и клиенты · Telegram</h2>
+      <p class="muted">Уведомления получит администратор, выбранный в блоке «Сервер · Telegram».</p>
+      <input type="hidden" name="node_alerts_schema" value="1">
+      {"".join(_rule(config, key) for key in node_alerts.SWITCHES)}
     </section>"""
 
 
 def form_values(form, admin_ids):
     # Older pages have no block. On current pages an unchecked switch is absent.
+    new_fields = any(key.lower() in form for key in (*node_alerts.SWITCHES, *node_alerts.THRESHOLDS))
+    with_nodes = "node_alerts_schema" in form
+    if (new_fields or with_nodes) and (form.get("node_alerts_schema") != "1"
+            or form.get("server_alerts_present") != "1" or form.get("server_alerts_schema") != "2"):
+        raise HTTPException(400, "Обновите страницу настроек уведомлений")
     if "server_alerts_present" not in form:
         return {}
     schema = form.get("server_alerts_schema")
@@ -112,16 +164,16 @@ def form_values(form, admin_ids):
     if raw_id != "0" and (not re.fullmatch(r"[1-9][0-9]{0,18}", raw_id) or int(raw_id) not in admin_ids):
         raise HTTPException(400, "В разделе «Уведомления» выберите действующего администратора или режим «Авто»")
     values = {"SERVER_ALERT_ADMIN_ID": int(raw_id)}
-    for key in SWITCHES:
+    for key in (*SWITCHES, *(node_alerts.SWITCHES if with_nodes else ())):
         # A page opened in 5.4.3 cannot express a choice for the second DNS rule.
         if schema is None and key == "SERVER_ALERT_DNS_INVALID_ENABLED":
             continue
-        title, _, fields = _RULES[key]
+        title, _, fields = _ALL_RULES[key]
         if key.lower() in form and form[key.lower()] != "1":
             raise HTTPException(400, f"Проверьте переключатель «{title}»")
         values[key] = key.lower() in form
         for field, label in fields:
-            _, minimum, maximum = THRESHOLDS[field]
+            _, minimum, maximum = _LIMITS[field]
             raw = str(form.get(field.lower(), "")).strip()
             if not re.fullmatch(r"[0-9]{1,10}", raw) or not minimum <= int(raw) <= maximum:
                 raise HTTPException(400, f"«{title}», {label.lower()} — введите целое число от {minimum} до {maximum}")

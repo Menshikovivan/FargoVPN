@@ -21,6 +21,35 @@
       });
       recipient.addEventListener('change',syncWarning);
     }
+    const nodeRules=settingsForm.querySelector('#node-telegram');
+    if(nodeRules){
+      const percent=nodeRules.querySelector('[name="server_alert_traffic_percent"]');
+      const capacities=nodeRules.querySelectorAll('.node-capacities input');
+      const preview=nodeRules.querySelector('#node-traffic-preview');
+      const decimal=new Intl.NumberFormat('ru-RU',{maximumFractionDigits:2});
+      const refreshLimits=()=>{
+        for(const hint of nodeRules.querySelectorAll('[data-duration]')){
+          const input=hint.previousElementSibling;
+          const seconds=input.valueAsNumber;
+          hint.hidden=!input.validity.valid || seconds<60;
+          hint.textContent=hint.hidden?'':Math.floor(seconds/60)+' мин'+(seconds%60?' '+seconds%60+' с':'');
+        }
+        if(!percent || !preview) return;
+        preview.hidden=!percent.validity.valid;
+        preview.replaceChildren();
+        if(preview.hidden) return;
+        for(const input of capacities){
+          const metric=document.createElement('span');
+          const value=input.valueAsNumber;
+          const level=!input.validity.valid?'—':value===0?'выкл.':
+            '> '+decimal.format(value*percent.valueAsNumber/100)+' Мбит/с';
+          metric.textContent=input.labels[0].textContent+' '+level;
+          preview.append(metric);
+        }
+      };
+      nodeRules.addEventListener('input',refreshLimits);
+      refreshLimits();
+    }
     const season=settingsForm.querySelector('[name="bot_new_year_theme"]');
     const example=settingsForm.querySelector('.bot-season-example');
     if(season && example){

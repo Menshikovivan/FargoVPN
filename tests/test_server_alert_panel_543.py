@@ -177,6 +177,43 @@ def check_panel(work):
     post({**fields, "admin_ids": "11", "server_alert_admin_id": "0"})
     assert disk()["SERVER_ALERT_ADMIN_ID"] == 0 and not page().warning
 
+    # 5.4.8 uses the same recipient and form. Old tabs cannot uncheck new rules.
+    from services import node_alerts
+
+    def node_page():
+        html = client.get("/settings?tab=notifications").text
+        return Controls(html.split('id="node-telegram"', 1)[1].split('</section>', 1)[0]).inputs
+
+    controls = node_page()
+    assert controls["node_alerts_schema"]["value"] == "1"
+    for key in node_alerts.SWITCHES:
+        assert "checked" in controls[key.lower()]
+    for key, bounds in node_alerts.THRESHOLDS.items():
+        assert tuple(int(controls[key.lower()][k]) for k in ("value", "min", "max")) == bounds
+    submitted = {**fields, **{key: control["value"] for key, control in controls.items()}}
+    post(submitted)
+    persisted = disk()
+    assert all(persisted[f"SERVER_ALERT_TRAFFIC_{code}_MBIT"] == 250 for code in ("BY", "LV", "DE"))
+    assert persisted["SERVER_ALERT_NODE_CONFIG_SECONDS"] == persisted["SERVER_ALERT_TRAFFIC_SECONDS"] == 300
+    assert persisted["SERVER_ALERT_TRAFFIC_PERCENT"] == 80
+    assert persisted["SERVER_ALERT_CLIENT_GIB"] == 10 and persisted["SERVER_ALERT_CLIENT_MINUTES"] == 15
+    submitted.pop("server_alert_node_config_enabled")
+    submitted.update(server_alert_traffic_lv_mbit="0", server_alert_traffic_de_mbit="1000",
+                     server_alert_client_gib="14", server_alert_client_minutes="60")
+    post(submitted)
+    post(fields)
+    updated = node_page()
+    assert "checked" not in updated["server_alert_node_config_enabled"]
+    assert all("checked" in updated[f"server_alert_{k}_enabled"] for k in ("traffic", "client"))
+    assert [updated[f"server_alert_traffic_{key}_mbit"]["value"] for key in ("by", "lv", "de")] == ["250", "0", "1000"]
+    assert disk()["SERVER_ALERT_CLIENT_GIB"] == 14 and disk()["SERVER_ALERT_CLIENT_MINUTES"] == 60
+    for bad in ({"node_alerts_schema": "0"}, {"server_alert_traffic_lv_mbit": "-1"},
+                {"server_alert_traffic_enabled": "false"}, {"server_alert_traffic_percent": "101"},
+                {"server_alert_node_config_seconds": "29"}, {"server_alert_client_minutes": "61"},
+                {"server_alert_client_gib": "0.5"}, {"server_alert_traffic_de_mbit": ""}):
+        post({**submitted, **bad}, valid=False)
+    post({k: v for k, v in submitted.items() if k != "node_alerts_schema"}, valid=False)
+
 
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as directory:

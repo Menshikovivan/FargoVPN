@@ -73,13 +73,30 @@ def _rate(value):
     return (f"{value:.1f}".replace(".", ",") + " Мбит/с")
 
 
+def _country_hint(speed, now):
+    """Keep the original report usable when the optional history is unavailable."""
+    try:
+        from services.node_performance import report as exit_report
+        summary = exit_report(speed, now=now, history=False)
+        choice = summary.get("recommendation") or {}
+        key = choice.get("key")
+        if key in LOCATIONS and summary.get("measured_at") == speed.get("measured_at"):
+            return (f"<b>Сейчас рекомендуем «{LOCATIONS[key]}»</b>\n"
+                    "Проверки прошли без сбоев. У этого выхода лучшее сочетание "
+                    "скорости и свободных ресурсов. Профиль не изменён.\n\n")
+    except Exception as error:
+        logger.warning("Exit recommendation unavailable (%s)", type(error).__name__)
+    return "Пока нет уверенной рекомендации по стране.\n\n"
+
+
 def render(data: dict, now: int | None = None) -> str:
     """Only known labels, validated numbers and a timestamp may reach Telegram."""
     state = data.get("state")
     if state == "off":
         return "Почасовые замеры скорости отключены."
     when = data.get("measured_at")
-    age = (int(time.time()) if now is None else now) - when if type(when) is int else None
+    now = int(time.time()) if now is None else now
+    age = now - when if type(when) is int else None
     if state == "stale" or (state in ("ok", "partial") and age is not None and age > 3600):
         return "Последний замер старше часа. Дождитесь следующего почасового замера."
     if state not in ("ok", "partial") or age is None or age < 0 or when <= 0:
@@ -101,6 +118,7 @@ def render(data: dict, now: int | None = None) -> str:
     partial = "Часть направлений не удалось измерить.\n" if state == "partial" or valid < 6 else ""
     return (f"<b>Скорость VPN</b>\n{stamp} · Екатеринбург\n{partial}"
             "Последний часовой замер, по 8 МиБ в каждую сторону.\n\n"
+            + _country_hint(data, now)
             + "\n\n".join(rows)
             + "\n\nЭто замер между серверами, скорость на вашем устройстве может отличаться.")
 

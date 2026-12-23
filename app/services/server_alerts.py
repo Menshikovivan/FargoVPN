@@ -10,7 +10,10 @@ import os
 import tempfile
 import time
 from collections import deque
+from contextlib import suppress
 from pathlib import Path
+
+from services import node_alerts
 
 log = logging.getLogger(__name__)
 THRESHOLDS = {
@@ -69,6 +72,7 @@ class Monitor:
             rule for rule, key in zip(RULES, SWITCHES)
             if enabled(config, key)
         }
+        self.nodes = node_alerts.Tracker(config)
         self.limits = {k.removeprefix("SERVER_ALERT_"): setting(config, k) for k in THRESHOLDS}
         self.path = Path(path)
         self.owner = hashlib.sha256(str(self.target).encode()).hexdigest()
@@ -85,7 +89,7 @@ class Monitor:
             if self.path.stat().st_size <= 1024:
                 data = json.loads(self.path.read_bytes())
                 if data.get("owner") == self.owner and self.target:
-                    self.active = self.enabled.intersection(data["active"])
+                    self.active = (self.enabled | self.nodes.enabled).intersection(data["active"])
                     # The pre-split DNS incident may have been caused by either category.
                     if data.get("dns_schema") != 2:
                         self.active.difference_update(("DNS", "DNS_INVALID"))
@@ -204,7 +208,7 @@ class Monitor:
     def changes(self, point):
         now = point["ts"]
         values = self.conditions(point)
-        updates = {}
+        updates = self.nodes.changes(point, self.active, CLEAR_SECONDS)
         for rule in RULES:
             if rule not in self.enabled or rule not in values:
                 self.healthy.pop(rule, None)
@@ -220,7 +224,7 @@ class Monitor:
         return updates
 
     async def dispatch(self, bot, point):
-        if not self.target or not self.enabled:
+        if not self.target or not (self.enabled or self.nodes.enabled):
             return
         updates = self.changes(point)
         now = point["ts"]
@@ -271,20 +275,36 @@ class Monitor:
 
 
 async def run(bot, config):
-    """Run separately from request handlers and the slower cascade monitor."""
-    from services import server_metrics
+    """Keep collecting exit history independently of Telegram delivery settings."""
     monitor = Monitor(config)
+    pending = {}
+    clients = bool(monitor.target and "CLIENT" in monitor.nodes.enabled)
+    worker = asyncio.create_task(node_alerts.poll(config, clients, pending))
+    try:
+        await monitor.checkpoint()
+        if monitor.target and (monitor.enabled or monitor.nodes.enabled):
+            await _watch(bot, monitor, pending)
+        else:
+            await worker
+    finally:
+        worker.cancel()
+        with suppress(asyncio.CancelledError):
+            await worker
+
+
+async def _watch(bot, monitor, pending):
+    from services import server_metrics
     previous = None
     next_tick = time.monotonic()
     report_after = 0
     while True:
         try:
             await monitor.checkpoint()
-            if not monitor.target or not monitor.enabled:
-                return
             point = await asyncio.to_thread(server_metrics.collect, previous, enabled=monitor.enabled)
             previous = point
-            await monitor.dispatch(bot, point)
+            sample = {**point, **pending}
+            pending.clear()
+            await monitor.dispatch(bot, sample)
         except Exception as exc:
             if time.monotonic() >= report_after:
                 log.warning("Мониторинг сервера. Ошибка проверки (%s)", type(exc).__name__)

@@ -5762,20 +5762,35 @@ def reset_payment_processing(request: Request, payment_id: int, csrf_token: str 
     return RedirectResponse(_payment_url(request), 303)
 
 
+def _exit_performance(speed=None, *, hours=24):
+    """Keep the saved speed and disk report available during a collector outage."""
+    try:
+        from services import node_performance
+        return node_performance.report(speed, hours=hours)
+    except Exception as exc:
+        LOGGER.warning("Could not read exit load history (%s)", type(exc).__name__)
+        return {"nodes": [], "recommendation": None, "note": "История нагрузки временно недоступна."}
+
+
 @app.get("/api/monitoring/history")
 def monitoring_history(request: Request, hours: int = 24):
     require_auth(request)
     if hours not in (24, 168, 720):
         raise HTTPException(400, "Выберите сутки, неделю или 30 дней")
     from services import monitor_history
-    return JSONResponse(monitor_history.history(hours=hours), headers={"Cache-Control": "no-store"})
+    data = monitor_history.history(hours=hours)
+    if hours != 24:
+        data["node_performance"] = _exit_performance(hours=hours)
+    return JSONResponse(data, headers={"Cache-Control": "no-store"})
 
 
 @app.get("/api/monitoring/cascades")
 def monitoring_cascades(request: Request):
     require_auth(request)
     from services import cascade_monitor, speed_report
-    return JSONResponse({**cascade_monitor.snapshot(), "speed": speed_report.latest()},
+    speed = speed_report.latest()
+    return JSONResponse({**cascade_monitor.snapshot(), "speed": speed,
+                         "node_performance": _exit_performance(speed)},
                         headers={"Cache-Control": "no-store"})
 
 

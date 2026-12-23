@@ -266,3 +266,78 @@
   #mon-history .history-legend strong { grid-column: 2; }
   #mon-history .history-plot { grid-template-rows: 88px auto; }
 }
+
+/* A value and its unit always stay together, even inside narrow cards. */
+#mon-cascades #cascade-speed-table td,
+#cascade-load :is(dd, time, .load-health span),
+#mon-history :is(.history-caption time, .history-legend strong, .history-x span, .history-y span) {
+  white-space: nowrap;
+  word-break: normal;
+  overflow-wrap: normal;
+  font-variant-numeric: tabular-nums;
+}
+#cascade-load {
+  margin-top: 16px;
+  padding-top: 16px;
+  border-top: 1px solid var(--line-soft);
+  container-type: inline-size;
+}
+#cascade-load p, #cascade-load time, #cascade-load .load-health {
+  margin: 6px 0 0;
+  line-height: 1.45;
+  font-size: 13px;
+  color: var(--muted);
+}
+#cascade-load .load-summary { color: var(--text); overflow-wrap: anywhere; }
+#cascade-load .load-summary strong { color: var(--cyan); }
+#cascade-load .load-grid, #mon-history .history-load-grid {
+  display: grid;
+  margin-top: 12px;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 12px;
+}
+#cascade-load .load-node {
+  min-width: 0;
+  padding: 12px;
+  background: var(--surface-3);
+  border: 1px solid var(--line-soft);
+  border-radius: var(--radius-sm);
+}
+#cascade-load h4 { margin: 0; font-size: 16px; }
+#cascade-load dl {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 6px 12px;
+  margin: 12px 0 0;
+}
+#cascade-load dt { color: var(--muted); font-size: 13px; }
+#cascade-load dd { margin: 1px 0 0; font-size: 17px; font-weight: 650; color: var(--text); }
+#cascade-load .load-health { display: flex; flex-wrap: wrap; gap: 2px 12px; }
+#cascade-load time { display: block; font-size: 12px; }
+#mon-history .history-load-head, #mon-history .history-subtitle {
+  margin: 16px 0 0;
+  padding-top: 14px;
+  border-top: 1px solid var(--line-soft);
+}
+#mon-history .history-load-head h3, #mon-history .history-subtitle { font-size: 16px; line-height: 1.4; }
+#mon-history .history-load-head h3 { margin: 0; }
+#mon-history .history-modes { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+#mon-history .history-load-grid .history-panel { padding: 12px; }
+#mon-history .history-load-grid .history-legend { gap: 4px 12px; }
+#mon-history .history-load-grid .history-legend span { flex-wrap: wrap; }
+@container (max-width: 800px) {
+  #cascade-load .load-grid, #mon-history .history-load-grid { grid-template-columns: minmax(0, 1fr); gap: 8px; }
+}
+@container (min-width: 480px) and (max-width: 800px) {
+  #cascade-load dl { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+}
+@container (max-width: 330px) {
+  #cascade-load dd { font-size: 15px; }
+  #mon-history .history-load-grid .history-legend strong { grid-column: 1/-1; }
+}
+@container (max-width: 240px) {
+  #mon-history .history-x span:nth-child(2) { display: none; }
+}
+@media (max-width: 360px) {
+  #mon-cascades #cascade-speed-table td { font-size: 12px; }
+}

@@ -162,10 +162,25 @@ for enabled in (False, True):
 
 # The separate connection save, monitoring and user card must keep their authorization boundaries.
 from services import monitor_history, car_memes
+from services import node_performance, cascade_monitor, speed_report
 monitor_history.history = lambda hours: dict(hours=hours, speed=[], disk=[])
+node_performance.report = lambda speed=None, hours=24: dict(hours=hours, nodes=[])
+cascade_monitor.snapshot = lambda: dict(state="ok")
+speed_report.latest = lambda: dict(state="partial", nodes=[])
+response = client.get("/api/monitoring/cascades")
+assert response.json()["node_performance"]["hours"] == 24 and "no-store" in response.headers["cache-control"]
+assert TestClient(web.app).get("/api/monitoring/cascades").status_code in (401, 303)
 for h in (24, 168, 720):
     response = client.get("/api/monitoring/history", params={"hours": h})
     assert response.json()["hours"] == h and "no-store" in response.headers["cache-control"]
+    if h != 24:
+        assert response.json()["node_performance"]["hours"] == h
+def failed_history(*args, **kwargs):
+    raise OSError("private.example")
+node_performance.report = failed_history
+response = client.get("/api/monitoring/cascades")
+assert response.json()["speed"]["state"] == "partial" and "private.example" not in response.text
+assert response.json()["node_performance"]["recommendation"] is None
 assert client.get("/api/monitoring/history?hours=1").status_code == 400
 assert TestClient(web.app).get("/api/monitoring/history").status_code in (401, 303)
 assert "push-cascade-health" in check_page("off")
