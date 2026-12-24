@@ -1,0 +1,26 @@
+[Unit]
+Description=FargoVPN external cascade check
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+DynamicUser=yes
+StateDirectory=fargovpn-cascade-watch
+StateDirectoryMode=0700
+LoadCredential=routes.json:/etc/fargovpn-cascade-watch/routes.json
+LoadCredential=bot-token:/etc/fargovpn-cascade-watch/bot-token
+ExecStart=/usr/local/lib/fargovpn-cascade-watch/python3 -I -B /usr/local/lib/fargovpn-cascade-watch/watch.py
+TimeoutStartSec=55s
+UMask=0077
+NoNewPrivileges=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+CapabilityBoundingSet=
+LimitCORE=0

@@ -5,7 +5,7 @@ import json
 import sqlite3
 import sys
 from types import SimpleNamespace
-from unittest.mock import Mock, MagicMock
+from unittest.mock import Mock, MagicMock, patch
 
 import pytest
 
@@ -94,7 +94,8 @@ def test_default_thresholds_direction_duration_restart_recovery(tmp_path, bot):
 
 
 def test_bad_samples_do_not_advance_the_timer_and_capacity_zero_disables(tmp_path):
-    monitor = alerts.Monitor(config(SERVER_ALERT_TRAFFIC_BY_MBIT=0, SERVER_ALERT_TRAFFIC_LV_MBIT=1,
+    monitor = alerts.Monitor(config(SERVER_ALERT_XRAY_DOWN_ENABLED=False,
+                                    SERVER_ALERT_TRAFFIC_BY_MBIT=0, SERVER_ALERT_TRAFFIC_LV_MBIT=1,
                                     SERVER_ALERT_TRAFFIC_SECONDS=60, SERVER_ALERT_NODE_CONFIG_SECONDS=60),
                              tmp_path / "events")
     assert "TRAFFIC:by" not in monitor.nodes.enabled
@@ -113,7 +114,8 @@ def test_bad_samples_do_not_advance_the_timer_and_capacity_zero_disables(tmp_pat
 
 
 def test_client_window_is_per_record_strict_and_does_not_store_identity(tmp_path, bot):
-    cfg = config(SERVER_ALERT_NODE_CONFIG_ENABLED=False, SERVER_ALERT_TRAFFIC_ENABLED=False)
+    cfg = config(SERVER_ALERT_NODE_CONFIG_ENABLED=False, SERVER_ALERT_TRAFFIC_ENABLED=False,
+                 SERVER_ALERT_NODE_OFFLINE_ENABLED=False, SERVER_ALERT_XRAY_DOWN_ENABLED=False)
     path = tmp_path / "events"
     monitor = alerts.Monitor(cfg, path)
     window = fleet.ClientWindow(cfg)
@@ -155,7 +157,7 @@ def test_client_resets_duplicates_and_gaps_are_unknown():
 
 
 def test_stopped_core_or_reported_error_cannot_close_a_channel_incident(tmp_path):
-    monitor = alerts.Monitor(config(), tmp_path / "events")
+    monitor = alerts.Monitor(config(SERVER_ALERT_XRAY_DOWN_ENABLED=False), tmp_path / "events")
     monitor.active.add("TRAFFIC:by")
     for offset, state, error in ((0, "stop", False), (30, "stop", False),
                                  (60, "running", True), (90, "running", True),
@@ -243,3 +245,210 @@ def test_single_poll_per_cycle_and_gap_on_exception(monkeypatch, clients):
     assert record.call_args_list[1].args == ([],)
     assert all(c.args == ("GET", "panel/api/nodes/list") for c in request.call_args_list)
     assert sample.call_count == (2 if clients else 0)
+
+
+@pytest.mark.parametrize("status", ["offline", "stale"])
+def test_offline_needs_polls_not_moving_heartbeats(status, tmp_path, bot):
+    monitor = alerts.Monitor(config(), tmp_path / "events")
+    lost = row(START - 100, status=status)
+    dispatch(bot, monitor, *({"ts": START + n, "nodes": [lost]} for n in (0, 30, 60)))
+    assert not bot.messages
+    dispatch(bot, monitor, {"ts": START + 90, "nodes": [lost]},
+             {"ts": START + 120, "nodes": [lost]})
+    assert monitor.active == {"NODE_OFFLINE:by"} and len(bot.messages) == 1
+    assert "90 с" in bot.messages[0][1] and "PRIVATE" not in bot.messages[0][1]
+    dispatch(bot, monitor, tick(START + 150),
+             {"ts": START + 180, "nodes": [row(START + 150)]},
+             {"ts": START + 210, "nodes": []}, tick(START + 240))
+    assert len(bot.messages) == 1
+    dispatch(bot, monitor, tick(START + 270))
+    assert len(bot.messages) == 2 and not monitor.active
+
+
+def test_panel_loss_is_one_incident_not_exit_failure(tmp_path, bot):
+    monitor = alerts.Monitor(config(), tmp_path / "events")
+    dispatch(bot, monitor, *({"ts": START + t, "nodes": []} for t in (0, 30, 60, 90)))
+    assert monitor.active == {"NODE_POLL"}
+    assert "неизвестна" in bot.messages[0][1]
+    dispatch(bot, monitor, tick(START + 120), tick(START + 150))
+    assert not monitor.active and len(bot.messages) == 2
+
+
+@pytest.mark.parametrize("placeholder", [False, True])
+def test_missing_known_exit_among_good_replies(tmp_path, bot, placeholder):
+    monitor = alerts.Monitor(config(), tmp_path / "events")
+
+    def fleet_tick(offset, missing=False):
+        ts = START + offset
+        rows = [row(ts, code) for code in ("by", "de")]
+        if not missing:
+            rows.append(row(ts, "lv"))
+        elif placeholder:
+            rows.append(row(None, "lv", status="unknown"))
+        return {"ts": ts, "nodes": rows}
+
+    dispatch(bot, monitor, fleet_tick(0), *(fleet_tick(n, True) for n in (30, 60, 90)))
+    assert not bot.messages
+    dispatch(bot, monitor, fleet_tick(120, True), fleet_tick(150, True), fleet_tick(180))
+    assert monitor.active == {"NODE_OFFLINE:lv"} and len(bot.messages) == 1
+    text = bot.messages[0][1]
+    assert "Латвия" in text and "Нет данных" in text and "90 с" in text
+    dispatch(bot, monitor, fleet_tick(210))
+    assert not monitor.active and len(bot.messages) == 2
+
+
+def test_single_exit_installation_never_assumes_other_exits(tmp_path, bot):
+    monitor = alerts.Monitor(config(), tmp_path / "events")
+    dispatch(bot, monitor, *({"ts": t, "nodes": [row(t), row(None, "lv", status="unknown")]}
+                             for t in range(START, START + 300, 30)))
+    assert not bot.messages
+
+
+@pytest.mark.parametrize("first_reply", [True, False])
+def test_hung_worker_without_responses_gets_one_fleet_alert(tmp_path, bot, first_reply):
+    monitor = alerts.Monitor(config(), tmp_path / "events")
+    if first_reply:
+        dispatch(bot, monitor, tick(START))
+    dispatch(bot, monitor, *({"ts": START + n, "node_watch_since": START} for n in (0, 30, 60, 89)))
+    assert not bot.messages
+    dispatch(bot, monitor, *({"ts": START + n, "node_watch_since": START} for n in (90, 120, 150)))
+    assert monitor.active == {"NODE_POLL"} and len(bot.messages) == 1
+    dispatch(bot, monitor, tick(START + 180), tick(START + 210))
+    assert not monitor.active and len(bot.messages) == 2
+
+
+@pytest.mark.parametrize("state,error", [("stop", False), ("stopped", None), ("failed", None),
+                                        ("error", False), ("running", True)])
+def test_xray_independent_short_gap_and_no_false_recovery(tmp_path, bot, state, error):
+    monitor = alerts.Monitor(config(SERVER_ALERT_NODE_CONFIG_ENABLED=False), tmp_path / "events")
+    bad = dict(xray_state=state, xray_error=error)
+    dispatch(bot, monitor, tick(START, **bad), {"ts": START + 30, "nodes": []},
+             tick(START + 60, **bad))
+    assert monitor.active == {"XRAY_DOWN:by"} and "Xray" in bot.messages[0][1]
+    dispatch(bot, monitor, tick(START + 90, xray_error=None), tick(START + 120, status="offline"),
+             tick(START + 150), tick(START + 180, xray_state="unknown"), tick(START + 210))
+    assert len(bot.messages) == 1
+    dispatch(bot, monitor, tick(START + 240))
+    assert len(bot.messages) == 2 and not monitor.active
+
+
+def test_old_polls_replayed_heartbeats_and_simultaneous_incidents(tmp_path, bot):
+    monitor = alerts.Monitor(config(), tmp_path / "events")
+    frozen = row(START, xray_state="stopped")
+    dispatch(bot, monitor, tick(START - 200, xray_state="stopped", status="offline"),
+             {"ts": START - 170, "nodes": [frozen], "observed_at": START},
+             {"ts": START, "nodes": [frozen]}, {"ts": START + 30, "nodes": [frozen]})
+    assert not bot.messages
+    dispatch(bot, monitor, tick(START + 60, xray_state="stopped"))
+    assert monitor.active == {"XRAY_DOWN:by"}
+    dispatch(bot, monitor, *(tick(START + t, status="offline") for t in (90, 120, 150, 180)))
+    assert monitor.active == {"XRAY_DOWN:by", "NODE_OFFLINE:by"}
+    dispatch(bot, monitor, tick(START + 210, xray_state="stopped"), tick(START + 240, xray_state="stopped"))
+    assert monitor.active == {"XRAY_DOWN:by"}
+
+
+def test_backoff_survives_restart_and_reports_transient_outage(tmp_path, bot):
+    path = tmp_path / "events"
+    monitor = alerts.Monitor(config(), path)
+    bot.failing = True
+    dispatch(bot, monitor, tick(START, xray_state="stopped"), tick(START + 30, xray_state="stopped"))
+    assert "PRIVATE" not in path.read_text() and "Беларусь" not in path.read_text()
+    monitor = alerts.Monitor(config(), path)
+    bot.failing = False
+    dispatch(bot, monitor, tick(START + 40), tick(START + 70))
+    assert not bot.messages and not monitor.active
+    monitor = alerts.Monitor(config(), path)
+    dispatch(bot, monitor, {"ts": START + 90}, {"ts": START + 100})
+    assert len(bot.messages) == 1 and not monitor.active
+    text = bot.messages[0][1]
+    assert "Предупреждение" in text and "Восстановление" in text and "Беларусь" in text
+    assert "Xray" in text and "UTC" in text and not json.loads(path.read_bytes())["pending"]
+
+
+def test_undelivered_alert_never_changes_owner_or_bypasses_disabled_rule(tmp_path, bot):
+    for index, cfg in enumerate((config(SERVER_ALERT_ADMIN_ID=101), config(SERVER_ALERT_XRAY_DOWN_ENABLED=False))):
+        path = tmp_path / str(index)
+        bot.failing = True
+        monitor = alerts.Monitor(config(), path)
+        dispatch(bot, monitor, tick(START, xray_state="error"), tick(START + 30, xray_state="error"))
+        bot.failing = False
+        monitor = alerts.Monitor(cfg, path)
+        dispatch(bot, monitor, {"ts": START + 100}, {"ts": START + 130})
+        assert not bot.messages and not monitor.active and not json.loads(path.read_bytes())["pending"]
+
+
+def test_flapping_and_malformed_queue_are_bounded_and_no_free_text(tmp_path, bot):
+    path = tmp_path / "events"
+    monitor = alerts.Monitor(config(), path)
+    for i in range(500):
+        monitor.outbox.enqueue({"CLIENT": (i % 2 == 0, "SECRET")}, START + i)
+    monitor.dirty = True
+    monitor.persist()
+    assert path.stat().st_size < 500 and "SECRET" not in path.read_text()
+    saved = json.loads(path.read_bytes())
+    saved["pending"]["UNKNOWN:PRIVATE"] = [START, START, 1, True]
+    saved["pending"]["NODE_OFFLINE:by"] = [START, "SECRET", 1, True]
+    path.write_text(json.dumps(saved))
+    monitor = alerts.Monitor(config(), path)
+    dispatch(bot, monitor, {"ts": START + 520})
+    text = bot.messages[0][1]
+    assert len(bot.messages) == 1 and "500" in text and "PRIVATE" not in text and "SECRET" not in text
+
+
+def test_local_status_never_uses_external_fallback_or_error_text(monkeypatch):
+    base = "http://127.0.0.1:2053"
+    response = {"success": True, "obj": {"xray": {"state": "running"}}}
+    request = Mock(return_value=response)
+    api = SimpleNamespace(_base_url=lambda: "https://panel.example", request_json_sync=request)
+    monkeypatch.setattr("services.xui_api", api, raising=False)
+    assert fleet._read_local_xray() is None
+    request.assert_not_called()
+    api._base_url = lambda: base
+    assert fleet._read_local_xray() is False
+    request.assert_called_once_with("GET", "panel/api/server/status", timeout=3.0, local_base_url=base)
+    for state in ("stop", "stopped", "failed", "error"):
+        response["obj"] = {"xray": {"state": state, "errorMsg": "PRIVATE"}}
+        assert fleet._read_local_xray() is True
+    for value in (None, {}, {"xray": {}}, {"xray": {"state": "running", "error": "PRIVATE"}},
+                  {"xray": {"state": "unknown"}}, {"unavailableMetrics": ["xray"], "xray": {"state": "stop"}}):
+        response["obj"] = value
+        assert fleet._read_local_xray() is None
+
+
+def test_local_xray_ignores_missing_pid_and_unknown_status_and_restores_queue(tmp_path, bot):
+    def local(seconds, down):
+        return dict(ts=START + seconds, xray_id=None,
+                    local_xray_ts=START + seconds, local_xray_down=down)
+
+    path = tmp_path / "events"
+    monitor = alerts.Monitor(config(), path)
+    dispatch(bot, monitor, local(0, None), local(30, None), local(60, True))
+    assert not bot.messages
+    bot.failing = True
+    dispatch(bot, monitor, local(90, True))
+    bot.failing = False
+    monitor = alerts.Monitor(config(), path)
+    dispatch(bot, monitor, local(150, None), local(180, False), local(210, None), local(240, False))
+    assert len(bot.messages) == 1 and "Москва" in bot.messages[0][1]
+    assert monitor.active == {"XRAY_DOWN:msk"}
+    dispatch(bot, monitor, local(270, False))
+    assert len(bot.messages) == 2 and not monitor.active
+    monitor = alerts.Monitor(config(SERVER_ALERT_XRAY_DOWN_ENABLED=False), path)
+    dispatch(bot, monitor, local(300, True), local(330, True))
+    assert len(bot.messages) == 2 and not monitor.active
+
+
+def test_immediate_and_replayed_times_follow_panel_zone():
+    from services.alert_outbox import Outbox
+    with patch.dict(sys.modules, {"config": SimpleNamespace(WEB_TIMEZONE="Asia/Yekaterinburg")}):
+        sys.modules.pop("time_utils", None)
+        first = 1_767_225_600  # 2026-01-01 00:00:00 UTC
+        box = Outbox()
+        box.enqueue({"CPU": (True, "CPU")}, first)
+        assert "01.01 05:00:00 UTC+05:00" in box.batch(first, False)["CPU"][1]
+        box.enqueue({"CPU": (False, "CPU")}, first + 30)
+        restored = Outbox()
+        restored.restore(box.dump(), {"CPU"}, set())
+        text = restored.batch(first + 60, False)["CPU"][1]
+        assert "01.01 05:00:00 UTC+05:00" in text
+        assert "01.01 05:00:30 UTC+05:00" in text

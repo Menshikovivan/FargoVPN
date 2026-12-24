@@ -9,10 +9,13 @@ import math
 from pathlib import Path
 import sqlite3
 import time
+from urllib.parse import urlsplit
 
 
 log = logging.getLogger(__name__)
 THRESHOLDS = {
+    "SERVER_ALERT_NODE_OFFLINE_SECONDS": (90, 30, 3600),
+    "SERVER_ALERT_XRAY_DOWN_SECONDS": (30, 30, 3600),
     "SERVER_ALERT_NODE_CONFIG_SECONDS": (300, 30, 3600),
     "SERVER_ALERT_TRAFFIC_PERCENT": (80, 1, 100),
     "SERVER_ALERT_TRAFFIC_SECONDS": (300, 30, 3600),
@@ -22,7 +25,7 @@ THRESHOLDS = {
     "SERVER_ALERT_CLIENT_GIB": (10, 1, 100000),
     "SERVER_ALERT_CLIENT_MINUTES": (15, 1, 60),
 }
-RULES = ("NODE_CONFIG", "TRAFFIC", "CLIENT")
+RULES = ("NODE_OFFLINE", "XRAY_DOWN", "NODE_CONFIG", "TRAFFIC", "CLIENT")
 SWITCHES = tuple(f"SERVER_ALERT_{rule}_ENABLED" for rule in RULES)
 # Never put an API-supplied label, address or error message in Telegram or on disk.
 EXITS = {"by": "Беларусь", "lv": "Латвия", "de": "Германия"}
@@ -47,7 +50,7 @@ def _number(value):
 
 
 class Tracker:
-    """Track one incident per exit and rule. Only distinct heartbeats advance a window."""
+    """Track each rule independently. Availability needs polls, metrics need heartbeats."""
 
     def __init__(self, config):
         self.capacity = {
@@ -62,12 +65,30 @@ class Tracker:
             if rule != "TRAFFIC" or self.capacity[code]
         )
         self.enabled = {key for _, _, key in self.keys}
+        if enabled(config, "SERVER_ALERT_NODE_OFFLINE_ENABLED"):
+            self.enabled.add("NODE_POLL")
+        if enabled(config, "SERVER_ALERT_XRAY_DOWN_ENABLED"):
+            self.enabled.add("XRAY_DOWN:msk")
         if enabled(config, "SERVER_ALERT_CLIENT_ENABLED"):
             self.enabled.add("CLIENT")
-        self.config_seconds = setting(config, "SERVER_ALERT_NODE_CONFIG_SECONDS")
+        self.duration = {
+            rule: setting(config, f"SERVER_ALERT_{rule}_SECONDS") for rule in RULES if rule != "CLIENT"
+        }
         self.percent = setting(config, "SERVER_ALERT_TRAFFIC_PERCENT")
-        self.traffic_seconds = setting(config, "SERVER_ALERT_TRAFFIC_SECONDS")
         self.samples = {}
+        self.last_poll = None
+        self.heartbeats = {}
+
+    def _xray(self, row, ts):
+        state = row.get("xray_state")
+        error = row.get("xray_error")
+        if state in ("stop", "stopped"):
+            return True, "Xray остановлен", ts
+        if state in ("error", "failed") or error is True:
+            return True, "Xray сообщает об ошибке", ts
+        if state == "running" and error is False:
+            return False, "Xray снова работает без ошибок", ts
+        return None
 
     def _configuration(self, row, ts):
         dirty = row.get("config_dirty")
@@ -76,7 +97,7 @@ class Tracker:
         if running and error is True:
             return True, "Xray сообщает об ошибке применения конфигурации", ts
         if dirty is True:
-            # configDirtyAt survives a lost poll. Never count that gap as observed time.
+            # Never backdate the incident to an unverified configDirtyAt.
             return True, "Ожидается применение конфигурации", ts
         if dirty is False and running and error is False:
             return False, "Задержки применения конфигурации больше нет. Xray работает", ts
@@ -96,9 +117,40 @@ class Tracker:
                   f"Порог {self.percent}% от {capacity} Мбит/с")
         return alarm, detail, ts
 
-    def changes(self, point, active, clear_seconds):
-        now = point["ts"]
+    def _unknown(self, key, now):
+        # A single missing poll is not a clean sample. Retain the start of an
+        # alarm across a short gap, but require a new unbroken recovery series.
+        prior = self.samples.get(key)
+        if prior and (not prior[1] or now - prior[0] > MAX_NODE_GAP):
+            self.samples.pop(key)
+
+    def _poll_timeout(self, point, now, active, updates):
+        # A blocked worker cannot even submit an empty list. The local metrics
+        # loop still ticks. It can flag silence but cannot confirm recovery.
+        since = self.last_poll if self.last_poll is not None else point.get("node_watch_since")
+        prior = self.samples.get("NODE_POLL")
+        if prior and prior[1]:
+            since = prior[2]
+        if ("NODE_POLL" in self.enabled and _number(since)
+                and now - since >= self.duration["NODE_OFFLINE"]):
+            self.samples["NODE_POLL"] = (now, True, since)
+            if "NODE_POLL" not in active:
+                updates["NODE_POLL"] = (True, "Нет новых ответов 3x-ui. Доступность выходов неизвестна.")
+
+    def changes(self, point, active, clear_seconds, *, now=None):
+        now = point["ts"] if now is None else now
         updates = {}
+        key = "XRAY_DOWN:msk"
+        if key in self.enabled and "local_xray_down" in point:
+            ts, alarm = point.get("local_xray_ts"), point["local_xray_down"]
+            if type(alarm) is not bool or not _number(ts) or not 0 < ts <= now <= ts + MAX_NODE_GAP:
+                self._unknown(key, now)
+            elif (self._confirmed(key, ts, alarm, self.duration["XRAY_DOWN"] if alarm else clear_seconds,
+                                  MAX_NODE_GAP) and alarm != (key in active)):
+                elapsed = int(ts - self.samples[key][2])
+                detail = (f"Москва. Xray остановлен или сообщает об ошибке уже {elapsed} с."
+                          if alarm else "Москва. 3x-ui подтверждает работу Xray.")
+                updates[key] = (alarm, detail)
         if "CLIENT" in self.enabled and "client_window" in point:
             sample = point["client_window"]
             if sample is None:
@@ -111,8 +163,12 @@ class Tracker:
                             updates["CLIENT"] = (alarm, detail)
                 else:
                     self.samples.pop("CLIENT", None)
-        if "nodes" not in point:
+        poll = point.get("node_poll_ts", point["ts"])
+        if ("nodes" not in point or not _number(poll) or not 0 <= now - poll <= MAX_NODE_GAP
+                or self.last_poll is not None and poll <= self.last_poll):
+            self._poll_timeout(point, now, active, updates)
             return updates
+        self.last_poll = poll
         rows = point["nodes"]
         nodes = {}
         for row in rows if isinstance(rows, (list, tuple)) else ():
@@ -120,26 +176,63 @@ class Tracker:
             if isinstance(code, str) and code in EXITS:
                 # Ambiguous input is not evidence that an incident has cleared.
                 nodes[code] = None if code in nodes else row
-        for rule, code, key in self.keys:
-            row = nodes.get(code) or {}
-            ts = row.get("ts")
-            if row.get("status") != "online" or not _number(ts) or not 0 < ts <= now <= ts + MAX_NODE_GAP:
-                self.samples.pop(key, None)
+        # A failed request is one telemetry incident, never three exit outages.
+        valid = {}
+        for code, row in nodes.items():
+            if not row or row.get("status") not in ("online", "offline", "stale"):
                 continue
-            config = rule == "NODE_CONFIG"
-            sample = self._configuration(row, ts) if config else self._traffic(row, ts, self.capacity[code])
+            ts = row.get("ts")
+            if not _number(ts) or not 0 < ts <= poll or ts < self.heartbeats.get(code, 0):
+                continue
+            self.heartbeats[code] = ts
+            valid[code] = row
+        if "NODE_POLL" in self.enabled:
+            lost = not valid
+            seconds = self.duration["NODE_OFFLINE"] if lost else clear_seconds
+            if (self._confirmed("NODE_POLL", poll, lost, seconds, MAX_NODE_GAP)
+                    and lost != ("NODE_POLL" in active)):
+                msg = ("Нет данных 3x-ui по выходам. Доступность выходов неизвестна."
+                       if lost else "Список выходов 3x-ui снова поступает.")
+                updates["NODE_POLL"] = (lost, msg)
+        for rule, code, key in self.keys:
+            row = valid.get(code)
+            # Missing from a partial response differs from a fleet-wide
+            # telemetry outage. Never assume every installation has all exits.
+            missing = rule == "NODE_OFFLINE" and valid and code in self.heartbeats and not row
+            if not row and not missing:
+                self._unknown(key, poll)
+                continue
+            ts = row["ts"] if row else None
+            online = row and row["status"] == "online" and poll - ts <= MAX_NODE_GAP
+            # An offline exit no longer sends heartbeats. Use only a distinct,
+            # successful poll for the outage clock. Never infer recovery that way.
+            if missing:
+                sample = True, "Нет данных о выходе в списке 3x-ui", poll
+            elif rule == "NODE_OFFLINE" and not online:
+                detail = "Выход недоступен" if row["status"] == "offline" else "Нет свежего сигнала от выхода"
+                sample = True, detail, poll
+            elif not online or now - ts > MAX_NODE_GAP:
+                sample = None
+            elif rule == "NODE_OFFLINE":
+                sample = False, "Выход снова на связи с 3x-ui", ts
+            elif rule == "XRAY_DOWN":
+                sample = self._xray(row, ts)
+            elif rule == "NODE_CONFIG":
+                sample = self._configuration(row, ts)
+            else:
+                sample = self._traffic(row, ts, self.capacity[code])
             if sample is None:
-                self.samples.pop(key, None)
+                self._unknown(key, poll)
                 continue
             alarm, detail, ts = sample
-            duration = self.config_seconds if config else self.traffic_seconds
+            duration = self.duration[rule]
             if not self._confirmed(key, ts, alarm, duration if alarm else clear_seconds, MAX_NODE_GAP):
                 continue
             if alarm == (key in active):
                 continue
             elapsed = int(ts - self.samples[key][2])
-            suffix = f" уже {elapsed} с." if config and alarm else "."
-            if alarm and not config:
+            suffix = f" уже {elapsed} с." if alarm else "."
+            if alarm and rule == "TRAFFIC":
                 suffix = f". Превышение длится {elapsed} с."
             updates[key] = (alarm, f"{EXITS[code]}. {detail}{suffix}")
         return updates
@@ -149,7 +242,7 @@ class Tracker:
         start = ts
         if previous:
             last, before, since = previous
-            if last == ts:
+            if last >= ts:
                 return False
             if 0 < ts - last <= max_gap and before == alarm:
                 start = since
@@ -262,6 +355,44 @@ def _read_nodes():
     return node_performance.current()
 
 
+def _read_local_xray():
+    """Only explicit local 3x-ui state, never infer a stop from missing PID or metrics."""
+    from services import xui_api
+    base = xui_api._base_url()
+    parsed = urlsplit(base)
+    if parsed.scheme not in ("http", "https") or parsed.hostname not in ("127.0.0.1", "::1"):
+        return None
+    data = xui_api.request_json_sync("GET", "panel/api/server/status", timeout=3.0, local_base_url=base)
+    status = data.get("obj")
+    if not isinstance(status, dict) or data.get("success") is not True:
+        return None
+    unavailable = status.get("unavailableMetrics")
+    if unavailable is not None and (not isinstance(unavailable, list) or any(
+        not isinstance(field, str) or field.lower().startswith("xray") for field in unavailable
+    )):
+        return None
+    xray = status.get("xray")
+    if not isinstance(xray, dict):
+        return None
+    state = xray.get("state")
+    if state in ("stop", "stopped", "failed", "error"):
+        return True
+    if state == "running" and not xray.get("error") and not xray.get("errorMsg"):
+        return False
+    return None
+
+
+async def poll_local_xray(pending):
+    """A slow status endpoint must not hold up the exit or counter polls."""
+    while True:
+        try:
+            pending["local_xray_down"] = await asyncio.to_thread(_read_local_xray)
+        except Exception:
+            pending["local_xray_down"] = None
+        pending["local_xray_ts"] = int(time.time())
+        await asyncio.sleep(POLL_SECONDS)
+
+
 async def poll(config, clients, pending):
     """One reader for the fleet history and Telegram. Never block local CPU or DNS checks."""
     window = ClientWindow(config) if clients else None
@@ -283,6 +414,7 @@ async def poll(config, clients, pending):
             pending["nodes"] = await asyncio.to_thread(_read_nodes)
         except Exception:
             pending["nodes"] = []
+        pending["node_poll_ts"] = int(time.time())
         next_tick += POLL_SECONDS
         if next_tick <= time.monotonic():
             next_tick = time.monotonic() + POLL_SECONDS

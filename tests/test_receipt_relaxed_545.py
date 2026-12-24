@@ -120,3 +120,105 @@ def test_strict_success_unchanged(ocr):
     assert result.passed and result.status_match and not result.missing_status_basis
     assert not read(ocr, BASIC, check_date=True).passed
     assert not read(ocr, BASIC, minimum_amount=300, check_amount=False).passed
+
+
+# Synthetic two-column slip. The second OCR view reads the minute over two lines.
+FEE_DENSE = (
+    "Квитанция о переводе\n250 RUR - Вал*****в Т. П.\n"
+    "Комиссия Номер телефона получателя\nО RUR 900***0011\n"
+    "Дата и время перевода Счёт списания\n02.01.2026 10:15:00 МСК 000000**********0000\n"
+    "Номер операции\nAB123456"
+)
+FEE_SPARSE = (
+    "Квитанция\n250 RUR\nВал*****в Т. П.\n"
+    "Комиссия\nНомер телефона получателя\n0 RUR\n900***0011\n"
+    "Дата и время перевода\n02.01.2026 10:1\n5:00 МСК\nНомер операции\nAB123456"
+)
+
+
+def fee_result(ocr, monkeypatch, dense=FEE_DENSE, sparse=FEE_SPARSE, **options):
+    readings = {6: dense, 11: sparse}
+    monkeypatch.setattr(ocr, "_prepare_image", lambda _: (11, 6))
+    monkeypatch.setattr(ocr, "_read_light_text", lambda *_: "")
+    module = types.SimpleNamespace(image_to_string=lambda tag, **kw: readings[tag])
+    monkeypatch.setitem(sys.modules, "pytesseract", module)
+    return read(ocr, None, **options)
+
+
+def test_masked_fee_is_separate_and_fingerprint_stays_raw(ocr, monkeypatch):
+    result = fee_result(ocr, monkeypatch)
+    assert result.passed and result.missing_status_basis == "masked" and result.amount == 250
+    assert not result.status_match and result.receipt_datetime.strftime("%H:%M") == "10:15"
+    assert result.text == "\n".join(dict.fromkeys((FEE_DENSE + "\n" + FEE_SPARSE).splitlines()))
+    assert not read(ocr, FEE_DENSE).passed
+    assert not fee_result(ocr, monkeypatch, allow_missing_status=False).passed
+    assert not fee_result(ocr, monkeypatch, allow_masked_phone=False).passed
+    assert not fee_result(ocr, monkeypatch, minimum_amount=251, check_amount=False).passed
+    assert not fee_result(ocr, monkeypatch, now=datetime(2026, 1, 3, 10, 30), max_age_hours=72).passed
+
+
+@pytest.mark.parametrize("old,new", [
+    ("250 RUR", "240 RUR"), ("250 RUR", "250 USD"), ("0 RUR\n900", "1 RUR\n900"),
+    ("900***0011", "900***0012"), ("900***0011", "901***0011"),
+    ("Вал", "Бал"), ("Т. П.", "Д. П."), ("5:00", "6:00"), ("5:00", "5:10"),
+    ("Номер телефона получателя", "Номер телефона отправителя"),
+    ("AB123456", "AB123456\nОтменено"), ("AB123456", "AB123456\nВ обработке"),
+    ("AB123456", "AB123456\nПолучатель Другой А."),
+    ("AB123456", "AB123456\nИтого 100 ₽"), ("AB123456", "AB123456\nСумма 200 RUR"),
+    ("AB123456", "AB123456\n250 EUR"),
+])
+def test_masked_fee_requires_consensus(ocr, monkeypatch, old, new):
+    other = FEE_SPARSE.replace(old, new)
+    assert other != FEE_SPARSE
+    assert not fee_result(ocr, monkeypatch, sparse=other).passed
+
+
+SPLIT_FEE = (
+    "250 RUR\nтекст\n*вТ. П.\n|\n1\nшуме\n|\n0 RUR\n900***0011\n"
+    "02.01.2026 10:1\n5:00 МСК\nНомер операции\nAB123456"
+)
+COLOUR_GRID = (
+    "Сформирована\n02.01.2026 10:15 МСК\nКвитанция о переводе\n"
+    "Сумма перевода Получатель\n250 КИК Вал*****в Т. П.\n"
+    "Комиссия Номер телефона получателя\n0 RUR 900***0011\n"
+    "Дата и время перевода Счёт списания\n02.01.2026 10:15:00 МСК 000000**********0000\n"
+    "Номер операции\nAB123456"
+)
+
+
+def test_colour_grid_checks_identity_after_split_columns(ocr, monkeypatch):
+    dense = FEE_DENSE + "\nОтправить или сохранить"
+    monkeypatch.setattr(ocr, "_read_colour_grid", lambda *_: COLOUR_GRID)
+    result = fee_result(ocr, monkeypatch, dense, SPLIT_FEE)
+    assert result.passed and result.missing_status_basis == "masked" and result.amount == 250
+    assert result.receipt_datetime.strftime("%H:%M") == "10:15"
+    assert not result.status_match and "КИК" not in result.text
+    monkeypatch.setattr(ocr, "save_analysis", lambda db, key, decision: decision)
+    assert ocr.analyze_payment_receipt(
+        "", 1, b"synthetic", receiver=WHO, phone=PHONE, allow_missing_status=True,
+        now=WHEN, check_duplicate=False,
+    ).check_duplicate
+
+
+@pytest.mark.parametrize("old,new", [
+    ("КИК", "EUR"), ("КИК", "USD"), ("КИК", "ABC"), ("250", "249"), ("0 RUR", "8 RUR"),
+    ("900***", "901***"), ("0011", "0012"), ("Т. П.", "И. П."), ("Вал", "Бал"),
+    ("10:15:00", "10:16:00"), ("10:15 МСК", "10:14 МСК"), ("AB123456", "AB123455"),
+    ("Квитанция", "Отменено\nКвитанция"), ("Квитанция", "К оплате\nКвитанция"),
+    ("Номер телефона получателя", "Номер телефона отправителя"), ("Квитанция", "Отправитель"),
+    (COLOUR_GRID, ""),
+])
+def test_unconfirmed_colour_grid_stays_manual(ocr, monkeypatch, old, new):
+    monkeypatch.setattr(ocr, "_read_colour_grid", lambda *_: COLOUR_GRID.replace(old, new))
+    assert not fee_result(ocr, monkeypatch, sparse=SPLIT_FEE).passed
+
+
+@pytest.mark.parametrize("old,new", [
+    ("250 RUR", "250 КИК"), ("250 RUR", "250 BYN"), ("250 RUR", "100 RUR"),
+    ("0 RUR\n900", "8 RUR\n900"), ("*вТ.", "*вА."), ("0011", "0012"),
+    ("5:00", "6:00"), ("AB123456", "AB123456\nВ обработке"),
+    ("AB123456", "AB123456\nСумма перевода 50 ₽"), ("AB123456", "AB123456\nПолучатель Другой А."),
+])
+def test_split_columns_do_not_override_conflicts(ocr, monkeypatch, old, new):
+    monkeypatch.setattr(ocr, "_read_colour_grid", lambda *_: COLOUR_GRID)
+    assert not fee_result(ocr, monkeypatch, sparse=SPLIT_FEE.replace(old, new)).passed

@@ -1,0 +1,11 @@
+[Unit]
+Description=Check FargoVPN cascades once per minute
+
+[Timer]
+OnBootSec=90s
+OnUnitActiveSec=60s
+AccuracySec=5s
+Unit=fargovpn-cascade-watch.service
+
+[Install]
+WantedBy=timers.target

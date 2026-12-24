@@ -1,0 +1,9 @@
+{
+  "endpoint": "https://ip.example.invalid/",
+  "admin_id": 0,
+  "routes": {
+    "by": { "port": 11001, "expected_ip": "192.0.2.1" },
+    "lv": { "port": 11002, "expected_ip": "198.51.100.1" },
+    "de": { "port": 11003, "expected_ip": "203.0.113.1" }
+  }
+}

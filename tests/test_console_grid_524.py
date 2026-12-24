@@ -83,19 +83,21 @@ def test_live_monitoring_svg_fills_equal_plot_tracks():
     import os
     from playwright.sync_api import sync_playwright
     markup = '<!doctype html><html><head><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="fargovpn-canonical-path" content="/"></head><body class="panel-page"><main><div class="monitoring-grid">'
-    for ident, title in (("monitor-chart", "CPU сервера"), ("monitor-xui-cpu-chart", "CPU 3x-ui"), ("monitor-speed-chart", "Сеть 3x-ui")):
-        markup += f'<section class="card chart-card"><h2>{title}</h2><div class="chart" id="{ident}"></div><div class="chart-caption-slot"></div></section>'
+    for ident, title in (("monitor-chart", "CPU сервера"), ("monitor-speed-chart", "Сеть 3x-ui")):
+        markup += f'<section class="card chart-card mon-live"><h2>{title}</h2><div class="chart" id="{ident}"></div><div class="chart-caption-slot"></div></section>'
     markup += '</div></main></body></html>'
     with sync_playwright() as pw:
         browser = pw.chromium.launch(headless=True, executable_path=os.environ.get("FARGOVPN_CHROMIUM") or pw.chromium.executable_path, args=["--no-sandbox"])
         for width in (390, 1440):
             page = browser.new_page(viewport={"width": width, "height": 900})
             page.set_content(markup)
-            for name in ("panel.css", "console-grid.css", "console-mobile.css"):
+            for name in ("panel.css", "console-grid.css", "console-mobile.css", "cascade.css"):
                 page.add_style_tag(content=(ROOT / "app/static" / name).read_text(encoding="utf-8"))
             page.evaluate("""() => {window.fetch=async()=>({ok:true,json:async()=>({cpu:25,count:1,status:{cpu:20,xray_state:'running',net_down_speed:1024,net_up_speed:512},nodes:[]})})}""")
             page.add_script_tag(content=(ROOT / "app/static/monitoring.js").read_text(encoding="utf-8"))
-            page.wait_for_function("document.querySelectorAll('.chart > svg').length===3")
+            page.wait_for_function("document.querySelectorAll('.chart > svg').length===2")
+            assert page.locator("#monitor-chart .live-line").count()==2
+            assert page.locator("#monitor-speed-chart .live-line").count()==2
             metrics = page.locator('.chart').evaluate_all("""els=>els.map(e=>{const r=e.querySelector('svg').getBoundingClientRect();return [e.clientWidth,e.clientHeight,r.width,r.height]})""")
             assert max(x[1] for x in metrics)-min(x[1] for x in metrics)<1
             for client_width, client_height, svg_width, svg_height in metrics:

@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+from types import SimpleNamespace
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -194,6 +195,44 @@ class ExitLoad(unittest.TestCase):
         self.assertNotIn("private-fixture", json.dumps(data))
         self.assertTrue(p.record_nodes(nodes(T), now=T))
         self.assertEqual(p.current(now=T)[1]["status"], "online")
+
+    def test_channel_capacity_freshness_and_unavailable_metrics(self):
+        t = self.series()
+        cfg = SimpleNamespace(SERVER_ALERT_TRAFFIC_LV_MBIT=100, SERVER_ALERT_TRAFFIC_PERCENT=60)
+        for field in ("netUp", "netDown"):
+            rows = nodes(t)
+            rows[1][field] = 60 * 125000
+            p.record_nodes(rows, now=t)
+            result = p.report(speed(t), now=t, history=False, config=cfg)
+            lv = result["nodes"][1]
+            self.assertTrue(lv["saturated"])
+            self.assertEqual(lv["utilization_pct"], 60)
+            self.assertFalse(lv["eligible"])
+            self.assertEqual(result["recommendation"]["key"], "de")
+        for metric in ("netDown", "xray_state", "xrayError", "configDirty"):
+            rows = nodes(t)
+            rows[1]["unavailableMetrics"] = [metric]
+            p.record_nodes(rows, now=t)
+            self.assertFalse(p.report(speed(t), now=t, config=cfg)["nodes"][1]["eligible"])
+        p.record_nodes(nodes(t), now=t)
+        cfg.SERVER_ALERT_TRAFFIC_LV_MBIT = 0
+        self.assertFalse(p.report(speed(t), now=t, config=cfg)["nodes"][1]["eligible"])
+        self.assertEqual(p.FRESH, 75)
+        self.assertEqual(p.report(speed(t), now=t + 75)["recommendation"]["key"], "lv")
+        self.assertIsNone(p.report(speed(t), now=t + 76)["recommendation"])
+
+    def test_same_speed_and_resources_prefer_more_free_bandwidth_below_threshold(self):
+        t = self.series()
+        data = speed(t)
+        data["nodes"][2].update(to_exit_mbps=180, to_moscow_mbps=190)
+        self.assertIsNone(p.report(data, now=t)["recommendation"])
+        for index, expected in ((1, "de"), (2, "lv")):
+            rows = nodes(t)
+            rows[index]["netDown"] = 50 * 125000  # 20% of the default 250 Mbit/s
+            p.record_nodes(rows, now=t)
+            result = p.report(data, now=t)
+            self.assertTrue(all(node["eligible"] for node in result["nodes"]))
+            self.assertEqual(result["recommendation"]["key"], expected)
 
 
 if __name__ == "__main__":

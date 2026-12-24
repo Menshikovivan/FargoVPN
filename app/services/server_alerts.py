@@ -7,6 +7,7 @@ import json
 import logging
 import math
 import os
+import stat
 import tempfile
 import time
 from collections import deque
@@ -14,6 +15,7 @@ from contextlib import suppress
 from pathlib import Path
 
 from services import node_alerts
+from services.alert_outbox import Outbox
 
 log = logging.getLogger(__name__)
 THRESHOLDS = {
@@ -67,6 +69,7 @@ def setting(config, key):
 
 class Monitor:
     def __init__(self, config, path=STATE):
+        self.config = config
         self.target = recipient(config)
         self.enabled = {
             rule for rule, key in zip(RULES, SWITCHES)
@@ -78,22 +81,28 @@ class Monitor:
         self.owner = hashlib.sha256(str(self.target).encode()).hexdigest()
         self.active = set()
         self.healthy = {}
-        self.retry_after = {}
-        self.failures = {}
+        self.outbox = Outbox()
         self.last = None
         self.xray = None
         self.cpu_since = None
         self.windows = {}
         self.dirty = False
         try:
-            if self.path.stat().st_size <= 1024:
+            info = self.path.lstat()
+            if (stat.S_ISREG(info.st_mode) and info.st_size <= 8192 and info.st_nlink == 1
+                    and (os.name != "posix" or (info.st_uid in (0, os.geteuid()) and not info.st_mode & 0o022))):
                 data = json.loads(self.path.read_bytes())
+                if not isinstance(data.get("active"), list):
+                    raise ValueError("invalid active keys")
                 if data.get("owner") == self.owner and self.target:
-                    self.active = (self.enabled | self.nodes.enabled).intersection(data["active"])
+                    allowed = self.enabled | self.nodes.enabled
                     # The pre-split DNS incident may have been caused by either category.
                     if data.get("dns_schema") != 2:
-                        self.active.difference_update(("DNS", "DNS_INVALID"))
-                self.dirty = set(data["active"]) != self.active
+                        allowed.difference_update(("DNS", "DNS_INVALID"))
+                    self.active = allowed.intersection(data["active"])
+                    self.outbox.restore(data, allowed, self.active)
+                self.dirty = (set(data["active"]) != self.active or data.get("owner") != self.owner
+                              or any(data.get(k, {}) != v for k, v in self.outbox.dump().items()))
         except FileNotFoundError:
             pass
         except (OSError, KeyError, ValueError, TypeError, AttributeError, RecursionError):
@@ -104,7 +113,7 @@ class Monitor:
             return
         dest = self.path
         dest.parent.mkdir(parents=True, mode=0o700, exist_ok=True)
-        payload = {"owner": self.owner, "active": sorted(self.active), "dns_schema": 2}
+        payload = {"owner": self.owner, "active": sorted(self.active), "dns_schema": 2, **self.outbox.dump()}
         handle = tempfile.NamedTemporaryFile(dir=dest.parent, delete=False)
         tmp = Path(handle.name)
         try:
@@ -113,6 +122,12 @@ class Monitor:
                 handle.flush()
                 os.fsync(handle.fileno())
             tmp.replace(dest)
+            if os.name == "posix":
+                fd = os.open(dest.parent, os.O_RDONLY | os.O_DIRECTORY)
+                try:
+                    os.fsync(fd)
+                finally:
+                    os.close(fd)
         finally:
             tmp.unlink(missing_ok=True)
         self.dirty = False
@@ -208,7 +223,8 @@ class Monitor:
     def changes(self, point):
         now = point["ts"]
         values = self.conditions(point)
-        updates = self.nodes.changes(point, self.active, CLEAR_SECONDS)
+        active = self.outbox.observed(self.active)
+        updates = self.nodes.changes(point, active, CLEAR_SECONDS, now=point.get("observed_at", now))
         for rule in RULES:
             if rule not in self.enabled or rule not in values:
                 self.healthy.pop(rule, None)
@@ -216,22 +232,30 @@ class Monitor:
             alarm, detail = values[rule]
             if alarm:
                 self.healthy.pop(rule, None)
-                if rule not in self.active:
+                if rule not in active:
                     updates[rule] = (True, detail)
-            elif rule in self.active:
+            elif rule in active:
                 if now - self.healthy.setdefault(rule, now) >= CLEAR_SECONDS:
                     updates[rule] = (False, detail)
         return updates
 
     async def dispatch(self, bot, point):
-        if not self.target or not (self.enabled or self.nodes.enabled):
+        if not self.target or recipient(self.config) != self.target or not (self.enabled or self.nodes.enabled):
             return
         updates = self.changes(point)
-        now = point["ts"]
+        now = int(point.get("observed_at", point["ts"]))
+        if updates:
+            self.outbox.enqueue(updates, now)
+            for rule in updates:
+                self.healthy.pop(rule, None)
+            self.dirty = True
+        # Write ahead of Telegram. A crash before the acknowledgement may
+        # duplicate the message, but cannot turn it into a silent recovery.
+        await self.checkpoint()
         sent = False
         for quiet in (False, True):
-            group = {k: v for k, v in updates.items() if (k == "DNS_INVALID") == quiet}
-            if not group or now < self.retry_after.get(quiet, 0):
+            group = self.outbox.batch(now, quiet)
+            if not group:
                 continue
             if sent:
                 # Avoid two deliveries to the same private chat within one second.
@@ -252,23 +276,24 @@ class Monitor:
         try:
             with message_journal.suppress():
                 options = {"disable_notification": True} if quiet else {}
-                sent = await bot.send_message(self.target, "\n\n".join(lines), parse_mode=None, **options)
+                sent = await asyncio.wait_for(
+                    bot.send_message(self.target, "\n\n".join(lines), parse_mode=None, **options),
+                    timeout=8,
+                )
                 if not sent:
                     raise RuntimeError("Telegram did not acknowledge the alert")
         except Exception as exc:
-            self.failures[quiet] = min(5, self.failures.get(quiet, 0) + 1)
-            delay = max(60 * 2 ** (self.failures[quiet] - 1), getattr(exc, "retry_after", 0) or 0)
-            self.retry_after[quiet] = now + delay
+            self.outbox.defer(quiet, now, getattr(exc, "retry_after", 0))
+            self.dirty = True
+            await self.checkpoint()
             log.warning("Предупреждения сервера. Telegram недоступен (%s)", type(exc).__name__)
             return False
-        self.failures.pop(quiet, None)
-        self.retry_after.pop(quiet, None)
+        self.outbox.ack(quiet, updates)
         for rule, (alarm, _) in updates.items():
             if alarm:
                 self.active.add(rule)
             else:
                 self.active.discard(rule)
-            self.healthy.pop(rule, None)
         self.dirty = True
         await self.checkpoint()
         return True
@@ -280,6 +305,9 @@ async def run(bot, config):
     pending = {}
     clients = bool(monitor.target and "CLIENT" in monitor.nodes.enabled)
     worker = asyncio.create_task(node_alerts.poll(config, clients, pending))
+    local = None
+    if monitor.target and "XRAY_DOWN:msk" in monitor.nodes.enabled:
+        local = asyncio.create_task(node_alerts.poll_local_xray(pending))
     try:
         await monitor.checkpoint()
         if monitor.target and (monitor.enabled or monitor.nodes.enabled):
@@ -288,6 +316,10 @@ async def run(bot, config):
             await worker
     finally:
         worker.cancel()
+        if local:
+            local.cancel()
+            with suppress(asyncio.CancelledError):
+                await local
         with suppress(asyncio.CancelledError):
             await worker
 
@@ -295,6 +327,7 @@ async def run(bot, config):
 async def _watch(bot, monitor, pending):
     from services import server_metrics
     previous = None
+    node_watch_since = int(time.time())
     next_tick = time.monotonic()
     report_after = 0
     while True:
@@ -302,7 +335,7 @@ async def _watch(bot, monitor, pending):
             await monitor.checkpoint()
             point = await asyncio.to_thread(server_metrics.collect, previous, enabled=monitor.enabled)
             previous = point
-            sample = {**point, **pending}
+            sample = {**point, **pending, "observed_at": int(time.time()), "node_watch_since": node_watch_since}
             pending.clear()
             await monitor.dispatch(bot, sample)
         except Exception as exc:

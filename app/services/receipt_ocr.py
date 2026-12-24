@@ -617,6 +617,22 @@ def recognize_text(
     return "\n".join(unique_lines)
 
 
+def _read_colour_grid(content: bytes, languages: str, timeout_seconds: int) -> str:
+    """Recheck the transfer and recipient columns together when sparse OCR loses the name."""
+    try:
+        import pytesseract
+
+        source, _ = _prepare_image(content)
+        grid = source.crop((0, 0, source.width, source.height // 2))
+        return pytesseract.image_to_string(
+            grid, lang=languages or "rus+eng", config="--oem 1 --psm 6",
+            timeout=max(5, min(int(timeout_seconds), 20)),
+        ).strip()
+    except Exception:
+        logger.warning("Дополнительная сверка колонок квитанции недоступна")
+        return ""
+
+
 def _read_light_text(content: bytes, languages: str, timeout_seconds: int) -> str:
     """Isolate pale lettering on coloured banking screens for sparse-text OCR."""
     import pytesseract
@@ -784,13 +800,24 @@ def analyze_receipt(
     masked_candidate = (allow_missing_status and allow_masked_phone and not _successful_status(text)
                         and any(re.search(r"\brur\b", raw, re.I) for raw in layouts))
     masked_value = None
+    fee_proof = None
     if masked_candidate and (len(layouts) == 2 or ocr_text is not None):
-        from services.receipt_relaxed import masked_amount, trim_screen_noise
+        from services.receipt_relaxed import masked_amount, masked_fee_amount, trim_screen_noise
         layouts = [trim_screen_noise(raw) for raw in layouts]
         masked_value = masked_amount(
             layouts, _split_aliases(receiver, aliases), _phone_digits(phone),
             extract_amount=extract_amount, successful_status=_successful_status, failure=_UNSETTLED,
         )
+        if masked_value is None and ocr_text is None:
+            fee_proof = masked_fee_amount(
+                layouts, _split_aliases(receiver, aliases), _phone_digits(phone),
+                extract_amount=extract_amount, successful_status=_successful_status, failure=_UNSETTLED,
+                rescan=lambda: _read_colour_grid(content, languages, timeout_seconds),
+            )
+            if fee_proof is not None:
+                # Only the validation copies may repair a split timestamp. Preserve
+                # text and its fingerprint exactly as in previous versions.
+                masked_value, layouts = fee_proof
 
     # A second OCR pass may recover a field, but must never override a known
     # underpayment, conflicting amount or cancellation from the first pass.
@@ -824,7 +851,9 @@ def analyze_receipt(
     recovered = None
     if len(layouts) >= 2 and (extract_amount(text) is None or not _successful_status(text)):
         recovered = _agreed_layout(layouts, receiver, aliases)
-    reading = recovered or text
+    # The merged audit text may include a date stripped of its time in sparse OCR.
+    # Use the verified dense timestamp rather than a synthetic noon in that case.
+    reading = layouts[0] if fee_proof else recovered or text
     conflict = _layout_conflict(
         layouts, check_amount=check_amount or allow_missing_status,
         check_date=check_date or masked_candidate, check_phone=check_phone or masked_candidate,

@@ -29,6 +29,14 @@ _MOCKS = r"""() => {
   const end = 1798000000;
   window.calls = [];
   window.noData = false;
+  const speed = Array.from({length: 25}, (_, i) => ({
+    measured_at: end - (24 - i)*3600,
+    nodes: ['by','lv','de'].map((key,j) => ({
+      key, to_exit_mbps: i === 9 && j === 0 ? null : 280 - 60*j + (i*37 + j*15) % 46,
+      to_moscow_mbps: 130 + j*35 + (i*7 + j*2) % 20
+    }))
+  }));
+  speed.splice(16, 1);
   function performanceReport(hours) {
     const interval = {24: 300, 168: 1800, 720: 7200}[hours];
     const nodes = ['by', 'lv', 'de'].map((key, index) => ({
@@ -40,7 +48,7 @@ _MOCKS = r"""() => {
         {ts: end - 2*interval, cpu_pct: null, mem_pct: null, net_down: null, net_up: null},
         {ts: end - interval, cpu_pct: 0, mem_pct: 39, net_down: 125000, net_up: 250000},
         {ts: end, cpu_pct: hours === 24 ? 0 : hours === 168 ? 7 : 30,
-          mem_pct: 65.2, net_down: hours*125000, net_up: 312500},
+          mem_pct: 65.2 + index, net_down: (hours+index)*125000, net_up: 312500 + index*125000},
       ],
     }));
     return {hours, nodes, generated_at: end, interval_seconds: interval,
@@ -56,7 +64,8 @@ _MOCKS = r"""() => {
     } else if (path.startsWith('/panel/api/monitoring/history?hours=')) {
       const hours = Number(path.split('=')[1]);
       response = {ok: true, generated_at: end, interval_seconds: 300, hours,
-        disk: [{measured_at: end, write_ms: 2, flush_ms: 1}], speed: [],
+        disk: [{measured_at: end, write_ms: 2.125, flush_ms: 1}], speed: window.noData ? [] : speed,
+        speed_state: window.noData ? 'off' : 'ok',
         node_performance: hours === 24 ? undefined : performanceReport(hours)};
     }
     return {ok: true, json: async () => response};
@@ -70,7 +79,8 @@ def _geometry(page):
         page.set_viewport_size({"width": width, "height": 900})
         clipped = page.evaluate("""() => {
           const selectors = ['#node-telegram', '.server-limits', '.load-node', '#mon-history', '#mon-cascades',
-            '.history-panel', '#cascade-load dd', '.history-legend strong', '#cascade-speed-table td',
+            '.history-panel', '.history-tools', '.history-periods', '.history-legend button',
+            '#cascade-load dd', '.history-legend strong', '#cascade-speed-table td',
             '#node-traffic-preview span', '.load-health span', '.history-periods button'];
           return Array.from(document.querySelectorAll(selectors.join(','))).filter(el => {
             if (!el.getClientRects().length) return false;
@@ -91,8 +101,11 @@ def test_exit_panel_interaction(monkeypatch):
 
     alerts = panel_server_alerts.form(SimpleNamespace(ADMIN_IDS=[11]))
     with sync_playwright() as pw:
-        browser = pw.chromium.launch(headless=True, executable_path=os.environ.get("FARGOVPN_CHROMIUM")
-                                     or pw.chromium.executable_path, args=["--no-sandbox"])
+        if os.environ.get("FARGOVPN_TEST_WEBKIT") == "1":
+            browser = pw.webkit.launch(headless=True)
+        else:
+            browser = pw.chromium.launch(headless=True, executable_path=os.environ.get("FARGOVPN_CHROMIUM")
+                                         or pw.chromium.executable_path, args=["--no-sandbox"])
         page = _page(browser, alerts)
         errors = []
         page.on("pageerror", lambda error: errors.append(str(error)))
@@ -106,36 +119,82 @@ def test_exit_panel_interaction(monkeypatch):
         assert page.locator("#cascade-load .load-node").first.locator("dd").all_text_contents() == [
             "0%", "99,3%", "200", "1,3"]
         assert page.locator("#cascade-load .load-node").nth(1).locator("dd").all_text_contents() == ["—"] * 4
-        assert page.locator(".history-load-grid .history-panel").count() == 3
-        assert page.locator(".history-load-grid .history-empty").count() == 1
-        assert page.locator('[data-series="disk"] .history-graph').count() == 1
-        plot = page.locator('[data-series="load-by"]')
+        assert page.locator("#cascade-load .load-node").last.locator("dd").all_text_contents() == ["—"] * 4
+        assert "Нет связи" in page.locator("#cascade-load .load-node").last.inner_text()
+        choices = page.locator("#mon-history")
+        plot = choices.locator(".history-panel")
         slider = plot.get_by_role("slider")
+        legend = plot.locator(".history-legend button")
+        values = plot.locator(".history-legend strong")
+
+        def select(name):
+            button = choices.get_by_role("button", name=name, exact=True)
+            button.click()
+            assert button.get_attribute("aria-pressed") == "true"
+
+        assert plot.count() == slider.count() == 1
+        assert plot.get_attribute("data-series") == "speed"
+        assert legend.count() == 3
+        assert [p.get_attribute("d").count("M") for p in plot.locator("path").all()] == [3, 2, 2]
+        assert values.all_text_contents() == ["294", "249", "204"]
+        select("В Москву")
+        assert values.all_text_contents() == ["138", "175", "212"]
+        legend.nth(1).click()
+        assert plot.locator("path.muted-series").count() == 1
+        assert plot.locator(".history-cursor .muted-series").count() == 1
+        legend.nth(2).click()
+        legend.first.click()
+        assert legend.first.get_attribute("aria-pressed") == "true"
+        select("Диск")
+        assert values.all_text_contents() == ["2,125", "1"]
+        assert plot.locator("path.muted-series").count() == 0
+        assert choices.get_by_role("group", name="Направление").count() == 0
+        select("CPU")
+        assert plot.locator("path.muted-series").count() == 2
+        legend.nth(1).click()
+        legend.nth(2).click()
         assert plot.locator("path").first.get_attribute("d").count("M") == 2
+        assert plot.locator("path").last.get_attribute("d") == ""
         assert plot.locator(".history-y").inner_text().split() == ["100", "50", "0"]
         slider.press("Home")
-        assert "CPU 80" in slider.get_attribute("aria-valuetext")
+        assert "Беларусь 80 %" in slider.get_attribute("aria-valuetext")
         slider.press("ArrowRight")
-        assert slider.get_attribute("aria-valuetext").count("нет данных") == 2
+        assert slider.get_attribute("aria-valuetext").count("нет данных") == 3
+        select("RAM")
+        assert slider.get_attribute("aria-valuenow") == "1"
+        assert values.all_text_contents() == ["—"] * 3
         slider.press("End")
-        assert plot.locator(".history-legend strong").all_text_contents() == ["0%", "65,2%"]
-        choices = page.locator("#mon-history")
-        choices.get_by_role("button", name="Канал").click()
-        assert plot.locator(".history-legend strong").all_text_contents() == ["24", "2,5"]
-        choices.get_by_role("button", name="7 дней").click()
-        assert plot.locator(".history-legend strong").all_text_contents() == ["168", "2,5"]
+        assert values.all_text_contents() == ["65,2%", "66,2%", "—"]
+        select("Канал")
+        assert values.all_text_contents() == ["24", "25", "—"]
+        select("Отдача")
+        assert values.all_text_contents() == ["2,5", "3,5", "—"]
+        select("Скорость")
+        assert values.all_text_contents() == ["138", "175", "212"]
+        select("Из Москвы")
+        select("Канал")
+        assert values.all_text_contents() == ["2,5", "3,5", "—"]
+        select("Приём")
+        select("7 дней")
+        assert values.all_text_contents() == ["168", "169", "—"]
         # Refresh the short report while a long window is selected.
         page.evaluate("() => {dispatchEvent(new Event('pagehide')); dispatchEvent(new Event('pageshow'))}")
-        page.wait_for_function("calls.filter(p => p.endsWith('/cascades')).length === 2")
-        assert plot.locator(".history-legend strong").first.inner_text() == "168"
-        choices.get_by_role("button", name="30 дней").click()
-        assert plot.locator(".history-legend strong").first.inner_text() == "720"
-        choices.get_by_role("button", name="CPU и RAM").click()
-        assert plot.locator(".history-legend strong").first.inner_text() == "30%"
-        choices.get_by_role("button", name="24 ч").click()
-        assert plot.locator(".history-legend strong").first.inner_text() == "0%"
-        assert page.locator("#node-telegram [role=switch]:checked").count() == 3
-        assert page.locator("#node-telegram [data-duration]").all_text_contents() == ["5 мин", "5 мин"]
+        page.wait_for_function("calls.filter(p => p.endsWith('/cascades')).length >= 2")
+        assert values.first.inner_text() == "168"
+        select("30 дней")
+        assert values.first.inner_text() == "720"
+        select("CPU")
+        assert values.first.inner_text() == "30%"
+        select("24 ч")
+        assert values.first.inner_text() == "0%"
+        assert page.locator("#node-telegram [role=switch]:checked").count() == 5
+        durations = page.locator("#node-telegram [data-duration]")
+        assert durations.all_text_contents() == ["1 мин 30 с", "", "5 мин", "5 мин"]
+        assert durations.nth(1).is_hidden()
+        page.locator('[name=server_alert_node_offline_seconds]').fill("120")
+        page.locator('[name=server_alert_xray_down_seconds]').fill("75")
+        assert durations.all_text_contents()[:2] == ["2 мин", "1 мин 15 с"]
+        page.locator('[name=server_alert_node_offline_enabled]').uncheck()
         preview = page.locator("#node-traffic-preview")
         assert preview.inner_text().count("> 200 Мбит/с") == 3
         page.locator('[name=server_alert_traffic_lv_mbit]').fill("0")
@@ -143,12 +202,21 @@ def test_exit_panel_interaction(monkeypatch):
         assert "Латвия выкл." in preview.inner_text() and "Германия > 800 Мбит/с" in preview.inner_text()
         page.locator('[name=server_alert_client_enabled]').uncheck()
         fields = page.evaluate("() => Object.fromEntries(new FormData(document.getElementById('settings-form')))")
-        values = panel_server_alerts.form_values(fields, [11])
-        assert values["SERVER_ALERT_TRAFFIC_LV_MBIT"] == 0 and not values["SERVER_ALERT_CLIENT_ENABLED"]
+        saved = panel_server_alerts.form_values(fields, [11])
+        assert saved["SERVER_ALERT_TRAFFIC_LV_MBIT"] == 0 and not saved["SERVER_ALERT_CLIENT_ENABLED"]
+        assert saved["SERVER_ALERT_NODE_OFFLINE_SECONDS"] == 120 and not saved["SERVER_ALERT_NODE_OFFLINE_ENABLED"]
+        assert saved["SERVER_ALERT_XRAY_DOWN_SECONDS"] == 75 and saved["SERVER_ALERT_XRAY_DOWN_ENABLED"]
+        select("Скорость")
         _geometry(page)
+        select("CPU")
         page.evaluate("""() => {window.noData=true; dispatchEvent(new Event('pagehide'));
                        dispatchEvent(new Event('pageshow'))}""")
         page.wait_for_function("!document.querySelector('#cascade-load .load-node')")
         assert "Рекомендуем" not in page.locator("#cascade-load").inner_text()
+        assert not slider.count()
+        assert "История недоступна" in choices.inner_text()
+        select("Скорость")
+        select("7 дней")
+        assert plot.locator(".history-empty").inner_text() == "Замеры выключены"
         assert not errors, errors
         browser.close()

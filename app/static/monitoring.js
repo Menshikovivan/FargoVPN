@@ -20,6 +20,15 @@
     } finally { clearTimeout(timeout); controllers.delete(controller); }
   };
   const samples = [], xuiCpu = [], download = [], upload = [];
+  let serverCPU, panelCPU;
+  const liveCPU = () => {
+    sample(samples, serverCPU);
+    sample(xuiCpu, panelCPU);
+    chart('monitor-chart', [samples, xuiCpu]);
+    const reading = v => typeof v === 'number' && Number.isFinite(v) ? decimal.format(v) + '%' : '—';
+    text('mon-cpu-server', 'Сервер ' + reading(serverCPU));
+    text('mon-cpu-xui', '3x-ui ' + reading(panelCPU));
+  };
   const controllers = new Set();
   const chart = (id, series, maximum = 100) => {
     const el = document.getElementById(id); if (!el) return;
@@ -29,16 +38,21 @@
     svg.setAttribute('role', 'img');
     svg.setAttribute('aria-label', el.closest('.chart-card')?.querySelector('h2')?.textContent || 'График метрик');
     series.forEach((values, index) => {
-      const points = (values.length === 1 ? [values[0], values[0]] : values)
-        .map((v, i, a) => `${i * 800 / Math.max(1, a.length - 1)},${210 - Math.min(maximum, Math.max(0, v)) / maximum * 210}`).join(' ');
-      const line = document.createElementNS(svg.namespaceURI, 'polyline');
-      if (index) line.setAttribute('class', 'chart-upload');
-      line.setAttribute('points', points);
+      const data = values.length === 1 ? [values[0], values[0]] : values;
+      let d = '', gap = true;
+      data.forEach((v, i) => {
+        if (!valid(v)) { gap = true; return; }
+        d += (gap ? 'M' : 'L') + (i*800/(data.length-1)) + ',' + (210 - Math.min(maximum,v)/maximum*210) + (gap ? 'h0' : '');
+        gap = false;
+      });
+      const line = document.createElementNS(svg.namespaceURI, 'path');
+      line.setAttribute('class', index ? 'live-line second' : 'live-line');
+      line.setAttribute('d', d);
       svg.appendChild(line);
     });
     el.replaceChildren(svg);
   };
-  const sample = (list, value) => { list.push(number(value)); if (list.length > 50) list.shift(); };
+  const sample = (list, value) => { list.push(valid(value) ? value : null); if (list.length > 50) list.shift(); };
   let stopped = false, timer;
   const metrics = async () => {
     try {
@@ -50,7 +64,7 @@
       text('mon-disk-hint', 'Свободно ' + bytes(d.disk_free));
       text('mon-bytes-in', d.net_down || '0 Б/с');
       text('mon-bytes-out', d.net_up || '0 Б/с');
-      sample(samples, d.cpu); chart('monitor-chart', [samples]);
+      serverCPU = d.cpu;
     } catch (_) { text('mon-load', 'Метрики недоступны; повтор через 10 секунд'); }
   };
   const online = async () => {
@@ -76,7 +90,7 @@
       text('mon-xui-tcp', available.tcp_count!==false&&s.tcp_count!=null ? number(s.tcp_count) : 'Нет данных');
       text('mon-xui-speed', hasNetwork ? `${bytes(s.net_down_speed)}/с / ${bytes(s.net_up_speed)}/с` : 'Нет данных');
       if (Object.keys(s).length && !d.error) {
-        if(hasCpu){sample(xuiCpu,s.cpu);chart('monitor-xui-cpu-chart',[xuiCpu]);}else{text('monitor-xui-cpu-chart','Пока нет данных CPU от 3x-ui');}
+        panelCPU = hasCpu ? s.cpu : null;
         if(hasNetwork){sample(download,s.net_down_speed);sample(upload,s.net_up_speed);chart('monitor-speed-chart',[download,upload],Math.max(1,...download,...upload));text('mon-speed-scale','Максимум шкалы: '+bytes(Math.max(1,...download,...upload))+'/с');}else{text('monitor-speed-chart','Пока нет данных скорости от 3x-ui');text('mon-speed-scale','Нет данных от 3x-ui');}
       }
       text('mon-xui-fail2ban', d.fail2ban?.status || 'Нет данных');
@@ -329,6 +343,11 @@
       metric('Приём', online ? nodeValue(mbps(node.net_down), '') : '—');
       metric('Отдача', online ? nodeValue(mbps(node.net_up), '') : '—');
       const health = make('div', 'load-health');
+      if (online && valid(node.utilization_pct)) {
+        const channel = element('span', 'Канал ' + decimal.format(node.utilization_pct) + '%');
+        if (node.saturated) channel.className = 'badge warn';
+        health.append(channel);
+      }
       health.append(element('span', 'Стабильность ' + nodeValue(percent(node.stability_pct))),
         element('span', 'Проверок ' + count(node.samples)));
       card.append(head, values, health);
@@ -346,28 +365,12 @@
     }
     if (typeof data?.note === 'string' && data.note) panel.append(element('p', data.note));
   }
-  const sampleSeries = (data, key, start, end) => {
+  const hiddenSeries = new Set();
+  function historyPlot(key, title, data, hours, {names, interval, points, state, selected: retainedTime}) {
     const disk = key === 'disk';
-    const rows = disk ? data.disk : data.speed;
-    const series = [];
-    for (const row of rows) {
-      const t = row?.measured_at;
-      if (!Number.isSafeInteger(t) || t < start || t > end) continue;
-      const node = !disk && Array.isArray(row.nodes) ? row.nodes.find(item => item?.key === key) : null;
-      const values = disk ? [row.write_ms, row.flush_ms] : [node?.to_exit_mbps, node?.to_moscow_mbps];
-      series.push({t, values: values.map(n => valid(n) ? n : null)});
-    }
-    return series;
-  };
-  function historyPlot(key, title, data, hours, load = null) {
-    const disk = key === 'disk';
-    const unit = load && !load.channel ? '%' : disk ? 'мс' : 'Мбит/с';
-    const names = load ? (load.channel ? ['Приём', 'Отдача'] : ['CPU', 'RAM']) :
-      disk ? ['Запись', 'Сброс (flush)'] : ['Из Москвы', 'В Москву'];
-    const interval = load ? load.interval : disk ? data.interval_seconds : 3600;
-    const state = load ? null : disk ? data.disk_state : data.speed_state;
+    const percentage = key === 'cpu' || key === 'ram';
+    const unit = percentage ? '%' : disk ? 'мс' : 'Мбит/с';
     const end = data.generated_at, span = hours * 3600, start = end - span;
-    const points = load ? load.points : sampleSeries(data, key, start, end);
     const card = make('figure', 'history-panel');
     card.dataset.series = key;
     const heading = element('figcaption');
@@ -386,7 +389,7 @@
       return card;
     }
     // Fixed 0–100 scale makes CPU and RAM comparable across servers.
-    const ceiling = load && !load.channel ? 100 : maxTick(peak);
+    const ceiling = percentage ? 100 : maxTick(peak);
     const plot = make('div', 'history-plot');
     const y = v => 100 - 100 * v / ceiling;
     const x = t => (t - start) / span;
@@ -419,7 +422,23 @@
       svg.appendChild(path);
       const mark = element('i'), label = element('span', name), number = element('strong');
       label.append(number);
-      legend.append(label);
+      const keyName = (disk ? 'disk' : 'node') + i;
+      const button = element('button');
+      button.type = 'button';
+      button.append(label);
+      const sync = () => {
+        const hidden = hiddenSeries.has(keyName);
+        path.classList.toggle('muted-series', hidden);
+        mark.classList.toggle('muted-series', hidden);
+        button.setAttribute('aria-pressed', String(!hidden));
+      };
+      button.addEventListener('click', () => {
+        if (hiddenSeries.has(keyName)) hiddenSeries.delete(keyName);
+        else if (legend.querySelectorAll('[aria-pressed="true"]').length > 1) hiddenSeries.add(keyName);
+        sync();
+      });
+      sync();
+      legend.append(button);
       cursor.append(mark);
       return {mark, number};
     });
@@ -445,8 +464,7 @@
     };
     graph.tabIndex = 0;
     graph.setAttribute('role', 'slider');
-    graph.setAttribute('aria-label', load ? (load.channel ? 'Канал · ' : 'CPU и RAM · ') + title :
-      disk ? title : 'Скорость · ' + title);
+    graph.setAttribute('aria-label', title);
     graph.setAttribute('aria-valuemin', '0');
     graph.setAttribute('aria-valuemax', points.length - 1);
     graph.addEventListener('keydown', event => {
@@ -473,90 +491,15 @@
     graph.addEventListener('pointerleave', event => {
       if (event.pointerType === 'mouse') show(points.length - 1);
     });
-    const retained = load?.selected && points.findIndex(p => p.t === load.selected);
+    const retained = retainedTime && points.findIndex(p => p.t === retainedTime);
     show(Number.isInteger(retained) && retained >= 0 ? retained : points.length - 1);
     graph.append(svg, cursor);
     plot.append(yLabels, graph, xLabels);
     card.append(legend, plot, caption);
     return card;
   }
-  function exitHistory(section) {
-    const head = make('div', 'history-head history-load-head');
-    const choices = make('div', 'history-periods history-modes');
-    choices.setAttribute('role', 'group');
-    choices.setAttribute('aria-label', 'Показатели выходов');
-    head.append(element('h3', 'Выходы'), choices);
-    const detail = make('p', 'history-detail');
-    const grid = make('div', 'history-grid history-load-grid');
-    section.append(head, detail, grid);
-    let hours = 24, day, report, channel = false, fingerprint;
-    const display = (data, force = false) => {
-      report = data;
-      const end = data?.generated_at, interval = data?.interval_seconds;
-      if (!validTime(end) || (data.hours != null && data.hours !== hours) ||
-          !Number.isSafeInteger(interval) || interval <= 0 || !Array.isArray(data.nodes)) {
-        fingerprint = null;
-        grid.replaceChildren();
-        detail.textContent = data === undefined ? 'Ожидаем историю выходов…' : 'История выходов недоступна.';
-        return;
-      }
-      const start = end - hours * 3600;
-      const series = exits.map(([key, name]) => {
-        const node = findNode(data, key);
-        const rows = Array.isArray(node?.history) ? node.history : [];
-        const points = [];
-        for (const row of rows) {
-          if (!validTime(row?.ts) || row.ts < start || row.ts > end) continue;
-          const values = channel ? [mbps(row.net_down), mbps(row.net_up)] :
-            [percent(row.cpu_pct), percent(row.mem_pct)];
-          points.push({t: row.ts, values});
-        }
-        return {key: 'load-' + key, name, points};
-      });
-      // Cascades refresh every 10 seconds. Don't rebuild graphs or discard
-      // the selected sample if the same data comes back on the next poll.
-      const signature = JSON.stringify([hours, channel, interval, Math.floor(end / interval), series]);
-      if (!force && signature === fingerprint) return;
-      fingerprint = signature;
-      const focused = grid.contains(document.activeElement) && document.activeElement.closest('figure')?.dataset.series;
-      const duration = interval % 3600 ? decimal.format(interval / 60) + '\u00a0мин' : interval / 3600 + '\u00a0ч';
-      detail.textContent = (channel ? 'Приём и отдача узла в Мбит/с.' : 'Загрузка CPU и RAM в процентах.') +
-        (hours === 24 ? ' Один замер за ' : ' Среднее по доступным замерам за ') + duration + '.';
-      grid.replaceChildren(...series.map(({key, name, points}) => {
-        const current = grid.querySelector('[data-series="' + key + '"]');
-        const slider = current?.querySelector('.history-graph');
-        const retain = slider && slider.getAttribute('aria-valuenow') !== slider.getAttribute('aria-valuemax');
-        const selected = retain ? Date.parse(current.querySelector('time').dateTime) / 1000 : null;
-        return historyPlot(key, name, data, hours, {points, interval, channel, selected});
-      }));
-      if (focused) grid.querySelector('[data-series="' + focused + '"] .history-graph')?.focus({preventScroll: true});
-    };
-    for (const [mode, label] of [[false, 'CPU и RAM'], [true, 'Канал']]) {
-      const button = element('button', label);
-      button.type = 'button';
-      button.setAttribute('aria-pressed', mode === channel);
-      button.addEventListener('click', () => {
-        if (mode === channel) return;
-        channel = mode;
-        for (const b of choices.children) b.setAttribute('aria-pressed', button === b);
-        display(report, true);
-      });
-      choices.append(button);
-    }
-    return {
-      select(period) {
-        hours = period;
-        display(hours === 24 ? day : undefined);
-      },
-      receiveDay(data) {
-        day = data || null;
-        if (hours === 24) display(day);
-      },
-      receiveLong(data) {
-        if (hours !== 24) display(data || null);
-      }
-    };
-  }
+  // One common axis for each metric. Bucket by the server's sampling interval,
+  // keep missing measurements empty; hourly values never fill minute samples.
   function historyPanel() {
     const anchor = document.getElementById('mon-cascades');
     if (!anchor) return {update() {}, receiveDay() {}};
@@ -566,41 +509,149 @@
     const head = make('div', 'history-head');
     const title = element('h2', 'История замеров');
     title.id = 'history-title';
-    const choices = make('div', 'history-periods');
-    choices.setAttribute('role', 'group');
-    choices.setAttribute('aria-label', 'Период графиков');
+    const tools = make('div', 'history-head history-tools');
     const grid = make('div', 'history-grid');
     const status = make('p', 'history-status');
     status.setAttribute('role', 'status');
-    head.append(title, choices);
-    const detail = make('p', 'history-detail', 'Скорость раз в час. Задержка диска в среднем за 5 минут.');
-    const help = make('p', 'history-detail', 'Время устройства. Выберите точку касанием или стрелками. Разрыв линии означает пропуск замера.');
-    section.append(head, help);
-    const loads = exitHistory(section);
-    section.append(make('h3', 'history-subtitle', 'Скорость и диск'), detail, status, grid);
-    anchor.after(section);
-    let hours = 24, next = 0, active;
+    const detail = make('p', 'history-detail');
+    const metrics = {
+      speed: ['Скорость', 'Между серверами', 'Из Москвы', 'В Москву'],
+      cpu: ['CPU', 'Загрузка CPU'], ram: ['RAM', 'Память'],
+      network: ['Канал', 'Трафик выходов', 'Приём', 'Отдача'],
+      disk: ['Диск', 'Задержка диска']
+    };
+    let hours = 24, mode = 'speed', next = 0, active, report, day, fingerprint;
+    const direction = {speed: 0, network: 0};
+    function group(name, options, value, select) {
+      const row = make('div', 'history-periods');
+      row.setAttribute('role', 'group');
+      row.setAttribute('aria-label', name);
+      for (const [v, label] of options) {
+        const button = element('button', label);
+        button.type = 'button';
+        button.setAttribute('aria-pressed', value === v);
+        button.addEventListener('click', () => {
+          if (button.getAttribute('aria-pressed') === 'true') return;
+          for (const b of row.children) b.setAttribute('aria-pressed', b === button);
+          select(v);
+        });
+        row.append(button);
+      }
+      return row;
+    }
+    const display = (force = false) => {
+      const disk = mode === 'disk', hourly = mode === 'speed';
+      const load = !hourly && !disk;
+      const data = load ? (hours === 24 ? day : report?.node_performance) : report;
+      const end = data?.generated_at;
+      const interval = hourly ? 3600 : data?.interval_seconds;
+      const [,label,out,back] = metrics[mode];
+      const incoming = direction[mode] === 1;
+      const usable = validTime(end) && (!data.hours || hours === data.hours) &&
+        Number.isSafeInteger(interval) && interval > 0 && (!load || Array.isArray(data.nodes));
+      if (!usable) {
+        grid.replaceChildren();
+        detail.textContent = data === undefined ? 'Ожидаем замеры…' : 'История недоступна.';
+        fingerprint = null;
+        return;
+      }
+      const start = end - hours * 3600;
+      const points = [];
+      const channel = mode === 'network' || hourly;
+      if (load) {
+        const merged = new Map();
+        exits.forEach(([key], i) => {
+          const rows = findNode(data, key)?.history;
+          if (!Array.isArray(rows)) return;
+          for (const row of rows) {
+            if (!validTime(row?.ts) || row.ts < start || row.ts > end) continue;
+            const t = row.ts;
+            if (!merged.has(t)) merged.set(t, exits.map(() => null));
+            merged.get(t)[i] = channel ? mbps(incoming ? row.net_up : row.net_down) :
+              percent(mode === 'cpu' ? row.cpu_pct : row.mem_pct);
+          }
+        });
+        for (const [t, values] of merged) points.push({t, values});
+        points.sort((a,b) => a.t - b.t);
+      } else if (hourly) {
+        for (const row of data.speed) {
+          const t = row?.measured_at;
+          if (!validTime(t) || t < start || t > end) continue;
+          points.push({t, values: exits.map(([key]) => {
+            const node = findNode(row, key);
+            const value = incoming ? node?.to_moscow_mbps : node?.to_exit_mbps;
+            return valid(value) ? value : null;
+          })});
+        }
+      } else {
+        for (const row of data.disk) {
+          const t = row?.measured_at;
+          if (validTime(t) && t >= start && t <= end)
+            points.push({t, values: [row.write_ms, row.flush_ms].map(v => valid(v) ? v : null)});
+        }
+      }
+      const state = load ? null : disk ? data.disk_state : data.speed_state;
+      const signature = JSON.stringify([mode, hours, incoming, interval, Math.floor(end / interval), state, points]);
+      if (!force && signature === fingerprint) return;
+      fingerprint = signature;
+      const slider = grid.querySelector('.history-graph');
+      const focus = slider && document.activeElement === slider;
+      const retain = slider && slider.getAttribute('aria-valuenow') !== slider.getAttribute('aria-valuemax');
+      const selected = retain ? Date.parse(grid.querySelector('time').dateTime) / 1000 : null;
+      const subtitle = channel ? label + ' · ' + (incoming ? back : out) : label;
+      const names = disk ? ['Запись', 'Сброс (flush)'] : exits.map(([,name]) => name);
+      grid.replaceChildren(historyPlot(mode, subtitle, data, hours, {points, names, interval, channel, selected, state}));
+      if (focus) grid.querySelector('.history-graph')?.focus({preventScroll:true});
+      const sample = interval % 3600 ? decimal.format(interval / 60) + ' мин' : interval / 3600 + ' ч';
+      detail.textContent = (hourly ? 'Замер каждый час.' : 'Интервал ' + sample + '.') +
+        ' Время устройства. Разрывы показывают пропуски. Выберите точку касанием или стрелками.';
+    };
+    const modeButtons = group('Показатель', Object.entries(metrics).map(([v, row]) => [v, row[0]]), mode, v => {
+      mode = v; setDirection(); display(true);
+    });
+    function setDirection() {
+      if (!tools.contains(modeButtons)) tools.append(modeButtons);
+      if (tools.children.length > 1) tools.lastElementChild.remove();
+      if (mode in direction) {
+        const labels = metrics[mode];
+        tools.append(group('Направление', [[0,labels[2]],[1,labels[3]]], direction[mode], v => {
+          direction[mode] = v; display(true);
+        }));
+      }
+    }
+    const period = group('Период графиков', [[24,'24 ч'],[168,'7 дней'],[720,'30 дней']], hours, value => {
+      active?.abort();
+      active = null;
+      next = 0;
+      hours = value;
+      report = undefined;
+      status.textContent = '';
+      grid.replaceChildren();
+      display(true);
+      update();
+    });
+    head.append(title, period);
+    setDirection();
+    section.append(head, tools, status, grid, detail);
+    anchor.before(section);
     const update = async () => {
       if (stopped || document.hidden || Date.now() < next || active) return;
       const request = active = new AbortController();
       grid.setAttribute('aria-busy', 'true');
-      if (!grid.hasChildNodes()) status.textContent = 'Загружаем историю…';
       try {
         const d = await read('/api/monitoring/history?hours=' + hours, request);
         if (active !== request || document.hidden || stopped) return;
-        if (d?.ok === false || d?.hours !== hours || !Number.isSafeInteger(d.generated_at)
-            || d.generated_at <= 0 || !valid(d.interval_seconds) || d.interval_seconds === 0
+        if (d?.ok === false || d?.hours !== hours || !validTime(d.generated_at)
+            || !valid(d.interval_seconds) || d.interval_seconds === 0
             || !Array.isArray(d.speed) || !Array.isArray(d.disk)) throw new Error('history');
-        loads.receiveLong(d.node_performance);
-        const focused = grid.contains(document.activeElement) && document.activeElement.closest('figure')?.dataset.series;
-        grid.replaceChildren(...historySettings.map(([key, name]) => historyPlot(key, name, d, hours)));
-        if (focused) grid.querySelector('[data-series="' + focused + '"] .history-graph')?.focus({preventScroll: true});
+        report = d;
+        display();
         status.textContent = '';
         next = Date.now() + 300000;
       } catch (_) {
         if (active !== request || document.hidden || stopped) return;
         status.textContent = 'Не удалось обновить историю. Повтор через минуту.';
-        loads.receiveLong(null);
+        if (!report) { report = null; display(); }
         next = Date.now() + 60000;
       } finally {
         if (active === request) {
@@ -609,25 +660,10 @@
         }
       }
     };
-    for (const [period, label] of [[24, '24 ч'], [168, '7 дней'], [720, '30 дней']]) {
-      const button = element('button', label);
-      button.type = 'button';
-      button.setAttribute('aria-pressed', period === hours);
-      button.addEventListener('click', () => {
-        if (hours === period) return;
-        hours = period;
-        for (const option of choices.children) option.setAttribute('aria-pressed', option === button);
-        active?.abort();
-        active = null;
-        next = 0;
-        grid.replaceChildren();
-        loads.select(hours);
-        update();
-      });
-      choices.append(button);
-    }
-    loads.select(hours);
-    return {update, receiveDay: loads.receiveDay};
+    return {update, receiveDay(data) {
+      day = data || null;
+      if (hours === 24 && ['cpu','ram','network'].includes(mode)) display();
+    }};
   }
   const history = historyPanel();
   let generation = 0;
@@ -642,7 +678,9 @@
     if (stopped || document.hidden) return;
     const token = generation;
     history.update();
+    serverCPU = panelCPU = null;
     await Promise.allSettled([metrics(), online(), telemetry(), cascades(token)]);
+    if (!stopped && token === generation) liveCPU();
     if (!stopped && token === generation) timer = setTimeout(tick, 10000);
   };
   const pause = () => {

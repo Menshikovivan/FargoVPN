@@ -156,7 +156,8 @@ def test_delivery_failure_backoff_and_ambiguity(tmp_path, bot):
     hot = [tick(t, xray_bytes=450) for t in range(0, 100, 10)]
     bot.failed = True
     feed(bot, monitor, *hot[:6])
-    assert bot.calls == 1 and not path.exists()
+    saved = json.loads(path.read_bytes())
+    assert bot.calls == 1 and not saved["active"] and set(saved["pending"]) == {"GO"}
     bot.failed = False
     feed(bot, monitor, *hot[6:])
     assert bot.calls == 2 and monitor.active == {"GO"}

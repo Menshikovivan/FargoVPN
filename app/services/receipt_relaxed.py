@@ -215,3 +215,90 @@ def masked_amount(
             return None
         confirmed = value
     return confirmed
+
+
+# Some bank slips print a second RUR value for the fee. The complete grid,
+# including the field to the right of that fee, identifies the transfer.
+_FEE_GRID = re.compile(
+    r"(?m)^(?P<label>сумма перевода получатель\n)?"
+    r"(?P<amount>\d+(?:[.,]\d{1,2})?) (?P<currency>[а-яa-z]{3})(?: [-–—])?[ \n]"
+    r"(?P<family>[а-яa-z]{1,3})[*•]{2,}(?P<end>[а-яa-z]) (?P<first>[а-яa-z])\. ?(?P<middle>[а-яa-z])\.?\n"
+    r"комиссия[ \n]номер телефона получателя\n[0оo] rur[ \n]"
+    r"\d{3}[*•]{3}\d{4}\n"
+    r"дата и время перевода(?:[ \n]счет списания)?\n"
+    r"(?=\d{2}\.\d{2}\.\d{4} \d{2}:\d{2}:\d{2}\b)"
+)
+_SPLIT_MINUTE = re.compile(r"(?m)^(\d{2}\.\d{2}\.\d{4} \d{2}:\d)\n(\d:\d{2})\b")
+
+
+def masked_fee_amount(
+    layouts: list[str], aliases: Iterable[str], phone: str, *, extract_amount,
+    successful_status, failure, rescan,
+) -> tuple[float, list[str]] | None:
+    """Cross-check a complete transfer grid against the second OCR view."""
+    if len(layouts) != 2 or len(phone) != 11 or not phone.startswith("7"):
+        return None
+    expected = {(words[0][0], words[1][0]) for name in aliases
+                if len(words := _tokens(name)) == 2 and len(words[0]) > 1}
+    scans = []
+    reference = None
+    complete = 0
+    for i in range(3):
+        if i == 2 and complete == 2:
+            break
+        block = layouts[i] if i < 2 else rescan()
+        lines = _clean_lines(block)
+        if _blocked([s for s in lines if s != "отправить или сохранить"], successful_status, failure):
+            return None
+        text = _SPLIT_MINUTE.sub(r"\1\2", "\n".join(lines))
+        if _MASKED_PHONE.findall(text) != [(phone[1:4], phone[-4:])]:
+            return None
+        timestamps = _DATE.findall(text)
+        if i == 2 and len(timestamps) == 2 and "сформирована" in lines:
+            if timestamps[0] != (timestamps[1][0], ""):
+                return None
+            timestamps = timestamps[1:]
+        if len(timestamps) != 1 or not timestamps[0][1]:
+            return None
+        row = _FEE_GRID.search(text)
+        if row is None:
+            # Sparse OCR can split up the initials and lose the column labels.
+            # Confirm the amount, numeric zero fee, phone and timestamp here.
+            # A separate colour reading must then confirm the complete payee.
+            if i != 1 or not reference or timestamps[0] != reference[0]:
+                return None
+            sparse = re.search(r"(?m)^(\d+(?:[.,]\d{1,2})?) rur\n"
+                               r"[а-яa-z]{1,6}\n[*•][а-яa-z]([а-яa-z])\. ?([а-яa-z])\.?\n"
+                               r"[а-яa-z\d|\n ]{0,18}\n0 rur\n\d{3}[*•]{3}\d{4}$", text)
+            if (not sparse or sparse[1] != reference[1] or _PARTY.search(text)
+                    or _OTHER.search(text) or extract_amount(text) is not None
+                    or len(re.findall(r"\brur\b", text)) != 2
+                    or re.search(r"\b(?:итого|сумма|руб|rub)\b|₽", text)):
+                return None
+            if tuple(x.translate(_LOOKALIKE) for x in sparse.groups()[1:]) != reference[2][-2:]:
+                return None
+            scans.append(text)
+            continue
+        if not re.search(r"(?m)^квитанция\b", text[:row.start()]):
+            return None
+        # Only the supplemental crop may misread RUR in Cyrillic, and only
+        # after both independent full-image scans agree on the amount in RUR.
+        if row["currency"] != "rur" and not (i == 2 and row["label"] and row["currency"] == "кик"):
+            return None
+        initials = row["first"].translate(_LOOKALIKE), row["family"][0].translate(_LOOKALIKE)
+        if initials not in expected:
+            return None
+        converted = _FEE_GRID.sub(r"сумма перевода \g<amount> ₽\n", text)
+        if _PARTY.search(converted) or _OTHER.search(converted) or re.search(r"\brur\b", converted):
+            return None
+        amount = extract_amount(converted)
+        if amount is None or amount <= 0:
+            return None
+        identity = tuple(row[k].translate(_LOOKALIKE) for k in ("family", "end", "first", "middle"))
+        proof = timestamps[0], row["amount"], identity, amount
+        if reference is not None and proof != reference:
+            return None
+        reference = proof
+        scans.append(text)
+        complete += 1
+    return (reference[3], scans) if reference and complete == 2 else None

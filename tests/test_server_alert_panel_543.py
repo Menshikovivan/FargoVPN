@@ -185,7 +185,7 @@ def check_panel(work):
         return Controls(html.split('id="node-telegram"', 1)[1].split('</section>', 1)[0]).inputs
 
     controls = node_page()
-    assert controls["node_alerts_schema"]["value"] == "1"
+    assert controls["node_alerts_schema"]["value"] == "2"
     for key in node_alerts.SWITCHES:
         assert "checked" in controls[key.lower()]
     for key, bounds in node_alerts.THRESHOLDS.items():
@@ -197,6 +197,13 @@ def check_panel(work):
     assert persisted["SERVER_ALERT_NODE_CONFIG_SECONDS"] == persisted["SERVER_ALERT_TRAFFIC_SECONDS"] == 300
     assert persisted["SERVER_ALERT_TRAFFIC_PERCENT"] == 80
     assert persisted["SERVER_ALERT_CLIENT_GIB"] == 10 and persisted["SERVER_ALERT_CLIENT_MINUTES"] == 15
+    assert persisted["SERVER_ALERT_NODE_OFFLINE_SECONDS"] == 90
+    assert persisted["SERVER_ALERT_XRAY_DOWN_SECONDS"] == 30
+    old = {k:v for k,v in submitted.items() if not k.startswith(("server_alert_node_offline","server_alert_xray_down"))}
+    post({**old, "node_alerts_schema": "1"})
+    assert disk()["SERVER_ALERT_NODE_OFFLINE_ENABLED"] and disk()["SERVER_ALERT_XRAY_DOWN_ENABLED"]
+    post({**submitted, "server_alert_node_offline_seconds": "29"}, valid=False)
+    post({**submitted, "server_alert_xray_down_seconds": "9999"}, valid=False)
     submitted.pop("server_alert_node_config_enabled")
     submitted.update(server_alert_traffic_lv_mbit="0", server_alert_traffic_de_mbit="1000",
                      server_alert_client_gib="14", server_alert_client_minutes="60")

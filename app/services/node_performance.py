@@ -11,7 +11,7 @@ import tempfile
 import threading
 import time
 
-from services import speed_report
+from services import node_alerts, speed_report
 
 
 STORE = Path("/var/lib/vpn-service/monitor-history/exit-load")
@@ -20,7 +20,7 @@ STEP = 300
 DAY = 24 * 3600
 SLOTS = DAY // STEP
 KEEP_DAYS = 30
-FRESH = 180
+FRESH = node_alerts.MAX_NODE_GAP
 WINDOW = 6
 MIN_SAMPLES = 3
 KEYS = ("by", "lv", "de")
@@ -67,7 +67,7 @@ def _empty(status="unknown", ts=None):
 
 def _normalize(row, now):
     heartbeat = _integer(row.get("lastHeartbeat"))
-    if not heartbeat or heartbeat > now:
+    if not heartbeat or heartbeat > now or row.get("status") not in ("online", "offline"):
         return _empty()
     if now - heartbeat > FRESH:
         return _empty("stale", heartbeat)
@@ -85,12 +85,12 @@ def _normalize(row, now):
             return None
         return row.get(name)
 
-    dirty = row.get("configDirty")
+    dirty = metric("configDirty", "config")
     dirty_ms = _integer(row.get("configDirtyAt"))
     dirty_at = dirty_ms // 1000 if dirty is True and dirty_ms and 0 < dirty_ms // 1000 <= now else None
-    state = row.get("xrayState")
+    state = metric("xrayState", "xray")
     state = state.lower() if isinstance(state, str) else "unknown"
-    error = row.get("xrayError")
+    error = metric("xrayError", "xray")
     return dict(ts=heartbeat, status="online",
                 cpu_pct=_number(metric("cpuPct", "cpu"), 100),
                 mem_pct=_number(metric("memPct", "mem", "memory"), 100),
@@ -333,6 +333,18 @@ def _speeds(speed, stamp):
     return ts, rows
 
 
+def _channel(node, config):
+    capacity = node_alerts.setting(config, f"SERVER_ALERT_TRAFFIC_{node['key'].upper()}_MBIT")
+    percent = node_alerts.setting(config, "SERVER_ALERT_TRAFFIC_PERCENT")
+    up, down = node["net_up"], node["net_down"]
+    node.update(capacity_mbit=capacity, utilization_pct=None, saturated=None)
+    if capacity and up is not None and down is not None:
+        # Full-duplex link. A single saturated direction is sufficient.
+        used = max(up, down) * 100
+        node.update(utilization_pct=round(used / (capacity * 125000), 2),
+                    saturated=used >= percent * capacity * 125000)
+
+
 def _assess(node, points):
     # A gap starts a fresh observation series. Never count an unknown check as success.
     good = []
@@ -356,6 +368,10 @@ def _assess(node, points):
         return None, "Нет полной оценки нагрузки CPU и памяти."
     if node["cpu_pct"] >= 85 or node["mem_pct"] >= 90:
         return None, "Высокая нагрузка на процессор или память."
+    if node["saturated"] is None:
+        return None, "Неизвестна ёмкость канала или нет замера нагрузки в обе стороны."
+    if node["saturated"]:
+        return None, "Загрузка канала достигла порога."
     values = [node[k] for k in speed_report.DIRECT]
     if None in values:
         return None, "Нет свежего замера в обе стороны."
@@ -363,11 +379,18 @@ def _assess(node, points):
     # conflating the panel heartbeat or NIC counters with a user speed test.
     bottleneck = min(values)
     headroom = 1 - max(node["cpu_pct"], node["mem_pct"]) / 100
-    return bottleneck * headroom, "Проверки пройдены, замер в обе стороны свежий."
+    free_channel = 1 - max(node["net_up"], node["net_down"]) / (node["capacity_mbit"] * 125000)
+    return bottleneck * headroom * free_channel, "Проверки пройдены, замер в обе стороны свежий."
 
 
-def report(speed=None, *, now=None, history=True, hours=24):
+def report(speed=None, *, now=None, history=True, hours=24, config=None):
     """Return sanitized exit data for the web panel and bot. This function performs no polling."""
+    if config is None:
+        try:
+            import config
+        except ModuleNotFoundError as exc:
+            if exc.name != "config":
+                raise
     stamp = _now(now)
     latest = _read(LATEST)
     nodes = _current(latest, stamp)
@@ -384,6 +407,7 @@ def report(speed=None, *, now=None, history=True, hours=24):
         node["history"] = _aggregate(points, interval) if history else []
         for field in speed_report.DIRECT:
             node[field] = rates.get(node["key"], {}).get(field)
+        _channel(node, config)
         score, node["reason"] = _assess(node, points)
         for private in ("config_dirty", "config_dirty_at", "xray_state", "xray_error"):
             node.pop(private)
@@ -395,7 +419,7 @@ def report(speed=None, *, now=None, history=True, hours=24):
     if len(ranked) >= 2 and ranked[0][0] > ranked[1][0]:
         _, key, label = ranked[0]
         choice = dict(key=key, label=label,
-                      reason="Последние проверки успешны. Учтены обе скорости и загрузка CPU и памяти.")
+                      reason="Проверки успешны. Учтены обе скорости и загрузка канала, CPU и памяти.")
     return dict(nodes=nodes, recommendation=choice, measured_at=measured, generated_at=stamp,
                 interval_seconds=interval, hours=hours, source="3x-ui nodes/list",
                 note="Скорость измерена между Москвой и выходом. На вашем устройстве она может отличаться.")
