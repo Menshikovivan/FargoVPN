@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { mkdir, readFile, rename, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, rename, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -164,11 +164,39 @@ async function existingState() {
   }
 }
 
-async function writeOutput(name, value) {
-  const target = join(output, name);
-  const temporary = target + '.tmp';
-  await writeFile(temporary, value);
-  await rename(temporary, target);
+// The workflow publishes the entire set in one Git commit. Stage outside public,
+// install immutable assets first and replace the server manifest last.
+async function writeOutputs(files) {
+  await mkdir(output, { recursive: true });
+  const pending = [];
+  for (const [name, value] of files) {
+    const target = join(output, name);
+    let before;
+    try { before = await readFile(target); }
+    catch (error) { if (error.code !== 'ENOENT') throw error; }
+    if (!before?.equals(Buffer.from(value))) pending.push({ name, target, value, before });
+  }
+  if (!pending.length) return;
+  const staging = await mkdtemp(join(output, '..', '.sync-'));
+  const installed = [];
+  try {
+    for (const { name, value, before } of pending) {
+      await writeFile(join(staging, name), value);
+      if (before) await writeFile(join(staging, name + '.old'), before);
+    }
+    for (const item of pending) {
+      await rename(join(staging, item.name), item.target);
+      installed.push(item);
+    }
+  } catch (error) {
+    for (const { name, target, before } of installed.reverse()) {
+      if (before) await rename(join(staging, name + '.old'), target);
+      else await rm(target);
+    }
+    throw error;
+  } finally {
+    await rm(staging, { recursive: true, force: true });
+  }
 }
 
 const raw = await download(upstream, 64 * 1024);
@@ -210,8 +238,11 @@ for (const key of ['BlockSites', 'ProxySites', 'DirectSites']) {
   }
 }
 
+const geoIp = await download(profile.Geoipurl, 8 * 1024 * 1024);
+verifyGeoIp(geoIp);
+const ipDigest = sha256(geoIp);
 const digest = sha256(patched.data);
-const input = sha256(Buffer.from(JSON.stringify([profile, digest, exception, publicBase, productionName, testName])));
+const input = sha256(JSON.stringify([profile, digest, ipDigest, exception, publicBase, productionName, testName]));
 const previous = await existingState();
 const upstreamTime = Number(profile.LastUpdated);
 if (!Number.isSafeInteger(upstreamTime) || upstreamTime < 1) throw new Error('Invalid upstream timestamp');
@@ -221,25 +252,33 @@ const timestamp = String(previous.input === input
 if (!/^\d{10}$/.test(timestamp)) throw new Error('Invalid published timestamp');
 
 const datName = 'geosite-' + digest.slice(0, 32) + '.dat';
-const primary = { ...profile, Name: productionName, Geositeurl: publicBase + '/' + datName, LastUpdated: timestamp, lastUpdatedDate: timestamp };
+const ipName = 'geoip-' + ipDigest.slice(0, 32) + '.dat';
+const primary = {
+  ...profile, Name: productionName,
+  Geoipurl: publicBase + '/' + ipName, Geositeurl: publicBase + '/' + datName,
+  LastUpdated: timestamp, lastUpdatedDate: timestamp,
+};
 const trial = { ...primary, Name: testName };
 const asJson = value => JSON.stringify(value, null, 2) + '\n';
 const profileJson = asJson(primary);
-const geoIp = await download(profile.Geoipurl, 8 * 1024 * 1024);
-verifyGeoIp(geoIp);
-const ipDigest = sha256(geoIp);
-const ipName = 'geoip-' + ipDigest.slice(0, 32) + '.dat';
-await mkdir(output, { recursive: true });
-await writeOutput(datName, patched.data);
-await writeOutput(ipName, geoIp);
-await writeOutput('profile.json', profileJson);
-await writeOutput('navigator-test.json', asJson(trial));
-await writeOutput('navigator-test-happ.txt', 'happ://routing/onadd/' + Buffer.from(JSON.stringify(trial)).toString('base64') + '\n');
-await writeOutput('sync.json', asJson({ input, timestamp, upstreamProfile: upstream, upstreamGeoSite: geoUrl.href, patchedGeoSiteSHA256: digest, removedBlockEntries: patched.removed }));
-await writeOutput('server.json', asJson({
+const sync = {
+  input, timestamp, upstreamProfile: upstream,
+  upstreamGeoSite: geoUrl.href, patchedGeoSiteSHA256: digest, removedBlockEntries: patched.removed,
+  upstreamGeoIP: profile.Geoipurl, geoIPSHA256: ipDigest,
+};
+const server = {
   version: 1, timestamp,
   profile: { file: 'profile.json', sha256: sha256(profileJson) },
   geosite: { file: datName, sha256: digest },
   geoip: { file: ipName, sha256: ipDigest },
-}));
+};
+await writeOutputs([
+  [datName, patched.data], [datName + '.sha256', digest + '\n'],
+  [ipName, geoIp], [ipName + '.sha256', ipDigest + '\n'],
+  ['profile.json', profileJson],
+  ['navigator-test.json', asJson(trial)],
+  ['navigator-test-happ.txt', 'happ://routing/onadd/' + Buffer.from(JSON.stringify(trial)).toString('base64') + '\n'],
+  ['sync.json', asJson(sync)],
+  ['server.json', asJson(server)],
+]);
 console.log('Verified MapKit direct and Discord proxy routing; profile timestamp ' + timestamp);
