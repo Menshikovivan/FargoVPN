@@ -10,12 +10,14 @@ import socket
 import stat
 import statistics
 import subprocess
+import tempfile
 import threading
 import time
 
 LABELS = {"by": "Беларусь", "lv": "Латвия", "de": "Германия"}
 SOURCES = (Path("/usr/local/x-ui/bin/config.json"), Path("/etc/x-ui/config.json"))
 REVERSE = Path("/run/fargovpn-cascades")
+SHARED = Path("/run/vpn-service/cascades.json")
 _guard = threading.Lock()
 _previous = {}
 _snapshot = {}
@@ -100,14 +102,17 @@ def parse_sockets(text, peer, port):
     return result
 
 
-def summarize(first, second, interval, stamp):
-    rtts = [r for r, _, _ in second.values() if r is not None and math.isfinite(r)]
+def summarize(first, second, interval, stamp, *, active_rtt=False):
+    rtts = [] if active_rtt else [r for r, _, _ in second.values() if r is not None and math.isfinite(r)]
     sampled = segments = retransmits = 0
     for key in first.keys() & second.keys():
         _, seg0, ret0 = first[key]
-        _, seg1, ret1 = second[key]
+        rtt, seg1, ret1 = second[key]
         if None in (seg0, ret0, seg1, ret1) or seg1 < seg0 or ret1 < ret0:
             continue
+        # Stale estimates from idle sockets must not mask a slow active connection.
+        if active_rtt and seg1 > seg0 and rtt is not None and math.isfinite(rtt) and rtt > 0:
+            rtts.append(rtt)
         sampled += 1
         segments += seg1 - seg0
         retransmits += ret1 - ret0
@@ -194,7 +199,7 @@ def _collect(now, previous, interval):
             nodes.append(dict(label=label, connections=None, rtt_ms=None, retransmits=None,
                               sampled=0, segments=None, reverse=_remote(key)))
             continue
-        row = summarize(previous.get(key, {}), current[key], interval or 0, now)
+        row = summarize(previous.get(key, {}), current[key], interval or 0, now, active_rtt=True)
         row.update(label=label, reverse=_remote(key))
         nodes.append(row)
     if not current:
@@ -202,7 +207,7 @@ def _collect(now, previous, interval):
     return "ok" if interval and set(current).intersection(previous) else "warming", nodes, current
 
 
-def snapshot():
+def _local_snapshot():
     global _last, _previous, _snapshot
     with _guard:
         moment = time.monotonic()
@@ -220,3 +225,42 @@ def snapshot():
         _snapshot = dict(ok=True, measured_at=stamp, state=state,
                          interval_s=round(interval, 2) if interval and _previous else None, nodes=nodes)
         return dict(_snapshot)
+
+
+def _shared_directory():
+    info = SHARED.parent.lstat()
+    return stat.S_ISDIR(info.st_mode) and not info.st_uid and not info.st_mode & 0o022
+
+
+def sample_for_alerts():
+    """Share only aggregate measurements in /run so an open panel need not run ss again."""
+    data = _local_snapshot()
+    try:
+        if data["state"] != "ok" or not _shared_directory():
+            return data
+        # NamedTemporaryFile creates private files. A cache miss is harmless on bot-only hosts.
+        with tempfile.NamedTemporaryFile(dir=SHARED.parent, delete=False) as handle:
+            path = Path(handle.name)
+            try:
+                handle.write(json.dumps(data, allow_nan=False).encode("ascii"))
+                handle.close()
+                path.replace(SHARED)
+            finally:
+                path.unlink(missing_ok=True)
+    except (OSError, ValueError):
+        pass
+    return data
+
+
+def snapshot():
+    """Fall back to the original web-only collector if the bot is disabled or late."""
+    try:
+        if _shared_directory():
+            data = _safe_file(SHARED, 8192)
+            stamp = data["measured_at"]
+            if (data["ok"] is True and data["state"] == "ok" and type(stamp) is int
+                    and 0 <= time.time() - stamp <= 20 and isinstance(data["nodes"], list)):
+                return data
+    except (OSError, ValueError, KeyError, TypeError, RecursionError):
+        pass
+    return _local_snapshot()

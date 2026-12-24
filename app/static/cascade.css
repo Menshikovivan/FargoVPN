@@ -371,3 +371,11 @@ body.panel-page .monitoring-grid > .chart-card.mon-live { grid-column:1/-1 !impo
 .mon-live .live-key { display:flex; flex-wrap:wrap; gap:4px 14px; }
 .live-key span::before { content:''; display:inline-block; width:12px; border-top:2px solid var(--cyan); vertical-align:middle; margin-right:5px; }
 .live-key span + span::before { border-color:var(--yellow); border-top-style:dashed; }
+
+#routing-status { border-top: 1px solid var(--line-soft); margin-top: 14px; padding: 14px 0 0; }
+#routing-status h3 { margin: 0; font-size: 16px; }
+#routing-badge { white-space: normal; overflow-wrap: anywhere; }
+#routing-versions { display: grid; grid-template-columns: repeat(auto-fit,minmax(min(100%,150px),1fr)); gap: 12px; margin: 14px 0 8px; }
+#routing-versions dt, #routing-note { font-size: 13px; color: var(--muted); line-height: 1.5; }
+#routing-versions dd { margin: 2px 0 0; font-size: 15px; font-weight: 600; font-variant-numeric: tabular-nums; }
+#routing-note { margin: 0; }

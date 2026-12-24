@@ -667,6 +667,49 @@
   }
   const history = historyPanel();
   let generation = 0;
+  const states = {
+    ok: ['Версии совпадают', 'good', 'Контрольные суммы обеих копий на сервере проверены.'],
+    waiting: ['По расписанию', '', 'На GitHub уже есть новые правила. Сервер проверит их по расписанию.'],
+    late: ['Версия отстаёт', 'warn', 'После планового запуска прошло более 30 минут. Проверьте журнал обновления.'],
+    ahead: ['Сервер опережает GitHub', 'warn', 'Возможно, GitHub пока отдаёт предыдущую версию.'],
+    disabled: ['Таймер выключен', 'warn', 'Проверьте службу обновления и её расписание.'],
+    running: ['Идёт обновление', '', 'Сверим версии после завершения.'],
+    failed: ['Ошибка обновления', 'bad', 'Проверьте последний запуск fargo-routing.service.'],
+    drift: ['Файлы расходятся', 'bad', 'Контрольные суммы серверных баз не совпали с сохранённой версией.'],
+    pending: ['Замена не завершена', 'warn', 'Уточните состояние службы перед следующим запуском.'],
+    corrupt: ['Нет подтверждения', 'bad', 'Не удалось прочитать или проверить установленный комплект.'],
+    off: ['Нет данных', '', 'На этом сервере нет сведений об установленном комплекте FargoVPN.'],
+    unknown: ['Нет расписания', 'warn', 'Не удалось получить состояние таймера.'],
+    unavailable: ['GitHub недоступен', 'warn', 'Не удалось получить версию из GitHub.'],
+    error: ['Сверка недоступна', 'warn', 'Не удалось прочитать результат проверки.']
+  };
+  const date = new Intl.DateTimeFormat('ru-RU', {timeZone: 'Asia/Yekaterinburg',
+    day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit'});
+  const fmtRoute = ts => Number.isSafeInteger(ts) && ts > 0 && ts < 1e10 ? date.format(ts * 1000) : '—';
+  let routeAfter = 0, checkingRoutes = false;
+  const routing = async token => {
+    const badge = document.getElementById('routing-badge');
+    if (!badge || checkingRoutes || Date.now() < routeAfter) return;
+    checkingRoutes = true;
+    let data;
+    try { data = await read('/api/monitoring/routing'); }
+    catch (_) { data = {}; }
+    finally { checkingRoutes = false; }
+    if (token !== generation || document.hidden) return;
+    routeAfter = Date.now() + 60000;
+    const [label, tone, note] = Object.prototype.hasOwnProperty.call(states, data?.state)
+      ? states[data.state] : states.error;
+    badge.className = 'badge ' + tone;
+    badge.textContent = label;
+    const info = document.getElementById('routing-versions');
+    if (info) info.hidden = data?.state === 'off';
+    text('routing-local', data?.current ?? '—');
+    text('routing-published', data?.published ?? '—');
+    text('routing-last', fmtRoute(data?.last));
+    text('routing-next', fmtRoute(data?.next));
+    const checked = data?.checked ? ' Проверено ' + fmtRoute(data.checked) + ' · Екатеринбург.' : '';
+    text('routing-note', note + checked);
+  };
   const cascades = async token => {
     if (!document.getElementById('mon-cascades')) return;
     let result;
@@ -678,6 +721,7 @@
     if (stopped || document.hidden) return;
     const token = generation;
     history.update();
+    void routing(token);
     serverCPU = panelCPU = null;
     await Promise.allSettled([metrics(), online(), telemetry(), cascades(token)]);
     if (!stopped && token === generation) liveCPU();

@@ -134,7 +134,8 @@ def test_client_window_is_per_record_strict_and_does_not_store_identity(tmp_path
     observe(120, 10 * gib + 1)
     assert len(bot.messages) == 1 and "15 мин" in bot.messages[0][1]
     assert "8347982" not in bot.messages[0][1] + path.read_text()
-    assert json.loads(path.read_bytes())["active"] == ["CLIENT"]
+    incidents = json.loads(path.read_bytes())["active"]
+    assert len(incidents) == 1 and fleet.client_key(incidents[0])
     for t in range(180, 1020, 60):
         observe(t, 10 * gib + 1)
     assert len(bot.messages) == 1

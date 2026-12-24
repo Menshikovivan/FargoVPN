@@ -3,7 +3,7 @@ import re
 
 from fastapi import HTTPException
 
-from services import node_alerts
+from services import cascade_alerts, node_alerts
 from services.server_alerts import SWITCHES, THRESHOLDS, enabled, recipient, setting
 
 
@@ -70,13 +70,27 @@ _NODE_RULES = {
     ),
     "SERVER_ALERT_CLIENT_ENABLED": (
         "Расход трафика клиента",
-        "Одна запись 3x-ui превысила лимит за последние минуты. Учитывается сумма загрузки и отправки. "
-        "В сообщении будут число таких клиентов и максимальный расход без имён.",
+        "Сумма загрузки и отправки за выбранный период. У каждого клиента своя тревога и короткая метка без имени. "
+        "Окно расхода сохраняется на сервере и переживает перезапуск бота.",
         (("SERVER_ALERT_CLIENT_GIB", "Порог, ГиБ"), ("SERVER_ALERT_CLIENT_MINUTES", "Период, мин")),
     ),
 }
-_LIMITS = {**THRESHOLDS, **node_alerts.THRESHOLDS}
-_ALL_RULES = {**_RULES, **_NODE_RULES}
+_CASCADE_RULES = {
+    "SERVER_ALERT_CASCADE_RTT_ENABLED": (
+        "Задержка до выхода",
+        "Медиана RTT выше порога. Считаем отдельно для каждой страны при наличии от 10 сегментов за замер.",
+        (("SERVER_ALERT_CASCADE_RTT_MS", "Порог, мс"), ("SERVER_ALERT_CASCADE_RTT_SECONDS", "Длительность, с")),
+    ),
+    "SERVER_ALERT_CASCADE_RETRANS_ENABLED": (
+        "Повторные передачи TCP",
+        "Доля повторов от этого сервера к выходу выше порога. Нужно от 100 сегментов за замер. "
+        "Соединение устройства с этим сервером в расчёт не входит.",
+        (("SERVER_ALERT_CASCADE_RETRANS_PERCENT", "Порог, %"),
+         ("SERVER_ALERT_CASCADE_RETRANS_SECONDS", "Длительность, с")),
+    ),
+}
+_LIMITS = {**THRESHOLDS, **node_alerts.THRESHOLDS, **cascade_alerts.THRESHOLDS}
+_ALL_RULES = {**_RULES, **_NODE_RULES, **_CASCADE_RULES}
 
 
 def _recipient_field(config):
@@ -106,9 +120,12 @@ def _recipient_field(config):
 def _number(config, key, label):
     _, minimum, maximum = _LIMITS[key]
     name = key.lower()
-    value = (node_alerts.setting if key in node_alerts.THRESHOLDS else setting)(config, key)
+    reader = node_alerts.setting if key in node_alerts.THRESHOLDS else setting
+    if key in cascade_alerts.THRESHOLDS:
+        reader = cascade_alerts.setting
+    value = reader(config, key)
     preview = ""
-    if key in node_alerts.THRESHOLDS and key.endswith("_SECONDS"):
+    if key not in THRESHOLDS and key.endswith("_SECONDS"):
         preview = f'<output for="setting-{name}" data-duration hidden></output>'
     return f"""<div class="setting"><label for="setting-{name}">{label}</label>
       <input id="setting-{name}" type="number" inputmode="numeric" name="{name}"
@@ -119,6 +136,8 @@ def _rule(config, key):
     title, hint, fields = _ALL_RULES[key]
     name = key.lower()
     active = node_alerts.enabled if key in _NODE_RULES else enabled
+    if key in _CASCADE_RULES:
+        active = cascade_alerts.enabled
     checked = " checked" if active(config, key) else ""
     numbers = "".join(_number(config, field, label) for field, label in fields if (field, label) not in _CAPACITIES)
     capacity = ""
@@ -155,6 +174,8 @@ def form(config):
       <p class="muted">Уведомления получит администратор, выбранный в блоке «Сервер · Telegram».</p>
       <input type="hidden" name="node_alerts_schema" value="2">
       {"".join(_rule(config, key) for key in node_alerts.SWITCHES)}
+      <input type="hidden" name="cascade_alerts_schema" value="1">
+      {"".join(_rule(config, key) for key in cascade_alerts.SWITCHES)}
     </section>"""
 
 
@@ -162,6 +183,10 @@ def form_values(form, admin_ids):
     # Older pages have no block. On current pages an unchecked switch is absent.
     new_fields = any(key.lower() in form for key in (*node_alerts.SWITCHES, *node_alerts.THRESHOLDS))
     with_nodes = "node_alerts_schema" in form
+    with_cascades = "cascade_alerts_schema" in form
+    if with_cascades or any(k.lower() in form for k in (*cascade_alerts.SWITCHES, *cascade_alerts.THRESHOLDS)):
+        if not with_nodes or form.get("cascade_alerts_schema") != "1":
+            raise HTTPException(400, "Обновите страницу настроек каскадов")
     if (new_fields or with_nodes) and (form.get("node_alerts_schema") not in ("1", "2")
             or form.get("server_alerts_present") != "1" or form.get("server_alerts_schema") != "2"):
         raise HTTPException(400, "Обновите страницу настроек уведомлений")
@@ -177,7 +202,8 @@ def form_values(form, admin_ids):
     if raw_id != "0" and (not re.fullmatch(r"[1-9][0-9]{0,18}", raw_id) or int(raw_id) not in admin_ids):
         raise HTTPException(400, "В разделе «Уведомления» выберите действующего администратора или режим «Авто»")
     values = {"SERVER_ALERT_ADMIN_ID": int(raw_id)}
-    for key in (*SWITCHES, *(node_alerts.SWITCHES if with_nodes else ())):
+    for key in (*SWITCHES, *(node_alerts.SWITCHES if with_nodes else ()),
+                *(cascade_alerts.SWITCHES if with_cascades else ())):
         # A page opened in 5.4.3 cannot express a choice for the second DNS rule.
         if schema is None and key == "SERVER_ALERT_DNS_INVALID_ENABLED":
             continue

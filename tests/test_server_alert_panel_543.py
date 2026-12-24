@@ -178,7 +178,7 @@ def check_panel(work):
     assert disk()["SERVER_ALERT_ADMIN_ID"] == 0 and not page().warning
 
     # 5.4.8 uses the same recipient and form. Old tabs cannot uncheck new rules.
-    from services import node_alerts
+    from services import cascade_alerts, node_alerts
 
     def node_page():
         html = client.get("/settings?tab=notifications").text
@@ -186,9 +186,11 @@ def check_panel(work):
 
     controls = node_page()
     assert controls["node_alerts_schema"]["value"] == "2"
-    for key in node_alerts.SWITCHES:
-        assert "checked" in controls[key.lower()]
-    for key, bounds in node_alerts.THRESHOLDS.items():
+    assert controls["cascade_alerts_schema"]["value"] == "1"
+    for key in (*node_alerts.SWITCHES, *cascade_alerts.SWITCHES):
+        switch = controls[key.lower()]
+        assert switch["role"] == "switch" and "checked" in switch
+    for key, bounds in (node_alerts.THRESHOLDS | cascade_alerts.THRESHOLDS).items():
         assert tuple(int(controls[key.lower()][k]) for k in ("value", "min", "max")) == bounds
     submitted = {**fields, **{key: control["value"] for key, control in controls.items()}}
     post(submitted)
@@ -199,7 +201,11 @@ def check_panel(work):
     assert persisted["SERVER_ALERT_CLIENT_GIB"] == 10 and persisted["SERVER_ALERT_CLIENT_MINUTES"] == 15
     assert persisted["SERVER_ALERT_NODE_OFFLINE_SECONDS"] == 90
     assert persisted["SERVER_ALERT_XRAY_DOWN_SECONDS"] == 30
-    old = {k:v for k,v in submitted.items() if not k.startswith(("server_alert_node_offline","server_alert_xray_down"))}
+    assert persisted["SERVER_ALERT_CASCADE_RTT_MS"] == 150
+    assert persisted["SERVER_ALERT_CASCADE_RETRANS_PERCENT"] == 3
+    assert persisted["SERVER_ALERT_CASCADE_RTT_SECONDS"] == persisted["SERVER_ALERT_CASCADE_RETRANS_SECONDS"] == 120
+    old = {k: v for k, v in submitted.items() if not k.startswith((
+        "server_alert_node_offline", "server_alert_xray_down", "server_alert_cascade_", "cascade_alerts_schema"))}
     post({**old, "node_alerts_schema": "1"})
     assert disk()["SERVER_ALERT_NODE_OFFLINE_ENABLED"] and disk()["SERVER_ALERT_XRAY_DOWN_ENABLED"]
     post({**submitted, "server_alert_node_offline_seconds": "29"}, valid=False)
@@ -220,6 +226,34 @@ def check_panel(work):
                 {"server_alert_client_gib": "0.5"}, {"server_alert_traffic_de_mbit": ""}):
         post({**submitted, **bad}, valid=False)
     post({k: v for k, v in submitted.items() if k != "node_alerts_schema"}, valid=False)
+
+    # A tab opened in 5.4.9 cannot express the new choices, including disabled switches.
+    older_tab = {k: v for k, v in submitted.items() if not k.startswith(("server_alert_cascade_", "cascade_alerts_schema"))}
+    custom = dict(server_alert_cascade_rtt_ms="95", server_alert_cascade_rtt_seconds="90",
+                  server_alert_cascade_retrans_percent="4", server_alert_cascade_retrans_seconds="180")
+    for enabled in ("rtt", "retrans", None):
+        choices = {**older_tab, **custom, "cascade_alerts_schema": "1"}
+        if enabled:
+            choices[f"server_alert_cascade_{enabled}_enabled"] = "1"
+        post(choices)
+        persisted = disk()
+        post(older_tab)
+        assert disk() == persisted
+        reopened = node_page()
+        for kind in ("rtt", "retrans"):
+            field = f"server_alert_cascade_{kind}_enabled"
+            assert persisted[field.upper()] is (enabled == kind)
+            assert ("checked" in reopened[field]) == (enabled == kind)
+        for key, value in custom.items():
+            assert persisted[key.upper()] == int(value)
+            assert reopened[key]["value"] == value
+    for bad in ({"cascade_alerts_schema": "2"}, {"server_alert_cascade_rtt_ms": "0"},
+                {"server_alert_cascade_rtt_seconds": "29"}, {"server_alert_cascade_retrans_seconds": "3601"},
+                {"server_alert_cascade_retrans_percent": "101"}, {"server_alert_cascade_retrans_percent": "1.5"},
+                {"server_alert_cascade_rtt_enabled": "unsafe"}, {"server_alert_cascade_retrans_enabled": "0"}):
+        post({**submitted, **bad}, valid=False)
+    for missing in ("cascade_alerts_schema", *custom):
+        post({k: v for k, v in submitted.items() if k != missing}, valid=False)
 
 
 if __name__ == "__main__":

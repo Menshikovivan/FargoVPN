@@ -5784,6 +5784,13 @@ def monitoring_history(request: Request, hours: int = 24):
     return JSONResponse(data, headers={"Cache-Control": "no-store"})
 
 
+@app.get("/api/monitoring/routing")
+def monitoring_routing(request: Request):
+    require_auth(request)
+    from services import routing_status
+    return JSONResponse(routing_status.snapshot(), headers={"Cache-Control": "no-store"})
+
+
 @app.get("/api/monitoring/cascades")
 def monitoring_cascades(request: Request):
     require_auth(request)
@@ -5850,13 +5857,26 @@ def monitoring(request: Request):
     </table>
     <p class="muted" id="cascade-speed-stamp" hidden></p>
   </section>
+  <section id="routing-status" aria-labelledby="routing-title">
+    <div class="cascade-head">
+      <h3 id="routing-title">Маршрутизация</h3>
+      <span class="badge" id="routing-badge" role="status">Сверяем версии…</span>
+    </div>
+    <dl id="routing-versions">
+      <div><dt>На сервере</dt><dd id="routing-local">—</dd></div>
+      <div><dt>На GitHub</dt><dd id="routing-published">—</dd></div>
+      <div><dt>Последний запуск</dt><dd id="routing-last">—</dd></div>
+      <div><dt>Следующий запуск</dt><dd id="routing-next">—</dd></div>
+    </dl>
+    <p class="muted" id="routing-note"></p>
+  </section>
   <details class="cascade-help">
     <summary>Как читать показатели</summary>
     <dl>
       <dt>Соединения</dt>
       <dd>Сколько TCP-соединений открыто сейчас. Для подсчёта повторов подходят только соединения, которые присутствуют в обоих замерах.</dd>
       <dt>Задержка RTT</dt>
-      <dd>Время от отправки данных с этого сервера до получения подтверждения от выходного узла. Путь от устройства пользователя до сервера сюда не входит.</dd>
+      <dd>Время от отправки данных с этого сервера до получения подтверждения от выхода. Для расчёта медианы берём соединения, по которым передавались данные между замерами. Путь от устройства пользователя до сервера сюда не входит.</dd>
       <dt>Повторы TCP</dt>
       <dd>Сколько повторных передач зарегистрировал этот сервер в сторону выхода за указанный интервал. Рядом показано число отправленных сегментов по тем же соединениям. Для обратного направления нужен замер на выходном узле.</dd>
       <dt>Прочерк</dt>

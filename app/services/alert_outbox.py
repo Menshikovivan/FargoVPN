@@ -14,6 +14,7 @@ LABELS = {
     "NODE_OFFLINE": "Связь с выходом", "XRAY_DOWN": "Работа Xray",
     "NODE_CONFIG": "Применение настроек", "TRAFFIC": "Загрузка канала",
     "CLIENT": "Расход трафика клиента",
+    "CASCADE_RTT": "Задержка до выхода", "CASCADE_RETRANS": "Повторные передачи TCP",
 }
 
 
@@ -44,6 +45,8 @@ class Event:
         rule, _, code = key.partition(":")
         location = "Москва" if code == "msk" else EXITS.get(code)
         name = (location + ". " if location else "") + LABELS[rule]
+        if rule == "CLIENT" and code:
+            name += f" · метка {code[:8]}"
         last = "Предупреждение" if self.alarm else "Восстановление"
         if self.count == 1:
             return f"{name}. {last} {_when(self.last)}."

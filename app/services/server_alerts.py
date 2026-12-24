@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import hmac
 import json
 import logging
 import math
@@ -14,7 +15,7 @@ from collections import deque
 from contextlib import suppress
 from pathlib import Path
 
-from services import node_alerts
+from services import cascade_alerts, node_alerts
 from services.alert_outbox import Outbox
 
 log = logging.getLogger(__name__)
@@ -76,9 +77,12 @@ class Monitor:
             if enabled(config, key)
         }
         self.nodes = node_alerts.Tracker(config)
+        self.cascades = cascade_alerts.Tracker(config)
         self.limits = {k.removeprefix("SERVER_ALERT_"): setting(config, k) for k in THRESHOLDS}
         self.path = Path(path)
         self.owner = hashlib.sha256(str(self.target).encode()).hexdigest()
+        secret = str(getattr(config, "BOT_TOKEN", "") or "").encode()
+        self.client_scope = hmac.digest(secret, b"alert-client-scope-v1", "sha256")[:12].hex()
         self.active = set()
         self.healthy = {}
         self.outbox = Outbox()
@@ -89,13 +93,17 @@ class Monitor:
         self.dirty = False
         try:
             info = self.path.lstat()
-            if (stat.S_ISREG(info.st_mode) and info.st_size <= 8192 and info.st_nlink == 1
+            if (stat.S_ISREG(info.st_mode) and info.st_size <= 1024 * 1024 and info.st_nlink == 1
                     and (os.name != "posix" or (info.st_uid in (0, os.geteuid()) and not info.st_mode & 0o022))):
                 data = json.loads(self.path.read_bytes())
                 if not isinstance(data.get("active"), list):
                     raise ValueError("invalid active keys")
                 if data.get("owner") == self.owner and self.target:
-                    allowed = self.enabled | self.nodes.enabled
+                    allowed = self.enabled | self.nodes.enabled | self.cascades.enabled
+                    if "CLIENT" in self.nodes.enabled and data.get("client_scope") == self.client_scope:
+                        allowed.update(k for k in data["active"] if node_alerts.client_key(k))
+                        if isinstance(data.get("pending"), dict):
+                            allowed.update(k for k in data["pending"] if node_alerts.client_key(k))
                     # The pre-split DNS incident may have been caused by either category.
                     if data.get("dns_schema") != 2:
                         allowed.difference_update(("DNS", "DNS_INVALID"))
@@ -113,7 +121,8 @@ class Monitor:
             return
         dest = self.path
         dest.parent.mkdir(parents=True, mode=0o700, exist_ok=True)
-        payload = {"owner": self.owner, "active": sorted(self.active), "dns_schema": 2, **self.outbox.dump()}
+        payload = {"owner": self.owner, "active": sorted(self.active), "dns_schema": 2,
+                   "client_scope": self.client_scope, **self.outbox.dump()}
         handle = tempfile.NamedTemporaryFile(dir=dest.parent, delete=False)
         tmp = Path(handle.name)
         try:
@@ -225,6 +234,7 @@ class Monitor:
         values = self.conditions(point)
         active = self.outbox.observed(self.active)
         updates = self.nodes.changes(point, active, CLEAR_SECONDS, now=point.get("observed_at", now))
+        updates.update(self.cascades.changes(point, active, CLEAR_SECONDS, now=point.get("observed_at", now)))
         for rule in RULES:
             if rule not in self.enabled or rule not in values:
                 self.healthy.pop(rule, None)
@@ -240,7 +250,8 @@ class Monitor:
         return updates
 
     async def dispatch(self, bot, point):
-        if not self.target or recipient(self.config) != self.target or not (self.enabled or self.nodes.enabled):
+        if not self.target or recipient(self.config) != self.target or not (
+                self.enabled or self.nodes.enabled or self.cascades.enabled):
             return
         updates = self.changes(point)
         now = int(point.get("observed_at", point["ts"]))
@@ -305,17 +316,24 @@ async def run(bot, config):
     pending = {}
     clients = bool(monitor.target and "CLIENT" in monitor.nodes.enabled)
     worker = asyncio.create_task(node_alerts.poll(config, clients, pending))
+    network = None
+    if monitor.target and monitor.cascades.enabled:
+        network = asyncio.create_task(cascade_alerts.poll(pending))
     local = None
     if monitor.target and "XRAY_DOWN:msk" in monitor.nodes.enabled:
         local = asyncio.create_task(node_alerts.poll_local_xray(pending))
     try:
         await monitor.checkpoint()
-        if monitor.target and (monitor.enabled or monitor.nodes.enabled):
+        if monitor.target and (monitor.enabled or monitor.nodes.enabled or monitor.cascades.enabled):
             await _watch(bot, monitor, pending)
         else:
             await worker
     finally:
         worker.cancel()
+        if network:
+            network.cancel()
+            with suppress(asyncio.CancelledError):
+                await network
         if local:
             local.cancel()
             with suppress(asyncio.CancelledError):

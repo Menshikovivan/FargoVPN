@@ -57,7 +57,10 @@ _MOCKS = r"""() => {
   window.fetch = async path => {
     window.calls.push(path);
     let response = {};
-    if (path === '/panel/api/monitoring/cascades') {
+    if (path === '/panel/api/monitoring/routing') {
+      response = {state: 'waiting', current: 1798102842, published: 1798122243, checked: end,
+                  last: 1798103010, next: 1798154100};
+    } else if (path === '/panel/api/monitoring/cascades') {
       response = {state: 'ok', ok: true, nodes: [], speed: {state: 'ok', measured_at: end,
         nodes: [{label: 'Беларусь', to_exit_mbps: 9999.9, to_moscow_mbps: 500.1}]},
         node_performance: window.noData ? null : performanceReport(24)};
@@ -78,7 +81,7 @@ def _geometry(page):
     for width in (375, 320, 768, 1440):
         page.set_viewport_size({"width": width, "height": 900})
         clipped = page.evaluate("""() => {
-          const selectors = ['#node-telegram', '.server-limits', '.load-node', '#mon-history', '#mon-cascades',
+          const selectors = ['#node-telegram', '.server-limits', '#routing-status', '#routing-versions dd', '.load-node', '#mon-history', '#mon-cascades',
             '.history-panel', '.history-tools', '.history-periods', '.history-legend button',
             '#cascade-load dd', '.history-legend strong', '#cascade-speed-table td',
             '#node-traffic-preview span', '.load-health span', '.history-periods button'];
@@ -114,6 +117,11 @@ def test_exit_panel_interaction(monkeypatch):
             page.add_script_tag(content=(STATIC / script).read_text(encoding="utf-8"))
         page.locator('#cascade-load .load-node').first.wait_for()
         assert page.locator("#cascade-load .load-node").count() == 3
+        assert page.locator('#routing-badge').inner_text() == 'По расписанию'
+        assert page.locator('#routing-local').inner_text() == '1798102842'
+        assert page.locator('#routing-published').inner_text() == '1798122243'
+        assert '04:15' in page.locator('#routing-next').inner_text()
+        assert 'Екатеринбург' in page.locator('#routing-note').inner_text()
         assert "Рекомендуем · Беларусь" in page.locator("#cascade-load").inner_text()
         assert page.locator("#cascade-load em").count() == 0
         assert page.locator("#cascade-load .load-node").first.locator("dd").all_text_contents() == [
@@ -187,9 +195,9 @@ def test_exit_panel_interaction(monkeypatch):
         assert values.first.inner_text() == "30%"
         select("24 ч")
         assert values.first.inner_text() == "0%"
-        assert page.locator("#node-telegram [role=switch]:checked").count() == 5
+        assert page.locator("#node-telegram [role=switch]:checked").count() == 7
         durations = page.locator("#node-telegram [data-duration]")
-        assert durations.all_text_contents() == ["1 мин 30 с", "", "5 мин", "5 мин"]
+        assert durations.all_text_contents() == ["1 мин 30 с", "", "5 мин", "5 мин", "2 мин", "2 мин"]
         assert durations.nth(1).is_hidden()
         page.locator('[name=server_alert_node_offline_seconds]').fill("120")
         page.locator('[name=server_alert_xray_down_seconds]').fill("75")
@@ -201,8 +209,13 @@ def test_exit_panel_interaction(monkeypatch):
         page.locator('[name=server_alert_traffic_de_mbit]').fill("1000")
         assert "Латвия выкл." in preview.inner_text() and "Германия > 800 Мбит/с" in preview.inner_text()
         page.locator('[name=server_alert_client_enabled]').uncheck()
+        page.locator('[name=server_alert_cascade_rtt_enabled]').uncheck()
+        page.locator('[name=server_alert_cascade_retrans_percent]').fill("4")
+        assert page.locator('[name=server_alert_cascade_retrans_enabled]').is_checked()
         fields = page.evaluate("() => Object.fromEntries(new FormData(document.getElementById('settings-form')))")
         saved = panel_server_alerts.form_values(fields, [11])
+        assert not saved["SERVER_ALERT_CASCADE_RTT_ENABLED"]
+        assert saved["SERVER_ALERT_CASCADE_RETRANS_ENABLED"] and saved["SERVER_ALERT_CASCADE_RETRANS_PERCENT"] == 4
         assert saved["SERVER_ALERT_TRAFFIC_LV_MBIT"] == 0 and not saved["SERVER_ALERT_CLIENT_ENABLED"]
         assert saved["SERVER_ALERT_NODE_OFFLINE_SECONDS"] == 120 and not saved["SERVER_ALERT_NODE_OFFLINE_ENABLED"]
         assert saved["SERVER_ALERT_XRAY_DOWN_SECONDS"] == 75 and saved["SERVER_ALERT_XRAY_DOWN_ENABLED"]

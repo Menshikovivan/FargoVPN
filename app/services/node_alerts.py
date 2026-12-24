@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import asyncio
-from collections import Counter, deque
 from contextlib import closing
 import logging
 import math
@@ -10,6 +9,8 @@ from pathlib import Path
 import sqlite3
 import time
 from urllib.parse import urlsplit
+
+from services import client_traffic
 
 
 log = logging.getLogger(__name__)
@@ -31,8 +32,9 @@ SWITCHES = tuple(f"SERVER_ALERT_{rule}_ENABLED" for rule in RULES)
 EXITS = {"by": "Беларусь", "lv": "Латвия", "de": "Германия"}
 POLL_SECONDS = 30
 MAX_NODE_GAP = 75
-MAX_CLIENT_GAP = 90
-GIB = 2**30
+MAX_CLIENT_GAP = client_traffic.MAX_GAP
+GIB = client_traffic.GIB
+client_key = client_traffic.client_key
 
 
 def enabled(config, key):
@@ -71,11 +73,14 @@ class Tracker:
             self.enabled.add("XRAY_DOWN:msk")
         if enabled(config, "SERVER_ALERT_CLIENT_ENABLED"):
             self.enabled.add("CLIENT")
+        self.client_minutes = setting(config, "SERVER_ALERT_CLIENT_MINUTES")
+        self.client_gib = setting(config, "SERVER_ALERT_CLIENT_GIB")
         self.duration = {
             rule: setting(config, f"SERVER_ALERT_{rule}_SECONDS") for rule in RULES if rule != "CLIENT"
         }
         self.percent = setting(config, "SERVER_ALERT_TRAFFIC_PERCENT")
         self.samples = {}
+        self.last_client = None
         self.last_poll = None
         self.heartbeats = {}
 
@@ -137,6 +142,44 @@ class Tracker:
             if "NODE_POLL" not in active:
                 updates["NODE_POLL"] = (True, "Нет новых ответов 3x-ui. Доступность выходов неизвестна.")
 
+    def _clients(self, sample, now, active, clear_seconds, updates):
+        if sample is not None and self.last_client is not None and sample[0] <= self.last_client:
+            return
+        if sample is None or not 0 <= now - sample[0] <= MAX_CLIENT_GAP:
+            for key in list(self.samples):
+                if key == "CLIENT" or client_key(key):
+                    self.samples.pop(key)
+            return
+        self.last_client = sample[0]
+        if not isinstance(sample, client_traffic.Reading):
+            # Backward compatibility with the original aggregate samples.
+            ts, alarm, detail = sample
+            if self._confirmed("CLIENT", ts, alarm, 0 if alarm else clear_seconds, MAX_CLIENT_GAP):
+                if alarm != ("CLIENT" in active):
+                    updates["CLIENT"] = (alarm, detail)
+            return
+        # A legacy aggregate alert is recoverable only when every counter
+        # has a full, clean window. New incidents are always independent.
+        if "CLIENT" in active:
+            if not sample.all_clear:
+                self.samples.pop("CLIENT", None)
+            elif self._confirmed("CLIENT", sample.ts, False, clear_seconds, MAX_CLIENT_GAP):
+                updates["CLIENT"] = (False, "Расход всех клиентов снова в пределах порога.")
+        for key in active:
+            if not client_key(key):
+                continue
+            if key not in sample.clear:
+                self.samples.pop(key, None)
+            elif self._confirmed(key, sample.ts, False, clear_seconds, MAX_CLIENT_GAP):
+                updates[key] = (False, f"Клиент {key[7:15]}. Расход за {self.client_minutes} мин "
+                                      f"снова в пределах {self.client_gib} ГиБ.")
+                self.samples.pop(key)
+        for key, amount in sample.high.items():
+            if key not in active:
+                self.samples.pop(key, None)
+                updates[key] = (True, f"Клиент {key[7:15]}. Превышен порог {self.client_gib} ГиБ "
+                                      f"за {self.client_minutes} мин. Расход от {amount * 100 // GIB / 100:.2f} ГиБ.")
+
     def changes(self, point, active, clear_seconds, *, now=None):
         now = point["ts"] if now is None else now
         updates = {}
@@ -152,17 +195,7 @@ class Tracker:
                           if alarm else "Москва. 3x-ui подтверждает работу Xray.")
                 updates[key] = (alarm, detail)
         if "CLIENT" in self.enabled and "client_window" in point:
-            sample = point["client_window"]
-            if sample is None:
-                self.samples.pop("CLIENT", None)
-            else:
-                ts, alarm, detail = sample
-                if 0 <= now - ts <= MAX_CLIENT_GAP:
-                    if self._confirmed("CLIENT", ts, alarm, 0 if alarm else clear_seconds, MAX_CLIENT_GAP):
-                        if alarm != ("CLIENT" in active):
-                            updates["CLIENT"] = (alarm, detail)
-                else:
-                    self.samples.pop("CLIENT", None)
+            self._clients(point["client_window"], now, active, clear_seconds, updates)
         poll = point.get("node_poll_ts", point["ts"])
         if ("nodes" not in point or not _number(poll) or not 0 <= now - poll <= MAX_NODE_GAP
                 or self.last_poll is not None and poll <= self.last_poll):
@@ -250,76 +283,10 @@ class Tracker:
         return ts - start >= duration
 
 
-class ClientWindow:
-    """Keep anonymous byte deltas in RAM only. No baseline includes pre-start traffic."""
-
-    def __init__(self, config):
-        self.minutes = setting(config, "SERVER_ALERT_CLIENT_MINUTES")
-        self.limit = setting(config, "SERVER_ALERT_CLIENT_GIB")
-        self.reset()
-
-    def reset(self):
-        self.previous = {}
-        self.deltas = deque()
-        self.used = Counter()
-        self.last = self.since = None
-
-    def sample(self, ts, rows):
-        counters = {}
-        for key, up, down in rows:
-            if (not all(type(v) is int and 0 <= v < 2**63 for v in (key, up, down))
-                    or not key or key in counters):
-                self.reset()
-                return None
-            counters[key] = up, down
-        if not counters or self.last is None or not 0 < ts - self.last <= MAX_CLIENT_GAP:
-            self.reset()
-            if counters:
-                self.last = self.since = ts
-                self.previous = counters
-            return None
-
-        # A reset, deletion or a newly created row cannot contribute past usage.
-        delta = {}
-        for key, (up, down) in self.previous.items():
-            new = counters.get(key)
-            if new is None or new[0] < up or new[1] < down:
-                self.since = ts
-                self.used.pop(key, None)
-                for _, _, prior in self.deltas:
-                    prior.pop(key, None)
-                continue
-            amount = new[0] - up + new[1] - down
-            if amount:
-                delta[key] = amount
-        self.used.update(delta)
-        self.deltas.append((self.last, ts, delta))
-        self.previous, self.last = counters, ts
-        boundary = ts - self.minutes * 60
-        while self.deltas and self.deltas[0][1] <= boundary:
-            _, _, expired = self.deltas.popleft()
-            self.used.subtract(expired)
-            for key in expired:
-                if not self.used[key]:
-                    del self.used[key]
-        # A sampling interval straddling the boundary cannot prove how much of
-        # its traffic was inside. Confirm alerts using the lower bound and
-        # recoveries using the upper bound. Never interpolate a rate spike.
-        edge = self.deltas[0][2] if self.deltas and self.deltas[0][0] < boundary else {}
-        limit = self.limit * GIB
-        count = peak = 0
-        for key, total in self.used.items():
-            known = total - edge.get(key, 0)
-            if known > limit:
-                count += 1
-                peak = max(peak, known)
-        if count:
-            return ts, True, (f"Клиентов с расходом более {self.limit} ГиБ за {self.minutes} мин — "
-                              f"{count}. Наибольший подтверждённый расход — {peak / GIB:.2f} ГиБ.")
-        if self.since <= boundary and max(self.used.values(), default=0) <= limit:
-            return ts, False, (f"Расход каждого клиента за {self.minutes} мин "
-                               f"не превышает {self.limit} ГиБ.")
-        return None
+class ClientWindow(client_traffic.Window):
+    def __init__(self, config, path=None):
+        super().__init__(config, setting(config, "SERVER_ALERT_CLIENT_MINUTES"),
+                         setting(config, "SERVER_ALERT_CLIENT_GIB"), path)
 
 
 def _client_sample(config, window, ts):
@@ -395,7 +362,12 @@ async def poll_local_xray(pending):
 
 async def poll(config, clients, pending):
     """One reader for the fleet history and Telegram. Never block local CPU or DNS checks."""
-    window = ClientWindow(config) if clients else None
+    window = ClientWindow(config, path=client_traffic.STATE) if clients else None
+    if not clients and getattr(config, "BOT_TOKEN", ""):
+        try:
+            await asyncio.to_thread(client_traffic.STATE.unlink, missing_ok=True)
+        except OSError:
+            log.warning("Не удалось удалить отключённую историю расхода трафика")
     next_tick = time.monotonic()
     sample_clients = True
     warn_after = 0
@@ -404,12 +376,11 @@ async def poll(config, clients, pending):
             try:
                 pending["client_window"] = await asyncio.to_thread(_client_sample, config, window, int(time.time()))
             except Exception:
-                window.reset()
                 pending["client_window"] = None
                 if time.monotonic() >= warn_after:
                     log.warning("Счётчики трафика 3x-ui временно недоступны")
                     warn_after = time.monotonic() + 300
-        sample_clients = not sample_clients
+        sample_clients = not sample_clients or bool(window and window.refine)
         try:
             pending["nodes"] = await asyncio.to_thread(_read_nodes)
         except Exception:
