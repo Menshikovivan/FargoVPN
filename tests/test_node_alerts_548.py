@@ -335,9 +335,11 @@ def test_xray_independent_short_gap_and_no_false_recovery(tmp_path, bot, state, 
 def test_old_polls_replayed_heartbeats_and_simultaneous_incidents(tmp_path, bot):
     monitor = alerts.Monitor(config(), tmp_path / "events")
     frozen = row(START, xray_state="stopped")
-    dispatch(bot, monitor, tick(START - 200, xray_state="stopped", status="offline"),
-             {"ts": START - 170, "nodes": [frozen], "observed_at": START},
-             {"ts": START, "nodes": [frozen]}, {"ts": START + 30, "nodes": [frozen]})
+    # The delayed poll is stale (>75 s), but silence is still below the 90 s NODE_POLL threshold.
+    dispatch(bot, monitor, tick(START - 89, xray_state="stopped", status="offline"),
+             {"ts": START - 80, "nodes": [frozen], "observed_at": START})
+    assert monitor.nodes.last_poll == START - 89
+    dispatch(bot, monitor, {"ts": START, "nodes": [frozen]}, {"ts": START + 30, "nodes": [frozen]})
     assert not bot.messages
     dispatch(bot, monitor, tick(START + 60, xray_state="stopped"))
     assert monitor.active == {"XRAY_DOWN:by"}
