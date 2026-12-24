@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto';
 import { mkdir, mkdtemp, readFile, rename, rm, writeFile } from 'node:fs/promises';
+import { isIP } from 'node:net';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -18,6 +19,7 @@ const discordDomains = [
 const discordUploadHost = 'discord-attachments-uploads-prd.storage.googleapis.com';
 // Voice can connect by IP alone. RIPE allocation US-DISCORD1-20000919 (Discord Inc.).
 const discordNetwork = '66.22.192.0/18';
+const discordRange = parseNetwork(discordNetwork);
 const output = fileURLToPath(new URL('./public/', import.meta.url));
 const upstreamName = 'RU-Speede-VPN';
 const productionName = 'FargoVPN';
@@ -133,27 +135,83 @@ function patchGeosite(data) {
   return { data: Buffer.concat(outputFields), categories, removed };
 }
 
-function verifyGeoIp(bytes) {
-  const categories = new Set();
+function network(address, prefix) {
+  if (!Buffer.isBuffer(address) || ![4, 16].includes(address.length) ||
+      !Number.isInteger(prefix) || prefix < 1 || prefix > address.length * 8 ||
+      address.some((byte, i) => byte & (255 >> Math.max(0, Math.min(8, prefix - i * 8))))) {
+    throw new Error('Invalid GeoIP CIDR or nonzero host bits');
+  }
+  return { address, prefix };
+}
+
+function parseNetwork(rule) {
+  const [host, mask, extra] = rule.split('/');
+  const family = isIP(host);
+  if (!family || host.includes('%') || extra !== undefined ||
+      (mask !== undefined && !/^[1-9]\d{0,2}$/.test(mask))) {
+    throw new Error('Invalid IP or CIDR in profile');
+  }
+  let address;
+  if (family === 4) {
+    address = Buffer.from(host.split('.').map(Number));
+  } else {
+    // URL canonicalizes mixed IPv4/IPv6 spelling to hex before expanding "::".
+    const hex = new URL('http://[' + host + ']/').hostname.slice(1, -1);
+    const words = hex.split('::').map(part => part ? part.split(':') : []);
+    const [left, right = []] = words;
+    const expanded = [...left, ...Array(8 - left.length - right.length).fill('0'), ...right];
+    address = Buffer.from(expanded.map(word => word.padStart(4, '0')).join(''), 'hex');
+  }
+  return network(address, mask === undefined ? address.length * 8 : Number(mask));
+}
+
+function overlapsDiscord({ address, prefix }) {
+  if (address.length !== discordRange.address.length) return false;
+  const shift = 32 - Math.min(prefix, discordRange.prefix);
+  return (address.readUInt32BE() >>> shift) === (discordRange.address.readUInt32BE() >>> shift);
+}
+
+function verifyGeoIp(bytes, profile) {
+  const categories = new Map();
   for (const entry of protobufFields(bytes)) {
     if (entry.field !== 1 || !Buffer.isBuffer(entry.value)) throw new Error('Invalid GeoIP entry');
-    let name, count = 0;
+    let name, count = 0, discord = false;
     for (const { field, value } of protobufFields(entry.value)) {
-      if (field === 1 && Buffer.isBuffer(value)) name = value.toString().toUpperCase();
+      if (field === 1) {
+        if (name !== undefined || !Buffer.isBuffer(value)) throw new Error('Invalid GeoIP category');
+        name = value.toString().toUpperCase();
+      }
+      if (field === 3 && value !== 0) throw new Error('Unsupported inverted GeoIP category');
       if (field === 2) {
-        const cidr = new Map([...protobufFields(value)].map(f => [f.field, f.value]));
-        const size = cidr.get(1)?.length;
-        const prefix = cidr.get(2);
-        if (![4, 16].includes(size) || !Number.isInteger(prefix) || prefix < 1 || prefix > size * 8) {
-          throw new Error('Invalid GeoIP CIDR');
-        }
+        if (!Buffer.isBuffer(value)) throw new Error('Invalid GeoIP CIDR');
+        const fields = [...protobufFields(value)];
+        const cidr = new Map(fields.map(f => [f.field, f.value]));
+        if (fields.length !== cidr.size) throw new Error('Duplicate GeoIP CIDR field');
+        const range = network(cidr.get(1), cidr.get(2));
+        if (overlapsDiscord(range)) discord = true;
         count++;
       }
     }
     if (!name || !count || categories.has(name)) throw new Error('Invalid GeoIP category');
-    categories.add(name);
+    categories.set(name, discord);
   }
   if (!categories.has('RU') || !categories.has('PRIVATE')) throw new Error('GeoIP category missing');
+  for (const key of ['BlockIp', 'ProxyIp', 'DirectIp']) {
+    for (const rule of profile[key]) {
+      let discord;
+      if (rule.startsWith('geoip:')) {
+        const category = rule.slice(6).toUpperCase();
+        if (!categories.has(category)) throw new Error('GeoIP category missing: ' + rule);
+        if (key !== 'DirectIp' && ['RU', 'PRIVATE'].includes(category)) {
+          throw new Error(key + ' rule overrides direct GeoIP category: ' + rule);
+        }
+        discord = categories.get(category);
+      } else {
+        discord = overlapsDiscord(parseNetwork(rule));
+      }
+      if (key === 'BlockIp' && discord) throw new Error('BlockIp rule overrides Discord proxy routing: ' + rule);
+    }
+  }
 }
 
 async function existingState() {
@@ -201,17 +259,29 @@ async function writeOutputs(files) {
 
 const raw = await download(upstream, 64 * 1024);
 const profile = JSON.parse(raw);
-const geoUrl = new URL(profile.Geositeurl);
-if (geoUrl.origin + geoUrl.pathname !== sourceBase
-    || !/^\d{10}$/.test(String(profile.LastUpdated))
+const lists = ['DirectSites', 'ProxySites', 'BlockSites', 'DirectIp', 'ProxyIp', 'BlockIp'];
+if (!/^\d{10}$/.test(String(profile.LastUpdated))
+    || profile.Geositeurl !== sourceBase + '?v=' + profile.LastUpdated
     || profile.Geoipurl !== geoIpBase + '?v=' + profile.LastUpdated
     || profile.Name !== upstreamName
     || String(profile.GlobalProxy) !== 'true'
-    || !Array.isArray(profile.ProxySites) || !Array.isArray(profile.ProxyIp)
+    || !lists.every(key => Array.isArray(profile[key]) && profile[key].every(rule =>
+      typeof rule === 'string' && rule.length > 0 && rule.trim() === rule))
     || profile.RouteOrder !== 'block-proxy-direct'
-    || !profile.DirectSites?.includes('geosite:ru')
-    || !profile.BlockSites?.includes('geosite:block')) {
+    || !profile.DirectSites.includes('geosite:ru')
+    || !profile.DirectIp.includes('geoip:ru') || !profile.DirectIp.includes('geoip:private')
+    || !profile.BlockSites.includes('geosite:block')) {
   throw new Error('Upstream profile changed unexpectedly');
+}
+const geoUrl = new URL(profile.Geositeurl);
+const previous = await existingState();
+const upstreamTime = Number(profile.LastUpdated);
+if (!Number.isSafeInteger(upstreamTime) || upstreamTime < 1) throw new Error('Invalid upstream timestamp');
+// Compare the source's versions only. A changed DAT can legitimately reuse a URL.
+for (const url of [previous.upstreamGeoIP, previous.upstreamGeoSite]) {
+  if (url && upstreamTime < Number(new URL(url).searchParams.get('v'))) {
+    throw new Error('Upstream profile older than last accepted source');
+  }
 }
 const geosite = await download(geoUrl, 8 * 1024 * 1024);
 const patched = patchGeosite(geosite);
@@ -239,13 +309,10 @@ for (const key of ['BlockSites', 'ProxySites', 'DirectSites']) {
 }
 
 const geoIp = await download(profile.Geoipurl, 8 * 1024 * 1024);
-verifyGeoIp(geoIp);
+verifyGeoIp(geoIp, profile);
 const ipDigest = sha256(geoIp);
 const digest = sha256(patched.data);
 const input = sha256(JSON.stringify([profile, digest, ipDigest, exception, publicBase, productionName, testName]));
-const previous = await existingState();
-const upstreamTime = Number(profile.LastUpdated);
-if (!Number.isSafeInteger(upstreamTime) || upstreamTime < 1) throw new Error('Invalid upstream timestamp');
 const timestamp = String(previous.input === input
   ? Number(previous.timestamp)
   : Math.max(upstreamTime + 1, (Number(previous.timestamp) || 0) + 1, Math.floor(Date.now() / 1000)));

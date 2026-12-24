@@ -118,6 +118,61 @@ test('GeoSite-only changes still advance the version. Invalid inputs leave the l
   assert.deepEqual(await snapshot(), published);
 });
 
+test('invalid rules, stale source versions and Discord address conflicts keep the last set', async t => {
+  const { inputs, snapshot, run } = await fixture(t);
+  await run();
+  const published = await snapshot();
+  const older = '1798026266';
+  for (const [changes, error] of [
+    [{ Geositeurl: original.Geositeurl.replace(original.LastUpdated, older) }, /profile changed/],
+    [{
+      LastUpdated: older, lastUpdatedDate: older,
+      Geositeurl: original.Geositeurl.replace(original.LastUpdated, older),
+      Geoipurl: original.Geoipurl.replace(original.LastUpdated, older),
+    }, /older than last accepted/],
+    [{ DirectIp: ['geoip:private'] }, /profile changed/],
+    [{ DirectIp: ['geoip:ru'] }, /profile changed/],
+    [{ DirectSites: 'geosite:ru' }, /profile changed/],
+    [{ ProxyIp: [123] }, /profile changed/],
+    [{ BlockIp: null }, /profile changed/],
+    [{ ProxyIp: ['geoip:unknown'] }, /GeoIP category missing/],
+    [{ ProxyIp: ['geoip:ru'] }, /overrides direct/],
+    [{ ProxySites: ['geosite:absent'] }, /GeoSite category missing/],
+    [{ BlockSites: ['geosite:block', 'domain:yandex.net'] }, /overrides MapKit/],
+    [{ BlockIp: ['66.22.192.0'] }, /overrides Discord/],
+    [{ BlockIp: ['66.22.255.255/32'] }, /overrides Discord/],
+    [{ BlockIp: ['66.22.0.0/16'] }, /overrides Discord/],
+    [{ BlockIp: ['66.22.224.0/19'] }, /overrides Discord/],
+    ...['1.2.3.4/33', '192.0.2.1/24', '256.0.0.1', '::/0', '2001:db8::1/64', '::/129',
+      ':://2', '1.2.3.4/', '1.2.3.4/01', 'fe80::1%em0'].map(rule => [{ ProxyIp: [rule] }, /CIDR/]),
+  ]) {
+    inputs.set(source, JSON.stringify({ ...original, ...changes }));
+    await assert.rejects(run, error, JSON.stringify(changes));
+  }
+  assert.deepEqual(await snapshot(), published);
+  inputs.set(source, JSON.stringify({
+    ...original, BlockIp: ['66.22.191.255', '66.23.0.0/16', '2001:db8::/32', '2001:db8::1'],
+  }));
+  await run();
+});
+
+test('binary GeoIP networks must be valid and blocked categories cannot swallow Discord', async t => {
+  const { inputs, snapshot, run } = await fixture(t);
+  await run();
+  const published = await snapshot();
+  inputs.set(source, JSON.stringify({ ...original, BlockIp: ['geoip:new'] }));
+  for (const [bytes, error] of [
+    [[10, 4, 66, 22, 192, 0, 16, 18], /overrides Discord/],
+    [[10, 4, 66, 22, 192, 1, 16, 18], /CIDR/],
+    [[10, 4, 66, 22, 192, 0, 16, 33], /CIDR/],
+    [[10, 4, 66, 22, 192, 0, 16, 18, 16, 32], /Duplicate/],
+  ]) {
+    inputs.set(original.Geoipurl, Buffer.concat([ip(11), category('NEW', field(18, bytes))]));
+    await assert.rejects(run, error);
+  }
+  assert.deepEqual(await snapshot(), published);
+});
+
 test('late install error rolls back all changed files and removes unpublished assets', async t => {
   const { inputs, snapshot, run } = await fixture(t);
   await run();

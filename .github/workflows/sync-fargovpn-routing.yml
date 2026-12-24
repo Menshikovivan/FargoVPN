@@ -9,23 +9,42 @@ on:
     paths:
       - .github/workflows/sync-fargovpn-routing.yml
       - routing/sync.mjs
+      - routing/sync.test.mjs
 
 permissions:
-  contents: write
+  contents: read
 
 concurrency:
   group: sync-fargovpn-routing
   cancel-in-progress: false
 
 jobs:
-  publish:
+  verify:
     if: github.repository == 'Menshikovivan/FargoVPN' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      revision: ${{ steps.checkout.outputs.commit }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        id: checkout
+        with:
+          ref: main
+          persist-credentials: false
+      - name: Test routing generator offline
+        run: node --test routing/sync.test.mjs
+  publish:
+    needs: verify
+    permissions:
+      contents: write
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
-          ref: main
+          ref: ${{ needs.verify.outputs.revision }}
+      - name: Check tested revision
+        run: test "$(git rev-parse HEAD)" = "${{ needs.verify.outputs.revision }}"
       - name: Generate and verify client profiles and server manifest
         run: |
           node routing/sync.mjs
