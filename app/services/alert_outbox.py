@@ -12,6 +12,7 @@ LABELS = {
     "MEMORY": "Ограничения памяти 3x-ui и Xray", "DNS": "Ошибки разрешения имён",
     "DNS_INVALID": "Некорректные запросы DNS", "NODE_POLL": "Опрос выходов 3x-ui",
     "NODE_OFFLINE": "Связь с выходом", "XRAY_DOWN": "Работа Xray",
+    "NODE_HTTP405": "HTTP 405 при удалении клиента 3x-ui",
     "NODE_CONFIG": "Применение настроек", "TRAFFIC": "Загрузка канала",
     "CLIENT": "Расход трафика клиента",
     "CASCADE_RTT": "Задержка до выхода", "CASCADE_RETRANS": "Повторные передачи TCP",

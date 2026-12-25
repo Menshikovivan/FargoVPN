@@ -26,7 +26,7 @@ THRESHOLDS = {
     "SERVER_ALERT_CLIENT_GIB": (10, 1, 100000),
     "SERVER_ALERT_CLIENT_MINUTES": (15, 1, 60),
 }
-RULES = ("NODE_OFFLINE", "XRAY_DOWN", "NODE_CONFIG", "TRAFFIC", "CLIENT")
+RULES = ("NODE_OFFLINE", "XRAY_DOWN", "NODE_HTTP405", "NODE_CONFIG", "TRAFFIC", "CLIENT")
 SWITCHES = tuple(f"SERVER_ALERT_{rule}_ENABLED" for rule in RULES)
 # Never put an API-supplied label, address or error message in Telegram or on disk.
 EXITS = {"by": "Беларусь", "lv": "Латвия", "de": "Германия"}
@@ -76,7 +76,7 @@ class Tracker:
         self.client_minutes = setting(config, "SERVER_ALERT_CLIENT_MINUTES")
         self.client_gib = setting(config, "SERVER_ALERT_CLIENT_GIB")
         self.duration = {
-            rule: setting(config, f"SERVER_ALERT_{rule}_SECONDS") for rule in RULES if rule != "CLIENT"
+            rule: setting(config, f"SERVER_ALERT_{rule}_SECONDS") for rule in RULES if rule not in ("CLIENT", "NODE_HTTP405")
         }
         self.percent = setting(config, "SERVER_ALERT_TRAFFIC_PERCENT")
         self.samples = {}
@@ -250,7 +250,23 @@ class Tracker:
                 sample = False, "Выход снова на связи с 3x-ui", ts
             elif rule == "XRAY_DOWN":
                 sample = self._xray(row, ts)
+            elif rule == "NODE_HTTP405":
+                if row.get("delete_405") is True and row.get("config_dirty") is True:
+                    sample = (True, "Выход отклонил удаление клиента из 3x-ui (HTTP 405). "
+                              "Проверьте разрешение DELETE для Москвы в Nginx", ts)
+                elif (row.get("config_dirty") is False and row.get("xray_state") == "running"
+                      and row.get("xray_error") is False):
+                    sample = False, "3x-ui подтвердил применение настроек после HTTP 405. Xray работает", ts
+                else:
+                    sample = None
             elif rule == "NODE_CONFIG":
+                # Keep the generic warning as a fallback. Once the specific
+                # incident is open, do not report the same queue twice.
+                specific = f"NODE_HTTP405:{code}"
+                if (key not in active and row.get("delete_405") is True
+                        and row.get("xray_error") is not True and (specific in active or specific in updates)):
+                    self.samples.pop(key, None)
+                    continue
                 sample = self._configuration(row, ts)
             else:
                 sample = self._traffic(row, ts, self.capacity[code])
@@ -258,13 +274,15 @@ class Tracker:
                 self._unknown(key, poll)
                 continue
             alarm, detail, ts = sample
-            duration = self.duration[rule]
+            duration = 0 if rule == "NODE_HTTP405" else self.duration[rule]
             if not self._confirmed(key, ts, alarm, duration if alarm else clear_seconds, MAX_NODE_GAP):
                 continue
             if alarm == (key in active):
                 continue
             elapsed = int(ts - self.samples[key][2])
             suffix = f" уже {elapsed} с." if alarm else "."
+            if rule == "NODE_HTTP405":
+                suffix = "."
             if alarm and rule == "TRAFFIC":
                 suffix = f". Превышение длится {elapsed} с."
             updates[key] = (alarm, f"{EXITS[code]}. {detail}{suffix}")
@@ -311,7 +329,7 @@ def _client_sample(config, window, ts):
     return window.sample(ts, rows)
 
 
-def _read_nodes():
+def _read_nodes(check_http405=False):
     from services import node_performance, xui_api
     try:
         raw = xui_api.request_json_sync("GET", "panel/api/nodes/list", timeout=5.0).get("obj")
@@ -319,7 +337,11 @@ def _read_nodes():
         raw = []
     if not node_performance.record_nodes(raw if isinstance(raw, list) else []):
         return []
-    return node_performance.current()
+    rows = node_performance.current()
+    if check_http405 and isinstance(raw, list) and any(row.get("config_dirty") is True for row in rows):
+        from services import node_delete_alert
+        node_delete_alert.annotate(raw, rows, int(time.time()))
+    return rows
 
 
 def _read_local_xray():
@@ -370,6 +392,7 @@ async def poll(config, clients, pending):
             log.warning("Не удалось удалить отключённую историю расхода трафика")
     next_tick = time.monotonic()
     sample_clients = True
+    check_http405 = enabled(config, "SERVER_ALERT_NODE_HTTP405_ENABLED")
     warn_after = 0
     while True:
         if window and sample_clients:
@@ -382,7 +405,7 @@ async def poll(config, clients, pending):
                     warn_after = time.monotonic() + 300
         sample_clients = not sample_clients or bool(window and window.refine)
         try:
-            pending["nodes"] = await asyncio.to_thread(_read_nodes)
+            pending["nodes"] = await asyncio.to_thread(_read_nodes, check_http405)
         except Exception:
             pending["nodes"] = []
         pending["node_poll_ts"] = int(time.time())

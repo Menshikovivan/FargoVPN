@@ -185,7 +185,7 @@ def check_panel(work):
         return Controls(html.split('id="node-telegram"', 1)[1].split('</section>', 1)[0]).inputs
 
     controls = node_page()
-    assert controls["node_alerts_schema"]["value"] == "2"
+    assert controls["node_alerts_schema"]["value"] == "3"
     assert controls["cascade_alerts_schema"]["value"] == "1"
     for key in (*node_alerts.SWITCHES, *cascade_alerts.SWITCHES):
         switch = controls[key.lower()]
@@ -204,7 +204,16 @@ def check_panel(work):
     assert persisted["SERVER_ALERT_CASCADE_RTT_MS"] == 150
     assert persisted["SERVER_ALERT_CASCADE_RETRANS_PERCENT"] == 3
     assert persisted["SERVER_ALERT_CASCADE_RTT_SECONDS"] == persisted["SERVER_ALERT_CASCADE_RETRANS_SECONDS"] == 120
-    old = {k: v for k, v in submitted.items() if not k.startswith((
+    assert persisted["SERVER_ALERT_NODE_HTTP405_ENABLED"]
+    before_405 = {k: v for k, v in submitted.items() if k != "server_alert_node_http405_enabled"}
+    post({**before_405, "node_alerts_schema": "2"})
+    assert disk()["SERVER_ALERT_NODE_HTTP405_ENABLED"]
+    post({**submitted, "node_alerts_schema": "2"}, valid=False)
+    post({**submitted, "server_alert_node_http405_enabled": "unsafe"}, valid=False)
+    post(before_405)
+    assert not disk()["SERVER_ALERT_NODE_HTTP405_ENABLED"]
+    assert "checked" not in node_page()["server_alert_node_http405_enabled"]
+    old = {k: v for k, v in before_405.items() if not k.startswith((
         "server_alert_node_offline", "server_alert_xray_down", "server_alert_cascade_", "cascade_alerts_schema"))}
     post({**old, "node_alerts_schema": "1"})
     assert disk()["SERVER_ALERT_NODE_OFFLINE_ENABLED"] and disk()["SERVER_ALERT_XRAY_DOWN_ENABLED"]

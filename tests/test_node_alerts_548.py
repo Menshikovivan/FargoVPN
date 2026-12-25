@@ -115,6 +115,7 @@ def test_bad_samples_do_not_advance_the_timer_and_capacity_zero_disables(tmp_pat
 
 def test_client_window_is_per_record_strict_and_does_not_store_identity(tmp_path, bot):
     cfg = config(SERVER_ALERT_NODE_CONFIG_ENABLED=False, SERVER_ALERT_TRAFFIC_ENABLED=False,
+                 SERVER_ALERT_NODE_HTTP405_ENABLED=False,
                  SERVER_ALERT_NODE_OFFLINE_ENABLED=False, SERVER_ALERT_XRAY_DOWN_ENABLED=False)
     path = tmp_path / "events"
     monitor = alerts.Monitor(cfg, path)

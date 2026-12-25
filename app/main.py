@@ -5,9 +5,6 @@ import re
 import logging
 import asyncio
 import html
-import hashlib
-import hmac
-import sqlite3
 import time
 import json
 import secrets
@@ -41,7 +38,6 @@ from update_manager import current_version
 import cabinet_service
 import bot_devices
 import bot_speed
-import referral_codes
 import referral_rewards
 import rate_limit
 import user_events
@@ -53,14 +49,10 @@ from backup import request_backup_now
 from services.xui_api import (
     bytes_to_gb,
     delete_client_sync,
-    fetch_and_sync,
-    fetch_snapshot_sync,
-    inbound_ids_sync,
     current_subscription_url_sync,
 )
 from services.payment_notifications import payer_notice
 from services.subscriptions import (
-    adjust_subscription_days_sync as change_client_days_sync,
     approve_payment_sync,
     decline_payment_sync,
     ensure_subscription_sync,
@@ -86,92 +78,62 @@ from services.subscription_status import has_subscription, has_active_subscripti
 from telegram_registration_middleware import InvitationAccessMiddleware, PendingInviteCodeFilter, send_registration_prompt
 import registration_access
 from user_identity import get_display_name, normalize_username
+from bot_connection_menu import (
+    INCY_APP_URL as INCY_APP_URL,
+    _connection_app_markup,
+    get_connection_platform_menu as get_connection_platform_menu,
+    get_faq_menu,
+    get_instruction_menu,
+)
+from bot_notifications import (
+    UNREAD_NOTIFICATION_STATE_PATH as UNREAD_NOTIFICATION_STATE_PATH,
+    get_messages_notification_markup as get_messages_notification_markup,
+    get_messages_panel_url,
+    monitoring_loop,
+    unread_admin_notification_loop,
+)
+from bot_payments import (
+    SUBSCRIPTION_DAYS,
+    _payment_review_row,
+    payment_actions,
+    payment_help_markup,
+    payment_review,
+    payment_text as payment_text,
+    payment_text_for_user,
+    receipt_ocr_options,
+)
+from bot_profiles import (
+    db_get_user,
+    db_upsert_user as db_upsert_user,
+    delete_client_from_panel as delete_client_from_panel,
+    ensure_referral_code,
+    get_all_inbound_ids,
+    get_cabinet_markup,
+    get_cabinet_url,
+    get_client_from_panel,
+    get_personal_cabinet_url,
+    referral_owner as referral_owner,
+    register_referral_user as register_referral_user,
+    resolve_user,
+    sync_panel_to_db,
+    telegram_display_label,
+    update_client_in_panel,
+)
+from bot_telegram import (
+    TelegramUpdateIdempotencyMiddleware,
+    _delete_legacy_keyboard_notice_later,
+    _event_chat_id,
+    safe_callback_answer,
+)
+
 logging.basicConfig(level=logging.INFO, format="%(asctime)s - %(levelname)s - %(name)s - %(message)s",
                     handlers=[logging.StreamHandler(sys.stdout)])
 logger = logging.getLogger(__name__)
 from log_security import install_log_redaction
 install_log_redaction()
 
-INCY_APP_URL = str(
-    getattr(config, "FAQ_INCY_URL", "https://apps.apple.com/ru/app/incy/id6756943388")
-).strip() or "https://apps.apple.com/ru/app/incy/id6756943388"
 IDENTITY_REFRESH_SECONDS = max(60, int(getattr(config, "BOT_IDENTITY_REFRESH_SECONDS", 600)))
 APP_DIR = Path(__file__).resolve().parent
-
-UNREAD_NOTIFICATION_STATE_PATH = str(getattr(
-    config, "UNREAD_ADMIN_NOTIFICATION_STATE_PATH", "/var/lib/vpn-service/unread-admin-notification.json"
-))
-
-
-def _read_unread_notification_state() -> dict[str, Any]:
-    path = Path(UNREAD_NOTIFICATION_STATE_PATH)
-    try:
-        data = json.loads(path.read_text(encoding="utf-8")) if path.is_file() else {}
-        return data if isinstance(data, dict) else {}
-    except Exception:
-        return {}
-
-
-def _unread_notification_due(fingerprint: str = "") -> bool:
-    if not bool(getattr(config, "UNREAD_ADMIN_NOTIFICATION_ENABLED", True)):
-        return False
-    interval = max(60, int(getattr(config, "UNREAD_ADMIN_NOTIFICATION_INTERVAL_SECONDS", 60)))
-    data = _read_unread_notification_state()
-    last = float(data.get("last_sent_at") or 0)
-    # Never spam the same unread state. A notification is emitted again only
-    # after the state changed (for example, a new incoming message) and the
-    # configured cooldown has elapsed. This prevents a persistent unread chat
-    # from generating one Telegram message every minute forever.
-    previous_fingerprint = str(data.get("fingerprint") or "")
-    if fingerprint and fingerprint == previous_fingerprint:
-        return False
-    return (time.time() - last) >= interval
-
-
-def _clear_unread_notification_fingerprint() -> None:
-    """Forget which unread state was last announced without restarting the cooldown."""
-    path = Path(UNREAD_NOTIFICATION_STATE_PATH)
-    try:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        previous = _read_unread_notification_state()
-        payload = dict(previous)
-        payload["fingerprint"] = ""
-        temporary = path.with_suffix(path.suffix + ".tmp")
-        temporary.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
-        temporary.replace(path)
-    except Exception as error:
-        logger.warning("Не удалось сбросить состояние непрочитанных уведомлений: %s", error)
-
-
-def _mark_unread_notification_sent(fingerprint: str = "") -> None:
-    path = Path(UNREAD_NOTIFICATION_STATE_PATH)
-    try:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        previous = _read_unread_notification_state()
-        payload = {"last_sent_at": time.time(), "fingerprint": str(fingerprint or "")}
-        if previous.get("version"):
-            payload["version"] = previous["version"]
-        temporary = path.with_suffix(path.suffix + ".tmp")
-        temporary.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
-        temporary.replace(path)
-    except Exception as error:
-        logger.warning("Не удалось сохранить состояние уведомлений о непрочитанных: %s", error)
-
-
-
-async def safe_callback_answer(call: CallbackQuery, *args: Any, **kwargs: Any) -> bool:
-    try:
-        await call.answer(*args, **kwargs)
-        return True
-    except TelegramBadRequest as error:
-        if "query is too old" in str(error).lower() or "query id is invalid" in str(error).lower():
-            logger.debug("Просроченный callback query %s проигнорирован: %s", getattr(call, "id", ""), error)
-            return False
-        raise
-    except Exception as error:
-        logger.debug("Не удалось ответить на callback %s: %s", getattr(call, "id", ""), error)
-        return False
-SUBSCRIPTION_DAYS = max(1, min(3650, int(getattr(config, "SUBSCRIPTION_DAYS", 30))))
 _IDENTITY_REFRESHED_AT: dict[int, float] = {}
 
 # Telegram keeps ReplyKeyboardMarkup on the client until the bot explicitly
@@ -181,40 +143,6 @@ _IDENTITY_REFRESHED_AT: dict[int, float] = {}
 _LEGACY_REPLY_KEYBOARD_CLEARED: set[int] = set()
 _LEGACY_REPLY_KEYBOARD_IN_FLIGHT: set[int] = set()
 _LEGACY_REPLY_KEYBOARD_DELETE_TASKS: set[asyncio.Task[Any]] = set()
-
-
-def _event_chat_id(event: Any) -> int:
-    """Return the chat where a legacy reply keyboard must be removed."""
-    message = event if isinstance(event, Message) else getattr(event, "message", None)
-    chat = getattr(message, "chat", None)
-    try:
-        chat_id = int(getattr(chat, "id", 0) or 0)
-    except (TypeError, ValueError):
-        chat_id = 0
-    if chat_id:
-        return chat_id
-    from_user = getattr(event, "from_user", None)
-    try:
-        return int(getattr(from_user, "id", 0) or 0)
-    except (TypeError, ValueError):
-        return 0
-
-
-async def _delete_legacy_keyboard_notice_later(
-    bot_instance: Bot, chat_id: int, message_id: int
-) -> None:
-    """Keep the removal update long enough for Telegram clients, then tidy it."""
-    await asyncio.sleep(1.0)
-    try:
-        await bot_instance.delete_message(chat_id=chat_id, message_id=message_id)
-    except Exception as error:
-        # Removal has already been delivered. A failed cosmetic delete must not
-        # make the old keyboard return or interrupt the user's action.
-        logger.debug(
-            "Не удалось удалить служебное сообщение очистки клавиатуры в чате %s: %s",
-            chat_id,
-            error,
-        )
 
 
 async def ensure_legacy_reply_keyboard_removed(
@@ -450,38 +378,6 @@ class JournalBot(Bot):
         return result
 
 
-
-_LABEL_UNSET = object()
-
-
-def telegram_display_label(tg_id: int, username: Any = _LABEL_UNSET, display_name: Any = "") -> str:
-    """Resolve one label using the current event username and stored operator comment."""
-    try:
-        numeric_id = int(tg_id)
-    except (TypeError, ValueError, OverflowError):
-        numeric_id = 0
-    if numeric_id <= 0:
-        return "Пользователь"
-    stored_username = ""
-    comment = ""
-    if username is _LABEL_UNSET:
-        query_username = True
-    else:
-        query_username = False
-    try:
-        with database_adapter.connect(config.DB_PATH, timeout=10) as connection:
-            row = connection.execute(
-                "SELECT username,notes FROM users WHERE tg_id=?", (numeric_id,)
-            ).fetchone()
-        if row:
-            if query_username:
-                stored_username = str(row[0] or "")
-            comment = str(row[1] or "")
-    except Exception as error:
-        logger.debug("Не удалось загрузить комментарий пользователя %s: %s", numeric_id, error)
-    candidate = stored_username if query_username else username
-    return get_display_name({"tg_id": numeric_id, "username": candidate, "notes": comment})
-
 def refresh_telegram_identity(tg_id: int, username: str | None, display_name: str | None = None) -> None:
     """Refresh Telegram identity with a low-cost throttle on every interaction."""
     tg_id = int(tg_id)
@@ -534,64 +430,6 @@ async def _refresh_identity_background(
         await asyncio.to_thread(refresh_telegram_identity, tg_id, username, display_name)
     except Exception as error:
         logger.warning("Не удалось обновить Telegram-привязку %s в фоне: %s", tg_id, error)
-
-
-class TelegramUpdateIdempotencyMiddleware(BaseMiddleware):
-    """Prevent duplicate Telegram deliveries from reaching business handlers."""
-    async def __call__(
-        self,
-        handler: Callable[[Any, dict[str, Any]], Awaitable[Any]],
-        event: Any,
-        data: dict[str, Any],
-    ) -> Any:
-        update_obj = event if getattr(event, "update_id", None) is not None else (data.get("event_update") or data.get("update"))
-        raw_update_id = getattr(update_obj, "update_id", None) if update_obj is not None else None
-        if raw_update_id is None:
-            return await handler(event, data)
-        update_id = int(raw_update_id)
-        source = getattr(update_obj, "message", None)
-        update_type = "message"
-        if source is None:
-            callback = getattr(update_obj, "callback_query", None)
-            if callback is not None:
-                source = getattr(callback, "message", None)
-                update_type = "callback_query"
-            else:
-                edited = getattr(update_obj, "edited_message", None)
-                if edited is not None:
-                    source = edited
-                    update_type = "edited_message"
-        chat = getattr(source, "chat", None)
-        chat_id = int(getattr(chat, "id", 0) or 0)
-        message_id = int(getattr(source, "message_id", 0) or 0)
-        dedup_message_id = message_id if update_type in {"message", "edited_message", "channel_post", "edited_channel_post"} else 0
-        if update_id <= 0:
-            return await handler(event, data)
-        claimed = await asyncio.to_thread(
-            user_events.claim_telegram_update,
-            update_id,
-            chat_id=chat_id,
-            message_id=dedup_message_id,
-            update_type=update_type,
-            lease_seconds=int(getattr(config, "TELEGRAM_UPDATE_LEASE_SECONDS", 600)),
-            db_path=config.DB_PATH,
-        )
-        if not claimed:
-            logger.info(
-                "telegram_duplicate_skipped update_id=%s chat_id=%s message_id=%s type=%s",
-                update_id, chat_id, message_id, update_type,
-            )
-            return None
-        data["telegram_update_id"] = update_id
-        data["telegram_chat_id"] = chat_id
-        data["telegram_message_id"] = message_id
-        try:
-            result = await handler(event, data)
-        except Exception:
-            await asyncio.to_thread(user_events.release_telegram_update, update_id, config.DB_PATH)
-            raise
-        await asyncio.to_thread(user_events.mark_telegram_update_processed, update_id, config.DB_PATH)
-        return result
 
 
 class EventJournalMiddleware(BaseMiddleware):
@@ -781,143 +619,10 @@ class FSMStates(StatesGroup):
 MANUAL_USER_REQUEST_ID = 2704
 
 
-async def get_all_inbound_ids() -> list[int]:
-    try:
-        return await asyncio.to_thread(inbound_ids_sync)
-    except Exception as error:
-        logger.error("Ошибка сбора инбаундов: %s", error)
-        return []
-
-async def get_client_from_panel(email: str) -> dict | None:
-    """Return the normalized current 3x-ui client snapshot."""
-    try:
-        snapshot = await asyncio.to_thread(fetch_snapshot_sync, False)
-        client = snapshot.get("by_email", {}).get(email.lower().strip())
-        if client and snapshot.get("stale"):
-            return {**client, "expiry_snapshot_stale": True}
-        return client
-    except Exception as error:
-        logger.error("Ошибка получения клиента (email): %s", error)
-        return None
-
-
-async def update_client_in_panel(
-    client_email: str,
-    _client_uuid: str,
-    _sub_id: str,
-    days_increment: int,
-    tg_id: int = 0,
-) -> dict | None:
-    try:
-        days_increment = int(days_increment)
-        return await asyncio.to_thread(
-            change_client_days_sync,
-            int(tg_id),
-            days_increment,
-            expected_user={"email": client_email, "uuid": _client_uuid, "sub_id": _sub_id},
-            db_path=config.DB_PATH,
-        )
-    except Exception as error:
-        logger.error("Ошибка update_client_in_panel: %s", error)
-        return None
-
-
-async def delete_client_from_panel(client_email: str) -> bool:
-    try:
-        await asyncio.to_thread(delete_client_sync, client_email, False)
-        return True
-    except Exception as error:
-        logger.error("Ошибка удаления %s: %s", client_email, error)
-        return False
-
-async def sync_panel_to_db() -> bool:
-    try:
-        snapshot = await asyncio.to_thread(fetch_and_sync, True, config.DB_PATH)
-        if snapshot.get("stale"):
-            logger.error("Синхронизация 3x-ui не выполнена: %s", snapshot.get("error"))
-            return False
-        return True
-    except Exception as error:
-        logger.error(f"Ошибка синхронизации: {error}")
-        return False
-
 def init_db():
     migrate_database()
 
 init_db()
-
-def db_get_user(tg_id: int) -> dict:
-    conn = database_adapter.connect(config.DB_PATH)
-    conn.row_factory = sqlite3.Row
-    cursor = conn.cursor()
-    cursor.execute("SELECT * FROM users WHERE tg_id = ?", (tg_id,))
-    row = cursor.fetchone()
-    conn.close()
-    return dict(row) if row else None
-
-
-def db_upsert_user(tg_id: int, username: str | None, uuid_str: str, email: str, expiry_time: int, sub_id: str, is_active: int = 1, reminder_days: int = -1):
-    """Upsert subscription fields without treating synthetic labels as Telegram usernames.
-
-    A missing username in this helper means subscription data arrived without a
-    new Telegram identity signal. The dedicated contact refresh path owns explicit
-    username removal, so an unrelated subscription update must not erase a valid
-    handle (nor overwrite it with an email-derived ``id_<id>`` value).
-    """
-    numeric_id = int(tg_id)
-    if numeric_id > 0:
-        clean_name = normalize_username(username, numeric_id) or None
-    else:
-        clean_name = str(username or "").replace("@", "").strip() or None
-    conn = database_adapter.connect(config.DB_PATH)
-    try:
-        cursor = conn.cursor()
-        cursor.execute(
-            """INSERT INTO users
-                   (tg_id, username, uuid, email, expiry_time, enable, sub_id, last_online, last_reminder_days)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-               ON CONFLICT(tg_id) DO UPDATE SET
-                   username=CASE WHEN excluded.username IS NOT NULL THEN excluded.username ELSE users.username END,
-                   uuid=excluded.uuid, email=excluded.email, expiry_time=excluded.expiry_time,
-                   enable=excluded.enable, sub_id=excluded.sub_id,
-                   last_online=excluded.last_online, last_reminder_days=excluded.last_reminder_days""",
-            (numeric_id, clean_name, uuid_str, email, int(expiry_time), is_active, sub_id,
-             datetime.now().strftime("%Y-%m-%d %H:%M:%S"), reminder_days),
-        )
-        conn.commit()
-    finally:
-        conn.close()
-
-def get_cabinet_url() -> str:
-    if not bool(getattr(config, "CABINET_ENABLED", True)):
-        return ""
-    base = cabinet_service.public_web_base_url().rstrip("/")
-    path = str(getattr(config, "CABINET_PATH", "/cabinet") or "/cabinet").strip()
-    if not path.startswith("/"): path = "/" + path
-    prefix = cabinet_service.public_prefix()
-    if prefix and (path == prefix or path.startswith(prefix + "/")): path = path[len(prefix):] or "/cabinet"
-    return base + path if base else ""
-
-def get_personal_cabinet_url(user_id: int, user: dict | None = None) -> str:
-    if int(user_id) <= 0 or not bool(getattr(config, "CABINET_ENABLED", True)):
-        return ""
-    if user is None:
-        user = db_get_user(int(user_id))
-    if not user:
-        return ""
-    try:
-        return cabinet_service.personal_url(int(user_id))
-    except Exception:
-        return ""
-
-
-def get_cabinet_markup(user_id: int, user: dict | None = None) -> Any:
-    url = get_personal_cabinet_url(user_id, user)
-    if not url or not bool(getattr(config, "CABINET_ENABLED", True)):
-        return None
-    builder = InlineKeyboardBuilder()
-    builder.button(text="👤 Личный кабинет на сайте", url=url)
-    return builder.as_markup()
 
 
 async def get_cabinet_markup_async(
@@ -945,24 +650,6 @@ async def get_cabinet_markup_async(
         user = await asyncio.to_thread(db_get_user, int(user_id))
     return await asyncio.to_thread(get_cabinet_markup, int(user_id), user)
 
-
-
-def ensure_referral_code(user_id: int) -> str:
-    return referral_codes.ensure_referral_code(config.DB_PATH, int(user_id))
-
-def referral_owner(code: str) -> dict | None:
-    return registration_access.lookup_active_referral_owner_sync(code)
-
-def register_referral_user(
-    user_id: int,
-    username: str | None,
-    code: str,
-    display_name: str | None = None,
-) -> bool:
-    result = registration_access.register_with_invitation_sync(
-        int(user_id), username, code, display_name
-    )
-    return result.registered
 
 def new_year_greeting() -> str:
     """Resolve the current service-local theme on each screen, including after midnight."""
@@ -1088,25 +775,6 @@ async def get_user_menu_async(
         )
     return await asyncio.to_thread(get_user_menu, int(user_id), user, speed_allowed=speed_allowed)
 
-def get_messages_panel_url() -> str:
-    """Return the direct public FargoVPN web-service URL for admin links."""
-    base = cabinet_service.public_web_base_url().rstrip("/")
-    return f"{base}/messages" if base else ""
-
-
-def get_messages_notification_markup():
-    """Build a Telegram inline button for opening the web-panel messages page.
-
-    The URL is derived from the public HTTPS origin and unique FargoVPN path prefix.
-    API tokens are never included in the generated URL.
-    """
-    url = get_messages_panel_url()
-    if not url:
-        return None
-    builder = InlineKeyboardBuilder()
-    builder.button(text="💬 Открыть сообщения", url=url)
-    return builder.as_markup()
-
 
 def admin_menu_text(*, festive: bool | None = None) -> str:
     """Short, structured entry screen for the Telegram admin keyboard."""
@@ -1178,44 +846,6 @@ def get_whitelist_menu(*, platform: str = ""):
     return builder.as_markup()
 
 
-def get_connection_platform_menu():
-    """Compact Telegram menu: choose device first, then native VPN client."""
-    builder = InlineKeyboardBuilder()
-    builder.button(text="🍎 iPhone / iPad", callback_data="connect:ios")
-    builder.button(text="🤖 Android", callback_data="connect:android")
-    builder.button(text="🛟 Если VPN не подключается", callback_data="faq:troubleshoot")
-    builder.button(text="🏠 Главное меню", callback_data="menu:home")
-    builder.adjust(2, 1, 1)
-    return builder.as_markup()
-
-def _connection_app_markup(user_id: int, *, platform: str = ""):
-    builder = InlineKeyboardBuilder()
-    app_order = ([("incy", "🟢 INCY — открыть и импортировать"), ("happ", "⚡ HAPP — открыть и импортировать")]
-                 if platform == "ios" else
-                 [("happ", "⚡ HAPP — открыть и импортировать"), ("incy", "🟢 INCY — открыть и импортировать")])
-    for app_key, label in app_order:
-        launch_url = cabinet_service.make_app_launch_url(user_id, app_key)
-        if launch_url:
-            builder.button(text=label, url=launch_url)
-    builder.button(text="📱 Выбрать устройство", callback_data="menu:faq")
-    builder.button(text="🏠 Главное меню", callback_data="menu:home")
-    builder.adjust(1, 1, 2)
-    return builder.as_markup()
-
-def get_faq_menu():
-    return get_connection_platform_menu()
-
-
-def get_instruction_menu(*, include_store: bool = False):
-    builder = InlineKeyboardBuilder()
-    if include_store:
-        builder.button(text="📲 Открыть Incy в App Store", url=INCY_APP_URL)
-    builder.button(text="📚 Все инструкции", callback_data="menu:faq")
-    builder.button(text="🏠 Главное меню", callback_data="menu:home")
-    builder.adjust(1)
-    return builder.as_markup()
-
-
 def home_text(*, first_visit: bool = False, summary: str = "") -> str:
     custom = str(getattr(config, "BOT_WELCOME_TEXT", "") or "").strip()
     if custom:
@@ -1234,20 +864,6 @@ def home_text(*, first_visit: bool = False, summary: str = "") -> str:
         "\nВыберите «Подключение» для настройки VPN."
         "\n\n<i>Работа зависит от вашей сети и доступности сервера.</i>"
     )
-
-
-async def resolve_user(user_id: int, username: str | None) -> dict | None:
-    try:
-        return await asyncio.to_thread(
-            recover_user_identity_sync,
-            user_id,
-            username,
-            config.DB_PATH,
-            False,
-        )
-    except Exception as error:
-        logger.error("Ошибка восстановления пользователя %s: %s", user_id, error)
-        return await asyncio.to_thread(db_get_user, user_id)
 
 
 async def send_home(
@@ -1362,11 +978,6 @@ async def send_user_stats(
     await message.answer(text, reply_markup=builder.as_markup(), parse_mode="HTML")
 
 
-def payment_text() -> str:
-    amount = int(round(float(getattr(config, "PAYMENT_PRICE", 0) or 0)))
-    return payment_text_for_user(amount)
-
-
 def purchase_cancel_markup(cancel_token: str):
     """Build a compact cancel button bound to one receipt-wait session."""
     builder = InlineKeyboardBuilder()
@@ -1457,25 +1068,6 @@ def purchase_quote_changed(
         int(previous_profile_id) != int(current_profile_id)
         or int(previous_amount) != int(current_amount)
     )
-
-
-def payment_text_for_user(amount: int, days: int | None = None) -> str:
-    quoted_days = max(1, int(SUBSCRIPTION_DAYS if days is None else days))
-    return (
-        f"<b>💳 Оплата подписки {html.escape(str(config.SERVICE_NAME))}</b>\n\n"
-        f"• Цена: <code>{int(amount)}</code> ₽ / {quoted_days} дней\n"
-        f"• Номер: <code>{html.escape(str(config.PAYMENT_PHONE))}</code>\n"
-        f"• Банк: <b>{html.escape(str(config.PAYMENT_BANK))}</b>\n"
-        f"• Получатель: <b>{html.escape(str(config.PAYMENT_RECEIVER))}</b>\n\n"
-        "После перевода отправьте фото или скриншот чека в этот чат. Результат проверки придёт сюда."
-    )
-
-
-def payment_help_markup():
-    builder = InlineKeyboardBuilder()
-    builder.button(text="Поддержка", callback_data="menu:support")
-    builder.button(text="Главное меню", callback_data="menu:home")
-    return builder.as_markup()
 
 
 async def start_support(message: Message, state: FSMContext) -> None:
@@ -2322,26 +1914,6 @@ async def user_stats(msg: Message, state: FSMContext):
 async def buy_vpn(msg: Message, state: FSMContext):
     await start_purchase(msg, state)
 
-def receipt_ocr_options(minimum_amount: float | None = None) -> dict:
-    return {
-        "receiver": str(getattr(config, "PAYMENT_RECEIVER", "")),
-        "phone": str(getattr(config, "PAYMENT_PHONE", "")),
-        "minimum_amount": float(getattr(config, "RECEIPT_MIN_AMOUNT", 150) if minimum_amount is None else minimum_amount),
-        "max_age_hours": int(getattr(config, "RECEIPT_MAX_AGE_HOURS", 24)),
-        "aliases": getattr(config, "RECEIPT_RECEIVER_ALIASES", ""),
-        "allow_masked_phone": bool(getattr(config, "RECEIPT_ALLOW_MASKED_PHONE", True)),
-        "timezone_name": str(getattr(config, "RECEIPT_TIMEZONE", "Europe/Moscow")),
-        "languages": str(getattr(config, "RECEIPT_OCR_LANGUAGES", "rus+eng")),
-        "timeout_seconds": int(getattr(config, "RECEIPT_OCR_TIMEOUT", 20)),
-        "check_name": bool(getattr(config, "RECEIPT_FILTER_NAME", True)),
-        "check_phone": bool(getattr(config, "RECEIPT_FILTER_PHONE", False)),
-        "check_amount": bool(getattr(config, "RECEIPT_FILTER_AMOUNT", True)),
-        "check_date": bool(getattr(config, "RECEIPT_FILTER_DATE", False)),
-        "check_status": bool(getattr(config, "RECEIPT_FILTER_STATUS", True)),
-        "allow_missing_status": getattr(config, "RECEIPT_ALLOW_MISSING_STATUS", True) is True,
-        "check_duplicate": bool(getattr(config, "RECEIPT_FILTER_DUPLICATE", True)),
-    }
-
 
 def mark_receipt_error(payment_id: int) -> None:
     conn = database_adapter.connect(config.DB_PATH)
@@ -2980,84 +2552,6 @@ async def dynamic_admin_menu(call: CallbackQuery, state: FSMContext):
     else:
         await call.message.answer("Эта кнопка устарела. Выберите раздел.", reply_markup=get_admin_menu())
 
-def payment_actions(payer_id: int, payment_id: int, may_approve: bool):
-    keyboard = InlineKeyboardBuilder()
-    if may_approve:
-        keyboard.button(text="Подтвердить оплату", callback_data=f"approve_{payer_id}_{payment_id}")
-    keyboard.button(text="Отклонить чек", callback_data=f"decline_{payer_id}_{payment_id}")
-    keyboard.adjust(1)
-    return keyboard.as_markup()
-
-
-def _payment_review_row(payment_id: int):
-    with database_adapter.connect(config.DB_PATH) as connection:
-        row = connection.execute(
-            """SELECT id, tg_id, payer_tg_id, COALESCE(expected_amount, amount) AS price,
-                      purchased_days, receipt_amount, ocr_status, status, quote_needs_review,
-                      receipt_sha256, purchase_token FROM payments WHERE id=?""", (payment_id,),
-        ).fetchone()
-        return dict(row) if row else None
-
-
-async def payment_review(call: CallbackQuery, action: str) -> int | None:
-    """Only a second, actor- and snapshot-bound click can request a decision."""
-    if call.from_user.id not in config.ADMIN_IDS:
-        await safe_callback_answer(call, "Нет доступа", show_alert=True)
-        return None
-    await safe_callback_answer(call)
-    data = str(call.data or "")
-    original = re.fullmatch(r"(approve|decline)_(\d+)_(\d+)", data)
-    confirm = re.fullmatch(r"review:(approve|decline|back):(\d+):([a-f0-9]{20})", data)
-    if not (original or confirm) or not call.message:
-        return None
-    if (original or confirm)[1] != action:
-        return None
-    payment_id = int(original[3] if original else confirm[2])
-    row = await asyncio.to_thread(_payment_review_row, payment_id)
-    if not row or (row["status"] or "pending") != "pending":
-        await call.message.answer("Этот чек уже был подтверждён." if row and row["status"] == "approved"
-                                  else "Заявка больше не ожидает решения. Обновите очередь.")
-        return None
-    payer = int(row["payer_tg_id"] or row["tg_id"])
-    if original and int(original[2]) != payer:
-        await call.message.answer("Плательщик изменился. Откройте заявку в панели.")
-        return None
-    allowed = not row["quote_needs_review"] and (row["ocr_status"] or "not_checked") in {
-        "not_checked", "passed", "manual", "error"
-    }
-    if action == "approve" and not allowed:
-        await call.message.answer("Подтверждение недоступно. Проверьте заявку в панели.")
-        return None
-
-    def signature(verb):
-        snapshot = json.dumps([call.from_user.id, verb, row], sort_keys=True, default=str)
-        return hmac.new(str(config.BOT_TOKEN).encode(), snapshot.encode(), "sha256").hexdigest()[:20]
-
-    if confirm and not secrets.compare_digest(confirm[3], signature(action)):
-        await call.message.answer("Данные заявки изменились. Откройте её заново в панели.")
-        return None
-    if confirm and action != "back":
-        return payment_id
-    price, amount = payment_amounts(row["price"], row["receipt_amount"], row["ocr_status"])
-    text = (f"Чек №{payment_id} · {row['purchased_days'] or SUBSCRIPTION_DAYS} дн.\n"
-            f"Профиль {row['tg_id']} · Плательщик {payer}\nПо тарифу {price}\nНа чеке {amount}")
-    if action == "back":
-        markup = payment_actions(payer, payment_id, allowed)
-        text += "\n\nРешение отменено. Заявка осталась в очереди."
-    else:
-        approving = action == "approve"
-        text += "\n\nСверьте поступление в банке. " + ("Продлить или выдать доступ?" if approving
-                                                        else "Отклонить этот чек?")
-        keyboard = InlineKeyboardBuilder()
-        keyboard.button(text="Поступление сверено, подтвердить" if approving else "Да, отклонить чек",
-                        style="success" if approving else "danger",
-                        callback_data=f"review:{action}:{payment_id}:{signature(action)}")
-        keyboard.button(text="Отмена", callback_data=f"review:back:{payment_id}:{signature('back')}")
-        keyboard.adjust(1)
-        markup = keyboard.as_markup()
-    await call.message.edit_caption(caption=text, reply_markup=markup, parse_mode=None)
-    return None
-
 
 @dp.callback_query(F.data.startswith("review:back:"))
 async def cancel_payment_review(call: CallbackQuery):
@@ -3564,17 +3058,6 @@ async def recheck_holiday_awards():
         logger.warning("Не удалось сверить новогодние выигрыши (%s)", type(error).__name__)
 
 
-async def monitoring_loop():
-    from services import monitor_history
-    while True:
-        try:
-            for event in await asyncio.to_thread(monitor_history.collect):
-                push_service.schedule_event("cascade-health", event["title"] + ". " + event["text"])
-        except Exception as exc:
-            logger.warning("Сбор истории мониторинга отложен (%s)", type(exc).__name__)
-        await asyncio.sleep(monitor_history.INTERVAL_SECONDS)
-
-
 async def main():
     global bot
     token = str(getattr(config, "BOT_TOKEN", "") or "").strip()
@@ -3600,62 +3083,6 @@ async def main():
     if inbound_ids: logger.info(f"{config.SERVICE_NAME}: Связь с 3X-UI установлена! Доступно {len(inbound_ids)} инбаундов.")
     else: logger.warning("⚠ ВНИМАНИЕ: Список инбаундов пуст при старте.")
     await sync_panel_to_db()
-    async def unread_admin_notification_loop():
-        # Проверяем чаще, чем пользовательский интервал, чтобы изменение
-        # настройки вступало в силу без лишней задержки. Само уведомление
-        # отправляется не чаще указанного интервала.
-        while True:
-            await asyncio.sleep(60)
-            if not _unread_notification_due():
-                continue
-            try:
-                summary = await asyncio.to_thread(
-                    user_events.unread_messages_summary, db_path=config.DB_PATH
-                )
-                total = int(summary.get("total") or 0)
-                if total <= 0:
-                    # Clear the previous fingerprint so the next genuinely new
-                    # message starts a fresh notification cycle.
-                    if _read_unread_notification_state().get("fingerprint"):
-                        _clear_unread_notification_fingerprint()
-                    continue
-                items_all = list(summary.get("items") or [])
-                fingerprint_parts = [
-                    f"{int(item.get('tg_id') or 0)}:{int(item.get('count') or 0)}:{str(item.get('last_event_id') or '')}"
-                    for item in items_all
-                ]
-                fingerprint = hashlib.sha256("|".join(sorted(fingerprint_parts)).encode("utf-8")).hexdigest()
-                if not _unread_notification_due(fingerprint):
-                    continue
-                items = items_all[:20]
-                lines = [
-                    f"📨 Непрочитанные сообщения в панели: {total} от {int(summary.get('users') or 0)} пользователей.",
-                    "",
-                ]
-                for item in items:
-                    who = get_display_name(item, int(item.get('tg_id') or 0))
-                    count = int(item.get("count") or 0)
-                    preview = " ".join(str(item.get("preview") or "").split())[:140]
-                    suffix = f": {preview}" if preview else ""
-                    lines.append(f"• {who} — {count} непрочитанных{suffix}")
-                if len(summary.get("items") or []) > len(items):
-                    lines.append(f"… и ещё {len(summary['items']) - len(items)} пользователей.")
-                lines.append("\nОткройте веб-панель → раздел «Сообщения».")
-                text = "\n".join(lines)
-                notification_markup = get_messages_notification_markup()
-                admin_ids = list(getattr(config, "ADMIN_IDS", []))
-                sent_count = 0
-                for admin_id in admin_ids:
-                    try:
-                        with message_journal.service_message():
-                            await bot.send_message(int(admin_id), text, reply_markup=notification_markup)
-                        sent_count += 1
-                    except Exception as error:
-                        logger.warning("Не удалось отправить уведомление админу %s: %s", admin_id, error)
-                if admin_ids and sent_count == len(admin_ids):
-                    _mark_unread_notification_sent(fingerprint)
-            except Exception:
-                logger.exception("Ошибка проверки уведомлений о непрочитанных сообщениях")
 
     async def auto_sync_loop():
         maintenance_runs = 0
@@ -3670,8 +3097,6 @@ async def main():
                     max_rows=max(1_000, int(getattr(config, "USER_EVENT_MAX_ROWS", 250_000))),
                     db_path=config.DB_PATH,
                 )
-    asyncio.create_task(auto_sync_loop())
-    asyncio.create_task(unread_admin_notification_loop())
     try:
         me = await bot.get_me()
         username = str(me.username or "").strip()
@@ -3682,11 +3107,17 @@ async def main():
         await bot.set_chat_menu_button(menu_button=MenuButtonDefault())
     except Exception:
         logger.exception("Не удалось сбросить кнопку Telegram Mini App")
-    await bot.delete_webhook(drop_pending_updates=True)
+    # Poll the backlog after an update. The persistent claim ledger filters replays.
+    await bot.delete_webhook(drop_pending_updates=False)
     # Keep one strong reference for the lifetime of polling. There is no periodic retry.
     awards = asyncio.create_task(recheck_holiday_awards()) if new_year_greeting() else None
     from services import car_memes
-    workers = [asyncio.create_task(monitoring_loop()), asyncio.create_task(car_memes.run(bot))]
+    workers = [
+        asyncio.create_task(auto_sync_loop()),
+        asyncio.create_task(unread_admin_notification_loop(bot)),
+        asyncio.create_task(monitoring_loop()),
+        asyncio.create_task(car_memes.run(bot)),
+    ]
     from services import holiday_notifications, server_alerts
     workers.append(asyncio.create_task(server_alerts.run(bot, config)))
     workers.append(asyncio.create_task(holiday_notifications.run(bot, config)))

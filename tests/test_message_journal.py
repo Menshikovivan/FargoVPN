@@ -76,8 +76,38 @@ def test_messages_page_exposes_direction_type_search_and_pagination():
     start = source.index('@app.get("/messages", response_class=HTMLResponse)')
     end = source.index('@app.get("/users/new"', start)
     block = source[start:end]
-    for needle in ("message_kind", "page_no", "per_page", "query_text", "Служебные", "Входящие", "Исходящие", "messages-pagination"):
+    from urllib.parse import parse_qs, urlsplit
+
+    from services.panel_messages import MessageLinks
+
+    for needle in (
+        "message_kind", "page_no", "per_page", "query_text", "messages-pagination",
+        "links = panel_messages.MessageLinks(selected, direction, message_kind, q, per_page)",
+        "direction_filters, type_filters = links.filters()",
+        "pagination = links.pagination(page_no, total_pages)",
+        '" ".join(direction_filters)', '" ".join(type_filters)', '" ".join(pagination)',
+    ):
         assert needle in block
+
+    query = "чеки & статус?"
+    links = MessageLinks(17, "in", "message", query, 25)
+    directions, kinds = links.filters()
+
+    def check_link(anchors, label, direction="in", kind="message", page=1):
+        (anchor,) = [item for item in anchors if f">{label}</a>" in item]
+        target = urlsplit(anchor.split('href="', 1)[1].split('"', 1)[0])
+        assert target.path == "/messages"
+        assert parse_qs(target.query) == {
+            "tg_id": ["17"], "direction": [direction], "message_kind": [kind],
+            "q": [query], "page_no": [str(page)], "per_page": ["25"],
+        }
+
+    check_link(directions, "Входящие")
+    check_link(directions, "Исходящие", direction="out")
+    check_link(kinds, "Служебные", kind="service")
+    pages = links.pagination(2, 3)
+    check_link(pages, "← Новее", page=1)
+    check_link(pages, "Старее →", page=3)
 
 
 def test_user_events_schema_contains_delivery_columns_and_batch_api():

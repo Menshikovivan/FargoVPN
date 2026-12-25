@@ -195,7 +195,7 @@ def test_exit_panel_interaction(monkeypatch):
         assert values.first.inner_text() == "30%"
         select("24 ч")
         assert values.first.inner_text() == "0%"
-        assert page.locator("#node-telegram [role=switch]:checked").count() == 7
+        assert page.locator("#node-telegram [role=switch]:checked").count() == 8
         durations = page.locator("#node-telegram [data-duration]")
         assert durations.all_text_contents() == ["1 мин 30 с", "", "5 мин", "5 мин", "2 мин", "2 мин"]
         assert durations.nth(1).is_hidden()
@@ -208,12 +208,14 @@ def test_exit_panel_interaction(monkeypatch):
         page.locator('[name=server_alert_traffic_lv_mbit]').fill("0")
         page.locator('[name=server_alert_traffic_de_mbit]').fill("1000")
         assert "Латвия выкл." in preview.inner_text() and "Германия > 800 Мбит/с" in preview.inner_text()
+        page.locator('[name=server_alert_node_http405_enabled]').uncheck()
         page.locator('[name=server_alert_client_enabled]').uncheck()
         page.locator('[name=server_alert_cascade_rtt_enabled]').uncheck()
         page.locator('[name=server_alert_cascade_retrans_percent]').fill("4")
         assert page.locator('[name=server_alert_cascade_retrans_enabled]').is_checked()
         fields = page.evaluate("() => Object.fromEntries(new FormData(document.getElementById('settings-form')))")
         saved = panel_server_alerts.form_values(fields, [11])
+        assert not saved["SERVER_ALERT_NODE_HTTP405_ENABLED"] and saved["SERVER_ALERT_NODE_CONFIG_ENABLED"]
         assert not saved["SERVER_ALERT_CASCADE_RTT_ENABLED"]
         assert saved["SERVER_ALERT_CASCADE_RETRANS_ENABLED"] and saved["SERVER_ALERT_CASCADE_RETRANS_PERCENT"] == 4
         assert saved["SERVER_ALERT_TRAFFIC_LV_MBIT"] == 0 and not saved["SERVER_ALERT_CLIENT_ENABLED"]

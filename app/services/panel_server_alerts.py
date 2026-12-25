@@ -57,6 +57,11 @@ _AVAILABILITY = {
 }
 _NODE_RULES = {
     **_AVAILABILITY,
+    "SERVER_ALERT_NODE_HTTP405_ENABLED": (
+        "HTTP 405 при удалении клиента",
+        "Выход отклонил удаление клиента из 3x-ui. Бот сообщит один раз и подтвердит восстановление после синхронизации.",
+        (),
+    ),
     "SERVER_ALERT_NODE_CONFIG_ENABLED": (
         "Задержка применения настроек",
         "Центр ждёт подтверждения от выхода или Xray сообщает об ошибке применения настроек.",
@@ -172,7 +177,7 @@ def form(config):
     <section class="card full" id="node-telegram" aria-labelledby="node-telegram-title">
       <h2 id="node-telegram-title">Выходы и клиенты · Telegram</h2>
       <p class="muted">Уведомления получит администратор, выбранный в блоке «Сервер · Telegram».</p>
-      <input type="hidden" name="node_alerts_schema" value="2">
+      <input type="hidden" name="node_alerts_schema" value="3">
       {"".join(_rule(config, key) for key in node_alerts.SWITCHES)}
       <input type="hidden" name="cascade_alerts_schema" value="1">
       {"".join(_rule(config, key) for key in cascade_alerts.SWITCHES)}
@@ -187,7 +192,7 @@ def form_values(form, admin_ids):
     if with_cascades or any(k.lower() in form for k in (*cascade_alerts.SWITCHES, *cascade_alerts.THRESHOLDS)):
         if not with_nodes or form.get("cascade_alerts_schema") != "1":
             raise HTTPException(400, "Обновите страницу настроек каскадов")
-    if (new_fields or with_nodes) and (form.get("node_alerts_schema") not in ("1", "2")
+    if (new_fields or with_nodes) and (form.get("node_alerts_schema") not in ("1", "2", "3")
             or form.get("server_alerts_present") != "1" or form.get("server_alerts_schema") != "2"):
         raise HTTPException(400, "Обновите страницу настроек уведомлений")
     if "server_alerts_present" not in form:
@@ -206,6 +211,10 @@ def form_values(form, admin_ids):
                 *(cascade_alerts.SWITCHES if with_cascades else ())):
         # A page opened in 5.4.3 cannot express a choice for the second DNS rule.
         if schema is None and key == "SERVER_ALERT_DNS_INVALID_ENABLED":
+            continue
+        if key == "SERVER_ALERT_NODE_HTTP405_ENABLED" and form.get("node_alerts_schema") != "3":
+            if key.lower() in form:
+                raise HTTPException(400, "Обновите страницу настроек уведомлений")
             continue
         if key in _AVAILABILITY and form.get("node_alerts_schema") == "1":
             if key.lower() in form or any(field.lower() in form for field, _ in _AVAILABILITY[key][2]):
