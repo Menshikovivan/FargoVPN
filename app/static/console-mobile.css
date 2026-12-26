@@ -395,6 +395,11 @@ body.panel-page { min-height: 100dvh; }
   body.panel-page .monitoring-grid > .chart-card .chart-caption-slot { min-height: 26px; }
   body.panel-page .message-user-row { min-width: 0; }
 }
+@media (max-width: 380px) {
+  body.panel-page .dash-kpis .dash-kpi.green strong {
+    font-size: clamp(19px, 6.1vw, 23px) !important;
+  }
+}
 
 @media (max-width: 900px) and (orientation: landscape) {
   body.panel-page > aside#panel-sidebar { width: min(320px, 78%) !important; }
@@ -913,6 +918,11 @@ body.panel-page .payments-table .payment-actions label:has(input[type=checkbox])
   .user-list .user-name-line strong { overflow-wrap: anywhere; min-width: 0; }
   .user-list .user-main-copy .meta { font-size: 12px; }
 }
+@media (max-width: 420px) {
+  .user-list .user-row {
+    grid-template-areas: "identity identity" "telegram subscription" "actions actions";
+  }
+}
 .user-tools > summary { cursor: pointer; padding: .65rem .85rem; }
 .user-filter-options { display: flex; flex-wrap: wrap; gap: .5rem; }
 @media (min-width: 701px) {
@@ -933,11 +943,22 @@ body.panel-page .payments-table .payment-actions label:has(input[type=checkbox])
 @media (min-width: 701px) and (max-width: 1150px) {
   body.panel-page .toolbar-filter[data-user-filter-form] { grid-template-columns: minmax(0, 1fr) !important; }
 }
-@media (max-width: 700px) {
+@media (max-width: 900px) {
   body.panel-page .user-tools { width: 100%; }
+}
+@media (min-width: 901px) {
+  body.panel-page .page-header:has(> .user-tools) > div:first-child { flex: none; }
+  body.panel-page .page-header > .user-tools { flex: 1 1 0; min-width: 0; }
+}
+@media (max-width: 700px) {
   .user-tools > summary { color: var(--muted); font-weight: 600; }
   .user-filter-options { display: grid; padding: .3rem 0; }
 }
+
+/* A Telegram ID must move as a unit when the account name is long. */
+body.panel-page .message-user-main { flex-wrap: wrap; row-gap: 2px; }
+body.panel-page .message-user-main > span { white-space: nowrap; flex-shrink: 0; }
+body.panel-page .messages-search { gap: 8px; }
 
 /* Preserve the native headers for assistive technology while moving narrow
    operational tables to rows with inline labels. Payment tables are separate. */
@@ -1113,12 +1134,18 @@ html body.panel-page [hidden] {display:none !important}
   html body.panel-page main :is(button.small,.button.small) {padding:8px 11px !important;min-height:36px !important;font-size:13px !important}
 }
 @media(max-width:900px){
-  html body.panel-page > main > .page-header .user-tools>.actions {display:grid !important;grid-template-columns:repeat(2,minmax(0,1fr)) !important;gap:8px !important}
+  html body.panel-page > main > .page-header .user-tools>.actions {
+    display:grid !important;grid-template-columns:repeat(var(--user-tool-columns,2),minmax(0,1fr)) !important;
+    gap:8px !important;max-width:100%;width:100%;
+  }
   html body.panel-page .user-tools>.actions :is(button,.button) {padding:9px !important;font-size:13px !important;min-height:50px !important;width:100% !important;white-space:normal !important}
   html body.panel-page main > :is(header,.page-header) {gap:12px !important;margin-bottom:14px !important}
   html body.panel-page .card + .card:not(.grid > *) {margin-top:12px}
   html body.panel-page :is(input:not([type=checkbox],[type=radio]),select,textarea) {font-size:16px}
   html body.panel-page :is(.card,.setting-section) {scroll-margin-top:76px}
+}
+@media (min-width:701px) and (max-width:900px) {
+  body.panel-page .user-tools { --user-tool-columns: 3; }
 }
 @media(prefers-reduced-motion:reduce){html body :is(button,.button,.btn){transition:none !important}}
 

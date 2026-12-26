@@ -1,5 +1,6 @@
 """Telegram server alerts in the authenticated panel's main settings form."""
 import re
+from html import escape
 
 from fastapi import HTTPException
 
@@ -137,7 +138,7 @@ def _number(config, key, label):
              value="{value}" min="{minimum}" max="{maximum}" step="1" required>{preview}</div>"""
 
 
-def _rule(config, key):
+def _rule(config, key, *, monitoring_url=""):
     title, hint, fields = _ALL_RULES[key]
     name = key.lower()
     active = node_alerts.enabled if key in _NODE_RULES else enabled
@@ -153,17 +154,25 @@ def _rule(config, key):
           <div class="server-limits">{"".join(_number(config, *entry) for entry in _CAPACITIES)}</div>
           <output id="node-traffic-preview" hidden></output>
         </div>"""
+    related = ""
+    if key == "SERVER_ALERT_NODE_HTTP405_ENABLED" and monitoring_url:
+        related = f"""<div class="notification-links">
+          <a href="{escape(monitoring_url, quote=True)}" target="_blank" rel="noopener"
+             aria-label="Мониторинг (в новой вкладке)">Мониторинг ↗</a>
+          <a href="#settings-save">К сохранению</a>
+        </div>"""
+    controls = f'<div class="server-limits">{numbers}</div>' if numbers else related
     return f"""<div class="server-rule" role="group" aria-labelledby="{name}-title">
       <label class="server-switch" for="setting-{name}">
         <input id="setting-{name}" type="checkbox" role="switch" name="{name}" value="1"{checked}>
         <span><strong id="{name}-title">{title}</strong><small>{hint}</small></span>
       </label>
-      <div class="server-limits">{numbers}</div>
+      {controls}
       {capacity}
     </div>"""
 
 
-def form(config):
+def form(config, *, monitoring_url=""):
     return f"""<section class="card full" id="server-telegram" aria-labelledby="server-telegram-title">
       <h2 id="server-telegram-title">Сервер · Telegram</h2>
       <p class="muted">Бот сообщит о проблеме на этом сервере один раз и пришлёт уведомление о восстановлении.</p>
@@ -175,10 +184,10 @@ def form(config):
       Нажмите «Сохранить настройки» внизу страницы. Уведомления браузера настраиваются отдельно.</p>
     </section>
     <section class="card full" id="node-telegram" aria-labelledby="node-telegram-title">
-      <h2 id="node-telegram-title">Выходы и клиенты · Telegram</h2>
+      <h2 id="node-telegram-title" tabindex="-1">Выходы и клиенты · Telegram</h2>
       <p class="muted">Уведомления получит администратор, выбранный в блоке «Сервер · Telegram».</p>
       <input type="hidden" name="node_alerts_schema" value="3">
-      {"".join(_rule(config, key) for key in node_alerts.SWITCHES)}
+      {"".join(_rule(config, key, monitoring_url=monitoring_url) for key in node_alerts.SWITCHES)}
       <input type="hidden" name="cascade_alerts_schema" value="1">
       {"".join(_rule(config, key) for key in cascade_alerts.SWITCHES)}
     </section>"""

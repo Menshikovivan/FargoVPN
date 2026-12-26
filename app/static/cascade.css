@@ -67,6 +67,11 @@
 #mon-xui-nodes-card[hidden] { display: none !important; }
 #mon-xui-nodes-card .badge { max-width: 100%; white-space: normal; }
 #mon-xui-nodes-card td:nth-child(2) { color: var(--muted); }
+@media (min-width: 1091px) {
+  /* Long host names should wrap before the short status and version labels. */
+  #mon-xui-nodes-card :is(th,td):nth-child(3) { min-width: 100px; }
+  #mon-xui-nodes-card :is(th,td):nth-child(4) { min-width: 86px; }
+}
 @media (max-width: 700px) {
   .monitoring-grid > .table-wrap:not(#mon-xui-nodes-card) th:not(:nth-child(2)) { width: 1%; }
   .monitoring-grid > .table-wrap:not(#mon-xui-nodes-card) :is(th, td) {

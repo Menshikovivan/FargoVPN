@@ -61,6 +61,8 @@ import message_journal
 import push_service
 from services import panel_notifications, panel_server_alerts, holiday_panel
 from services import panel_messages, panel_settings_fields, panel_settings_view
+from services.panel_metrics import recent_metrics
+from services import panel_reactions
 from services.panel_settings_fields import form_float as _form_float, form_int as _form_int, http_url as _http_url
 import restore_manager
 from security_policy import PANEL_CONTENT_SECURITY_POLICY
@@ -1298,9 +1300,9 @@ def _cabinet_personal_url(tg_id: int, sub_id: str = "") -> str:
 
 
 def _cabinet_markup(username: str, user: dict[str, Any], sub_url: str) -> str:
-    raw_expiry = user.get("family_owner_expiry_time") if user.get("family_subscription") else user.get("expiry_time") or 0
+    raw_expiry = user.get("family_owner_expiry_time") if user.get("family_subscription") else user.get("expiry_time")
     try:
-        expiry = int(raw_expiry)
+        expiry = int(str(raw_expiry).strip()) if user.get("expiry_known", True) else None
     except (ValueError, TypeError, OverflowError):
         expiry = None
     now_ms = int(time.time() * 1000)
@@ -1437,8 +1439,13 @@ def event_for_web(event: dict[str, Any], tg_id: int) -> dict[str, Any]:
         metadata["media"] = public_media
     else:
         metadata.pop("media", None)
+    # The journal wraps a broken legacy payload in raw/value. It can contain an
+    # unparsed file identifier, so never serialize those wrappers to the browser.
+    metadata.pop("raw", None)
+    metadata.pop("value", None)
     metadata.pop("telegram_file_id", None)
     result["metadata"] = metadata
+    result["bot_reaction"] = panel_reactions.reaction_for(event, tg_id)
     return result
 
 
@@ -1684,10 +1691,19 @@ def update_banner() -> str:
     return ""
 
 
+_ATLAS_ASSETS = {
+    "dashboard": ("atlas-dashboard.js",),
+    "messages": ("atlas-chat.css", "atlas-chat.js", "atlas-reactions.css", "atlas-reactions.js"),
+    "monitoring": ("atlas-monitor.css", "atlas-map.css", "atlas-monitor.js", "atlas-map.js"),
+    "logs": ("atlas-logs.css", "atlas-logs.js"),
+}
+_ATLAS_FILES = ("atlas.css", "fargo-atlas.png", "logs.js", *(file for section in _ATLAS_ASSETS.values() for file in section))
+
+
 def _panel_asset_version() -> str:
     """Bust browser caches without changing the product VERSION."""
     values = [str(update_manager.current_version())]
-    for name in ("panel.js", "panel.css", "console-grid.css", "console-mobile.css", "fargo-logo.png", "cascade.css", "monitoring.js", "users.js", "push.js", "settings.js", "diagnostic.js"):
+    for name in ("panel.js", "panel.css", "console-grid.css", "console-mobile.css", "fargo-logo.png", "cascade.css", "monitoring.js", "users.js", "push.js", "settings.js", "diagnostic.js", *_ATLAS_FILES):
         path = APP_DIR / "static" / name
         try:
             stat = path.stat()
@@ -1717,6 +1733,27 @@ def page(request: Request, title: str, body: str, active: str = "", scripts: str
         f'<meta name="fargovpn-csrf-token" content="{html.escape(session_csrf_token(request), quote=True)}">'
         if active else ""
     )
+    styles = ""
+    if active:
+        files = _ATLAS_ASSETS.get(active, ())
+        def source(name: str) -> str:
+            return html.escape(public_path("/static/" + name), quote=True) + "?v=" + asset_version
+        styles = "\n".join(f'<link rel="stylesheet" href="{source(name)}">'
+                           for name in ("atlas.css", *files) if name.endswith(".css"))
+        extras = "".join(f'<script src="{source(name)}" defer></script>'
+                         for name in files if name.endswith(".js") and name != "atlas-chat.js")
+        scripts = extras + scripts
+    if active in {"dashboard", "monitoring"}:
+        try:
+            with database() as connection:
+                series = recent_metrics(connection, int(time.time()))
+        except (DBAPIError, sqlite3.Error) as error:
+            LOGGER.debug("История метрик временно недоступна (%s)", type(error).__name__)
+            series = []
+        # The series is restricted to fixed keys and finite numeric values or null.
+        seed = json.dumps(series, separators=(",", ":"), allow_nan=False)
+        interval = max(10, int(getattr(config, "METRICS_STORE_INTERVAL_SECONDS", 60)))
+        scripts = f'<script type="application/json" id="atlas-history-seed" data-interval="{interval}">{seed}</script>' + scripts
     # Mobile navigation is handled by panel.js; no inline fallback is injected.
     mobile_nav_fallback = ""
     if active:
@@ -1736,6 +1773,7 @@ def page(request: Request, title: str, body: str, active: str = "", scripts: str
 <link rel="stylesheet" href="{html.escape(public_path('/static/panel.css'), quote=True)}?v={asset_version}">
 <link rel="stylesheet" href="{html.escape(public_path('/static/console-grid.css'), quote=True)}?v={asset_version}">
 <link rel="stylesheet" href="{html.escape(public_path('/static/console-mobile.css'), quote=True)}?v={asset_version}">
+{styles}
 </head><body class="{body_class}">{navigation_html}{mobile_controls}<main>{banner_slot}{flash}{body}</main>
 <script src="{html.escape(public_path('/static/panel.js'), quote=True)}?v={asset_version}" defer></script>{scripts}</body></html>'''
 
@@ -1811,24 +1849,27 @@ def manifest_webmanifest():
 
 @app.get("/cabinet/manifest.webmanifest")
 def cabinet_manifest():
+    # Both the login redirect and the connection page return to /cabinet.
+    # Preserve the existing installation id, including its trailing slash.
     cabinet_root = public_path("/cabinet").rstrip("/")
-    prefix = cabinet_root + "/"
-    return JSONResponse({
+    response = JSONResponse({
         "name": str(config.SERVICE_NAME) + " · Личный кабинет",
         "short_name": "FargoVPN",
         "start_url": cabinet_root,
-        "scope": prefix,
+        "scope": cabinet_root,
         "display": "standalone",
         "background_color": "#10161a",
         "theme_color": "#10161a",
         "lang": "ru",
-        "id": prefix,
+        "id": cabinet_root + "/",
         "icons": [
             {"src": public_path("/static/icons/fargo-192-v524.png"), "sizes": "192x192", "type": "image/png", "purpose": "any"},
             {"src": public_path("/static/icons/fargo-512-v524.png"), "sizes": "512x512", "type": "image/png", "purpose": "any"},
             {"src": public_path("/static/icons/fargo-maskable-v524.png"), "sizes": "512x512", "type": "image/png", "purpose": "maskable"},
         ],
     })
+    response.headers["Cache-Control"] = "no-store, no-cache, must-revalidate"
+    return response
 
 
 @app.get("/service-worker.js")
@@ -2490,12 +2531,16 @@ async function dashboardTick(signal) {
       for (const metric of ['cpu', 'ram', 'disk']) setPercent(metric, data[metric]);
       setText('dash-net-down-main', data.net_down ?? '—');
       setText('dash-net-up-main', data.net_up ?? '—');
-      if ([data.cpu, data.ram, data.disk].some(Number.isFinite)) stamp = 'Обновлено ' + new Date().toLocaleTimeString();
+      document.dispatchEvent(new CustomEvent('fv:dashboard', {detail:data}));
+      if ([data.cpu, data.ram, data.disk, data.net_down_bps, data.net_up_bps].some(Number.isFinite)) stamp = 'Обновлено ' + new Date().toLocaleTimeString();
     }
   } catch {
     // The last successful reading stays visible if the network is interrupted.
   }
-  if (!signal.aborted || signal.reason?.name === 'TimeoutError') setText('dash-metrics-updated-main', stamp);
+  if (!signal.aborted || signal.reason?.name === 'TimeoutError') {
+    setText('dash-metrics-updated-main', stamp);
+    if (stamp === 'Нет свежих данных') document.dispatchEvent(new CustomEvent('fv:dashboard', {detail:null}));
+  }
 }
 function setSystemState(id, state, label) {
   const node = document.getElementById(id);
@@ -2654,6 +2699,8 @@ def metrics_api(request: Request):
         "load1": load[0],
         "load5": load[1],
         "load15": load[2],
+        "net_down_bps": down,
+        "net_up_bps": up,
         "net_down": f"{fmt_bytes(down)}/с",
         "net_up": f"{fmt_bytes(up)}/с",
         "sampled_at": datetime.now(timezone.utc).isoformat(),
@@ -3939,6 +3986,24 @@ def user_identity_update(
         return RedirectResponse(public_path(f"/users/id/{tg_id}"), 303)
 
 
+@app.post("/api/users/{tg_id}/events/{event_id}/reaction")
+async def message_reaction_api(request: Request, tg_id: int, event_id: int):
+    """Apply the authenticated administrator's selected reaction as the bot."""
+    require_auth(request)
+    form = await request.form()
+    choices = form.getlist("emoji")
+    # Distinguish an intentional removal from a missing field.
+    if len(choices) != 1 or not isinstance(choices[0], str):
+        raise HTTPException(400, "Нужна одна реакция.")
+    try:
+        reaction = await run_in_threadpool(
+            panel_reactions.change, database, config.BOT_TOKEN, tg_id, event_id, choices[0]
+        )
+    except panel_reactions.ReactionError as exc:
+        raise HTTPException(exc.status, str(exc)) from None
+    return JSONResponse({"ok": True, "reaction": reaction}, headers={"Cache-Control": "no-store"})
+
+
 @app.post("/api/users/{tg_id}/read")
 def user_messages_read_api(request: Request, tg_id: int, through_event_id: int | None = None):
     """Acknowledge the exact visible chat boundary without leaving the mounted path."""
@@ -4439,6 +4504,7 @@ def messages_page(
     direction = direction if direction in {"all", "in", "out", "system"} else "all"
     message_kind = message_kind if message_kind in {"all", "message", "service"} else "all"
     selected = int(tg_id or 0)
+    explicit_chat = selected > 0
     page_no = max(1, int(page_no or 1))
     per_page = max(10, min(int(per_page or 50), 100))
     q = str(q or "").strip()[:160]
@@ -4490,7 +4556,7 @@ def messages_page(
         else max((int(event.get("id") or 0) for event in events), default=0)
     )
 
-    if selected > 0 and page_no == 1 and direction == "all" and message_kind == "all" and not q:
+    if explicit_chat and selected > 0 and page_no == 1 and direction == "all" and message_kind == "all" and not q:
         try:
             latest_incoming = max((int(event["id"]) for event in events if event.get("direction") == "in"), default=0)
             if latest_incoming:
@@ -4548,7 +4614,7 @@ def messages_page(
         )
         user_label = _panel_user_link(tid, user_label_text, "telegram-inline-link", username=event.get("display_username"))
         event_rows.append(panel_messages.event_row(
-            event, user_link_html=user_label,
+            event, user_link_html=user_label, bot_reaction=panel_reactions.reaction_for(event, selected),
             timestamp=fmt_event_timestamp(event.get("created_at")),
             media_html=_event_media_html(event_for_web(event, tid)),
         ))
@@ -4571,8 +4637,8 @@ def messages_page(
     if selected > 0:
         compose = f'''<form id="messages-compose-form" data-no-navigation="1" data-ajax-form="1" class="chat-compose messages-compose" method="post" action="/users/{selected}/message" enctype="multipart/form-data"><div class="chat-compose-main"><textarea id="messages-compose-text" name="message" maxlength="4096" rows="3" placeholder="Напишите сообщение…"></textarea><label class="chat-attachment"><span>＋ Фото или видео</span><input name="media" type="file" accept="image/*,video/*"><small>До {media_limit} МБ; подпись к медиа — до 1024 символов.</small></label><div id="messages-compose-status" class="notice" role="status" aria-live="polite" hidden></div><button id="messages-compose-retry" class="button secondary small" type="button" hidden>Повторить отправку</button></div><button id="messages-compose-send" type="submit">Отправить</button></form>'''
     body = f'''<header class="page-header"><div><h1>Сообщения</h1><div class="subtitle">Входящие, исходящие и служебные события · {range_start}–{range_end} из {total_events}</div></div><div class="actions">{" ".join(direction_filters)} {" ".join(type_filters)} {card_link}</div></header>
-<div class="card messages-toolbar"><form method="get" action="/messages" autocomplete="off"><input type="hidden" name="tg_id" value="{selected}"><input type="hidden" name="direction" value="{html.escape(direction)}"><input type="hidden" name="message_kind" value="{html.escape(message_kind)}"><label>Поиск <input type="search" name="q" value="{html.escape(q)}" placeholder="Текст, @username или Telegram ID" inputmode="search" autocomplete="off" autocapitalize="none" autocorrect="off" spellcheck="false" aria-autocomplete="none" enterkeyhint="search" data-1p-ignore="true" data-lpignore="true" data-bwignore="true" data-form-type="other"></label><label>На странице <select name="per_page"><option value="25" {"selected" if per_page == 25 else ""}>25</option><option value="50" {"selected" if per_page == 50 else ""}>50</option><option value="100" {"selected" if per_page == 100 else ""}>100</option></select></label><button class="button small" type="submit">Искать</button></form></div>
-<div class="messages-layout messages-layout-modern" data-message-live-feed="1"><section class="card messages-users"><div class="compact-panel-head"><div><strong>Диалоги</strong><span class="muted">Нажмите пользователя для открытия чата</span></div><span class="badge" data-message-dialog-count>{len(participants)}</span></div><p data-dialog-sync role="status" class="muted" hidden></p><label class="messages-search"><span>⌕</span><input id="messages-dialog-filter" type="search" inputmode="search" placeholder="Фильтр списка пользователей" aria-label="Поиск по диалогам" data-message-search autocomplete="off" autocapitalize="none" autocorrect="off" spellcheck="false" aria-autocomplete="none" enterkeyhint="search" data-1p-ignore="true" data-lpignore="true" data-bwignore="true" data-form-type="other" data-purpose="dialog-search"></label><div class="messages-users-list" data-message-list>{"".join(user_rows) or '<p class="muted">Сообщений ещё нет.</p>'}</div></section>
+<div class="card messages-toolbar"><form method="get" action="/messages" autocomplete="off"><input type="hidden" name="tg_id" value="{selected}"><input type="hidden" name="direction" value="{html.escape(direction)}"><input type="hidden" name="message_kind" value="{html.escape(message_kind)}"><label>Поиск <input type="search" name="q" value="{html.escape(q)}" placeholder="Текст, @имя или ID" inputmode="search" autocomplete="off" autocapitalize="none" autocorrect="off" spellcheck="false" aria-autocomplete="none" enterkeyhint="search" data-1p-ignore="true" data-lpignore="true" data-bwignore="true" data-form-type="other"></label><label>На странице <select name="per_page"><option value="25" {"selected" if per_page == 25 else ""}>25</option><option value="50" {"selected" if per_page == 50 else ""}>50</option><option value="100" {"selected" if per_page == 100 else ""}>100</option></select></label><button class="button small" type="submit">Искать</button></form></div>
+<div class="messages-layout messages-layout-modern" data-message-live-feed="1"><section class="card messages-users"><div class="compact-panel-head"><div><strong>Диалоги</strong><span class="muted">Нажмите пользователя для открытия чата</span></div><span class="badge" data-message-dialog-count>{len(participants)}</span></div><p data-dialog-sync role="status" class="muted" hidden></p><label class="messages-search"><span>⌕</span><input id="messages-dialog-filter" type="search" inputmode="search" placeholder="Поиск по диалогам" aria-label="Поиск по диалогам" data-message-search autocomplete="off" autocapitalize="none" autocorrect="off" spellcheck="false" aria-autocomplete="none" enterkeyhint="search" data-1p-ignore="true" data-lpignore="true" data-bwignore="true" data-form-type="other" data-purpose="dialog-search"></label><div class="messages-users-list" data-message-list>{"".join(user_rows) or '<p class="muted">Сообщений ещё нет.</p>'}</div></section>
 <section class="card messages-history"><div class="chat-head"><div><strong>{html.escape(selected_name)}</strong><span class="muted">{len(events)} событий на странице</span></div><div class="actions">{selected_telegram_link}{card_link}</div></div><p data-chat-sync role="status" class="muted" hidden></p><div class="chat-window" data-message-chat data-page="{page_no}" data-search="{html.escape(q, quote=True)}" data-selected-tg-id="{selected}" data-overlap-window="{per_page}">{"".join(event_rows) or '<div class="muted message-empty-state">Для выбранной выборки сообщений нет.</div>'}</div>{compose}<div class="messages-pagination"><a data-new-chat-events hidden href="{html.escape(messages_url(1), quote=True)}">Новые события · открыть первую страницу</a><span class="muted">Страница {page_no} из {total_pages}</span>{" ".join(pagination)}</div></section></div>'''
     messages_path_js = json.dumps(public_path("/messages"))
     messages_feed_path_js = json.dumps(public_path("/api/panel/messages/feed"))
@@ -4616,7 +4682,7 @@ function updateUnread(snapshot){{const total=Math.max(0,Number(snapshot?.total)|
 function upsertDialog(item){{if(!list||!item||!Number.isSafeInteger(Number(item.tg_id))||!(Number(item.tg_id)>0))return;const tid=Number(item.tg_id);let row=list.querySelector('.message-user-row[data-tg-id="'+tid+'"]');const active=tid===selected;const unread=(window.__fargovpnUnreadMap?.get(tid))||0;const username=String(item.username||'').trim().replace(/^@/,'');const realUsername=/^[A-Za-z0-9_]{{1,100}}$/.test(username)&&!/^[0-9]+$/.test(username)&&username.toLowerCase()!=='none'&&username.toLowerCase()!=='null'&&username.toLowerCase()!=='undefined'&&username.toLowerCase()!=='id'&&!/^id_?[0-9]+$/i.test(username);const comment=String(item.notes||item.comment||'').replace(/[\\x00-\\x1f\\x7f]/g,' ').trim();const label=String(item.display_label||'').trim()||(realUsername?'@'+username:(comment||('ID '+tid)));if(!row){{row=document.createElement('div');row.className='message-user-row'+(active?' active':'');row.dataset.tgId=String(tid);row.innerHTML='<a class="message-user-open" href="'+messagesPath+'?tg_id='+encodeURIComponent(tid)+'"><span class="message-user-main"><strong></strong><span>#'+tid+'</span></span></a><a class="message-user-telegram" title="Открыть этого пользователя в Telegram">Telegram ↗</a><small></small>';const empty=list.querySelector('.empty-state');if(empty)empty.remove();const emptyText=list.querySelector(':scope > .muted');if(emptyText)emptyText.remove();list.prepend(row);}}const eventId=Number(item.last_event_id)||0;
 if(eventId>0&&eventId!==Number(row.dataset.lastEventId)){{row.dataset.lastEventId=String(eventId);const next=Array.from(list.querySelectorAll('.message-user-row')).find(other=>other!==row&&Number(other.dataset.lastEventId||0)<eventId);if(row.nextElementSibling!==(next||null))list.insertBefore(row,next||null);}}
 const openLink=row.querySelector('.message-user-open');if(openLink){{const url=new URL(messagesPath,document.baseURI);url.search=new URLSearchParams(location.search).toString();url.searchParams.set('tg_id',String(tid));url.searchParams.set('page_no','1');openLink.href=url.href;}}const telegramLink=row.querySelector('.message-user-telegram');if(telegramLink){{if(realUsername){{telegramLink.href='https://t.me/'+encodeURIComponent(username);telegramLink.target='_blank';telegramLink.rel='noopener noreferrer';telegramLink.removeAttribute('aria-disabled');}}else if(Number(item.incoming_events)>0){{telegramLink.href='tg://user?id='+encodeURIComponent(tid);telegramLink.removeAttribute('target');telegramLink.removeAttribute('rel');telegramLink.removeAttribute('aria-disabled');telegramLink.title='Открыть профиль Telegram';}}else{{telegramLink.removeAttribute('href');telegramLink.removeAttribute('target');telegramLink.removeAttribute('rel');telegramLink.setAttribute('aria-disabled','true');telegramLink.title='Нет подтверждённой Telegram личности';}}}}const strong=row.querySelector('strong');if(strong)strong.textContent=label;const small=row.querySelector('small');if(small)small.textContent=String(item.incoming_events||0)+' входящих · '+String(item.outgoing_events||0)+' исходящих';row.title=String(item.last_event_at||'');if(unread){{let badge=row.querySelector('.message-unread-badge');if(!badge){{badge=document.createElement('span');badge.className='message-unread-badge';row.insertBefore(badge,row.querySelector('small'));}}badge.textContent=String(unread);row.classList.add('has-unread');}}const countNode=document.querySelector('[data-message-dialog-count]');if(countNode)countNode.textContent=String(list.querySelectorAll('.message-user-row').length);applySearch();}}
-function eventNode(item){{if(!item||!item.id)return null;const id=Number(item.id);if(chat&&chat.querySelector('[data-event-id="'+id+'"]'))return null;const box=document.createElement('div');box.className='chat-message '+(item.direction||'system')+' '+(item.message_kind||'message')+(item.success===false?' failed':'');box.dataset.eventId=String(id);const muted=document.createElement('div');muted.className='muted';const direction={{in:'← Входящее',out:'→ Исходящее',system:'• Система'}}[item.direction]||item.direction||'• Система';const kind=item.message_kind==='service'?'служебное':'сообщение';const status={{delivered:'доставлено',failed:'ошибка доставки',received:'получено',unknown:'статус неизвестен'}}[item.delivery_status]||item.delivery_status||'статус неизвестен';muted.append(document.createTextNode(direction+' · '+kind+' · '));const whoId=Number(item.tg_id??selected);const whoLabel=String(item.display_label||item.display_username||('ID '+whoId));if(Number.isSafeInteger(whoId)&&whoId!==0){{const who=document.createElement('a');who.className='telegram-inline-link';who.href=userCardPath+encodeURIComponent(whoId);who.textContent=whoLabel;who.title='Открыть карточку пользователя';muted.appendChild(who);}}else muted.appendChild(document.createTextNode(whoLabel));muted.appendChild(document.createTextNode(' · '+String(item.created_at||'')+' · #'+id+' · '+status));const media=item.metadata&&item.metadata.media;if(media&&media.url&&media.kind==='photo'){{const link=document.createElement('a');link.className='chat-media-link';link.href=media.url;link.target='_blank';link.rel='noopener';const image=document.createElement('img');image.className='chat-media-image';image.src=media.url;image.alt=media.file_name||'Фотография';image.loading='lazy';link.appendChild(image);box.appendChild(link);}}else if(media&&media.url&&media.kind==='video'){{const video=document.createElement('video');video.className='chat-media-video';video.controls=true;video.preload='metadata';video.playsInline=true;video.src=media.url;box.appendChild(video);}}const text=document.createElement('div');text.className='chat-message-text';text.textContent=String(item.text||item.event_type||'Событие');box.append(muted,text);return box;}}
+function eventNode(item){{if(!item||!item.id)return null;const id=Number(item.id);if(chat&&chat.querySelector('[data-event-id="'+id+'"]'))return null;const box=document.createElement('div');box.className='chat-message '+(item.direction||'system')+' '+(item.message_kind||'message')+(item.success===false?' failed':'');box.dataset.eventId=String(id);if(typeof item.bot_reaction==='string'){{box.dataset.botReaction=item.bot_reaction;box.dataset.reactionGroup=String(item.telegram_message_id);}}const muted=document.createElement('div');muted.className='muted';const direction={{in:'← Входящее',out:'→ Исходящее',system:'• Система'}}[item.direction]||item.direction||'• Система';const kind=item.message_kind==='service'?'служебное':'сообщение';const status={{delivered:'доставлено',failed:'ошибка доставки',received:'получено',unknown:'статус неизвестен'}}[item.delivery_status]||item.delivery_status||'статус неизвестен';muted.append(document.createTextNode(direction+' · '+kind+' · '));const whoId=Number(item.tg_id??selected);const whoLabel=String(item.display_label||item.display_username||('ID '+whoId));if(Number.isSafeInteger(whoId)&&whoId!==0){{const who=document.createElement('a');who.className='telegram-inline-link';who.href=userCardPath+encodeURIComponent(whoId);who.textContent=whoLabel;who.title='Открыть карточку пользователя';muted.appendChild(who);}}else muted.appendChild(document.createTextNode(whoLabel));muted.appendChild(document.createTextNode(' · '+String(item.created_at||'')+' · #'+id+' · '+status));const media=item.metadata&&item.metadata.media;if(media&&media.url&&media.kind==='photo'){{const link=document.createElement('a');link.className='chat-media-link';link.href=media.url;link.target='_blank';link.rel='noopener';const image=document.createElement('img');image.className='chat-media-image';image.src=media.url;image.alt=media.file_name||'Фотография';image.loading='lazy';link.appendChild(image);box.appendChild(link);}}else if(media&&media.url&&media.kind==='video'){{const video=document.createElement('video');video.className='chat-media-video';video.controls=true;video.preload='metadata';video.playsInline=true;video.src=media.url;box.appendChild(video);}}const text=document.createElement('div');text.className='chat-message-text';text.textContent=String(item.text||item.event_type||'Событие');box.append(muted,text);return box;}}
 function appendSelected(items){{if(!chat)return;const atBottom=(chat.scrollHeight-chat.scrollTop-chat.clientHeight)<64;const chatTop=chat.getBoundingClientRect().top+chat.clientTop;const anchor=!atBottom?Array.from(chat.children).find(node=>node.getBoundingClientRect().bottom>chatTop):null;const anchorTop=anchor?anchor.getBoundingClientRect().top:0;for(const item of (items||[])){{if(Number(item.tg_id)!==selected||Number(item.id)<historyFloor)continue;if(currentPage!==1){{if(Number(item.id)>selectedAfterId)document.querySelector('[data-new-chat-events]')?.removeAttribute('hidden');continue;}}if(queryPattern&&![item.text,item.display_username,String(selected)].some(field=>queryPattern.test(String(field||'').toLowerCase())))continue;if(activeDirection!=='all'&&String(item.direction||'system')!==activeDirection)continue;if(activeKind!=='all'&&String(item.message_kind||'message')!==activeKind)continue;const node=eventNode(item);if(!node)continue;chat.querySelector('.message-empty-state')?.remove();const before=Array.from(chat.children).find(current=>Number(current.dataset.eventId||0)>Number(item.id));chat.insertBefore(node,before||null);if(atBottom)chat.scrollTop=chat.scrollHeight;else if(anchor&&anchor.isConnected)chat.scrollTop+=anchor.getBoundingClientRect().top-anchorTop;}}}}
 function trimLatestPage(){{
   if(!chat||currentPage!==1||chat.scrollHeight-chat.scrollTop-chat.clientHeight>=64)return;
@@ -4625,6 +4691,7 @@ function trimLatestPage(){{
   for(let i=0;i<rows.length-limit;i++)rows[i].remove();
 }}
 async function markChatRead(){{
+  if(!chat?.getClientRects().length)return;
   trimLatestPage();
   if(document.hidden||readBusy||!chat||!selected||currentPage!==1||queryText||activeDirection!=='all'||activeKind!=='all'||chat.scrollHeight-chat.scrollTop-chat.clientHeight>=64)return;
   const last=chat.querySelector('.chat-message.in:last-of-type')||Array.from(chat.querySelectorAll('.chat-message.in')).pop();
@@ -4649,6 +4716,8 @@ window.addEventListener('pagehide',()=>{{stopped=true;clearTimeout(dialogTimer);
 window.addEventListener('pageshow',event=>{{if(event.persisted){{stopped=false;pollDialogFeed();pollSelectedChat();}}}});
 window.__fargovpnUnreadMap=new Map();if(chat)chat.scrollTop=chat.scrollHeight;applySearch();setTimeout(pollDialogFeed,1200);setTimeout(pollSelectedChat,650);
 }})();</script>'''.replace('__MESSAGES_PATH__', messages_path_js).replace('__USER_CARD_PATH__', json.dumps(public_path('/users/id/'))).replace('__MESSAGES_FEED_PATH__', messages_feed_path_js).replace('__MESSAGES_CHAT_FEED_PATH__', messages_chat_feed_path_js).replace('__MESSAGES_USER_EVENTS_PATH__', messages_user_events_path_js)
+    chat_asset = html.escape(public_path("/static/atlas-chat.js"), quote=True)
+    scripts = f'<script src="{chat_asset}?v={_panel_asset_version()}"></script>' + scripts
     return page(request, "Сообщения", body, "messages", scripts, unread_total=int(unread_snapshot.get("total") or 0))
 
 
@@ -5850,7 +5919,7 @@ def monitoring(request: Request):
 <div class="card half chart-card mon-live"><div class="section-title"><h2>CPU · сервер и 3x-ui</h2><span class="badge good">10 сек</span></div><div id="monitor-chart" class="chart"></div><p class="muted live-key"><span id="mon-cpu-server">Сервер —</span> <span id="mon-cpu-xui">3x-ui —</span></p></div>
 <div class="card half chart-card mon-live"><h2>Скорость 3x-ui <small class="chart-direction">↓ загрузка / ↑ отдача</small></h2><div id="monitor-speed-chart" class="chart"></div><p id="mon-speed-scale" class="muted">Ожидание метрик 3x-ui</p></div>
 <details class="card full table-wrap mon-processes"><summary>Процессы по памяти</summary><p class="subtitle">Снимок при открытии страницы</p><table><thead><tr><th>PID</th><th>Процесс</th><th>CPU</th><th>RAM</th></tr></thead><tbody>{''.join(processes)}</tbody></table></details>{xui_card}{nodes_card}</div>'''
-    script = f'<link rel="stylesheet" href="{html.escape(public_path("/static/cascade.css"), quote=True)}?v={_panel_asset_version()}"><script src="{html.escape(public_path("/static/monitoring.js"), quote=True)}?v={html.escape(update_manager.current_version(), quote=True)}" defer></script>'
+    script = f'<link rel="stylesheet" href="{html.escape(public_path("/static/cascade.css"), quote=True)}?v={_panel_asset_version()}"><script src="{html.escape(public_path("/static/monitoring.js"), quote=True)}?v={_panel_asset_version()}" defer></script>'
     return page(request, "Мониторинг", body, "monitoring", script)
 
 def safe_backup(name: str) -> Path:
@@ -6237,6 +6306,13 @@ def logs(request: Request, service: str = "app", lines: int = 300, level: str = 
     require_auth(request)
     service = service if service in {"app", "bot", "web", "backup", "reminders", "update", "github-publish", "github-launcher", "push", "backup-live"} else "app"
     lines = max(50, min(lines, 2000))
+    level = str(level).strip().upper()
+    if level not in {"ERROR", "WARNING", "INFO", "DEBUG"}:
+        level = ""
+    line_options = "".join(
+        f'<option value="{number}" {"selected" if number == lines else ""}>{number}</option>'
+        for number in sorted({100, 300, 500, 1000, 2000, lines})
+    )
     initial_live = read_live_state() if service == "backup-live" else {}
     def selected(key: str) -> str:
         return "selected" if service == key else ""
@@ -6251,7 +6327,7 @@ def logs(request: Request, service: str = "app", lines: int = 300, level: str = 
             event_html.append('<div class="backup-live-event"><span>'+html.escape(str(item.get("at") or ""))+'</span><b>'+html.escape(str(item.get("phase") or ""))+'</b><span>'+html.escape(str(item.get("message") or ""))+'</span></div>')
     body = f'''<header><div><h1>Журналы</h1><div class="subtitle">Последние сообщения systemd · для бэкапов доступен отдельный лёгкий live-процесс</div></div></header>
 {'<p><a class="button secondary" href="/logs/holiday">Новогодняя игра · история ходов</a></p>' if _show_holiday_plays() else ''}
-<div class="toolbar"><div class="logs-toolbar"><label class="logs-filter"><span>Журнал</span><select id="logs-service" name="service"><option value="app" {selected('app')}>/var/log/vpn_bot.log</option><option value="bot" {selected('bot')}>Telegram-бот · systemd</option><option value="web" {selected('web')}>Веб-панель · systemd</option><option value="update" {selected('update')}>Обновление · live</option><option value="github-publish" {selected('github-publish')}>Загрузка на GitHub</option><option value="github-launcher" {selected('github-launcher')}>GitHub launcher</option><option value="push" {selected('push')}>Push / Service Worker</option><option value="backup" {selected('backup')}>Бэкапы</option><option value="backup-live" {selected('backup-live')}>Процесс бэкапа · live</option><option value="reminders" {selected('reminders')}>Напоминания</option></select></label><label class="logs-filter"><span>Строк</span><select id="logs-lines"><option value="100" {"selected" if lines==100 else ""}>100</option><option value="500" {"selected" if lines==500 else ""}>500</option><option value="1000" {"selected" if lines==1000 else ""}>1000</option><option value="2000" {"selected" if lines>=2000 else ""}>2000</option></select></label><label class="logs-filter"><span>Уровень</span><select id="logs-level"><option value="" {"selected" if not level else ""}>Все</option><option value="ERROR">ERROR</option><option value="WARNING">WARNING</option><option value="INFO">INFO</option><option value="DEBUG">DEBUG</option></select></label><label class="logs-filter"><span>Фильтр</span><input id="logs-query" value="{html.escape(str(q or ""), quote=True)}" placeholder="текст / job-id"></label><button id="logs-refresh" type="button" class="secondary">Обновить</button><label class="logs-check"><input id="logs-auto" type="checkbox"> авто 2 сек</label><span id="logs-loading" class="muted" aria-live="polite"></span><button id="logs-retry" type="button" class="button secondary small" hidden>Повторить</button><a id="logs-download" class="button secondary small" href="{html.escape(public_path('/api/logs/download?service=app&lines=300'), quote=True)}" download>Скачать</a></div></div>
+<div class="toolbar"><div class="logs-toolbar"><label class="logs-filter"><span>Журнал</span><select id="logs-service" name="service"><option value="app" {selected('app')}>/var/log/vpn_bot.log</option><option value="bot" {selected('bot')}>Telegram-бот · systemd</option><option value="web" {selected('web')}>Веб-панель · systemd</option><option value="update" {selected('update')}>Обновление · live</option><option value="github-publish" {selected('github-publish')}>Загрузка на GitHub</option><option value="github-launcher" {selected('github-launcher')}>GitHub launcher</option><option value="push" {selected('push')}>Push / Service Worker</option><option value="backup" {selected('backup')}>Бэкапы</option><option value="backup-live" {selected('backup-live')}>Процесс бэкапа · live</option><option value="reminders" {selected('reminders')}>Напоминания</option></select></label><label class="logs-filter"><span>Строк</span><select id="logs-lines">{line_options}</select></label><label class="logs-filter"><span>Уровень</span><select id="logs-level"><option value="" {"selected" if not level else ""}>Все</option><option value="ERROR" {"selected" if level == 'ERROR' else ""}>ERROR</option><option value="WARNING" {"selected" if level == 'WARNING' else ""}>WARNING</option><option value="INFO" {"selected" if level == 'INFO' else ""}>INFO</option><option value="DEBUG" {"selected" if level == 'DEBUG' else ""}>DEBUG</option></select></label><label class="logs-filter"><span>Фильтр</span><input id="logs-query" value="{html.escape(str(q or ""), quote=True)}" placeholder="текст / job-id"></label><button id="logs-refresh" type="button" class="secondary">Обновить</button><label class="logs-check"><input id="logs-auto" type="checkbox"> авто 2 сек</label><span id="logs-loading" class="muted" aria-live="polite"></span><button id="logs-retry" type="button" class="button secondary small" hidden>Повторить</button><a id="logs-download" class="button secondary small" href="{html.escape(public_path('/api/logs/download?service=app&lines=300'), quote=True)}" download>Скачать</a></div></div>
 <div id="backup-live-panel" class="card" style="display:{'block' if service == 'backup-live' else 'none'}"><div class="section-title"><h2>Процесс текущего/последнего бэкапа</h2><span id="backup-live-status" class="badge">{html.escape(state)}</span></div><div class="muted" id="backup-live-archive">Архив: {html.escape(archive_name)}</div><div class="muted" id="backup-live-phase" style="margin-top:6px">Этап: {phase}</div><div class="progress large" style="margin-top:12px"><span id="backup-live-progress-bar" style="width:{progress}%"></span></div><div class="progress-meta"><span id="backup-live-progress-text">{progress}%</span><span>опрос 1 сек. только при открытом live-разделе</span></div><div id="backup-live-events" class="backup-live-events">{''.join(event_html) or '<div class="muted">Событий пока нет.</div>'}</div></div>
 <pre id="logs-output" class="auto-scroll-bottom" style="display:{'none' if service == 'backup-live' else 'block'}">{'Нажмите «Обновить» или дождитесь автоматической загрузки…' if service != 'backup-live' else ''}</pre>'''
     script = f'<script src="{html.escape(public_path("/static/logs.js"), quote=True)}?v={_panel_asset_version()}" defer></script>'
@@ -6482,10 +6558,9 @@ def _password_hash(password: str) -> str:
 def settings(request: Request):
     require_auth(request)
     admin_value = ",".join(map(str, getattr(config, "ADMIN_IDS", [])))
-    publisher = update_publisher_for_request(request)
-    github_setup = can_configure_github(request)
+    publisher = can_configure_github(request)
     publisher_username = str(request.session.get("user") or "").strip() if publisher else ""
-    role_label = "GitHub Publisher" if publisher else ("GitHub Setup" if github_setup else "GitHub Client")
+    role_label = "GitHub Publisher" if publisher else "GitHub Client"
     role_class = "good" if publisher else "warn"
     subscription_days = int(getattr(config, "SUBSCRIPTION_DAYS", 30))
     xui_ready = bool((str(getattr(config, "MASTER_API_TOKEN", "") or "").strip() or (getattr(config, "XUI_USERNAME", "") and getattr(config, "XUI_PASSWORD", ""))) and str(getattr(config, "BASE_URL", "") or "").strip())
@@ -6493,12 +6568,16 @@ def settings(request: Request):
     bot_status = service_state("vpn-service-bot.service") if str(getattr(config, "BOT_TOKEN", "") or "").strip() else ""
     bot_notice = (f'<div class="notice bad">Токен сохранён, но бот сейчас не работает: {html.escape(str(bot_status)[:160])}. Проверьте журнал vpn-service-bot.service и /var/log/vpn_bot.log.</div>' if bot_status and not str(bot_status).startswith("active") else '')
     updates_settings_block = panel_settings_view.updates(
-        config, editable=publisher or github_setup, role_label=role_label,
+        config, editable=publisher, role_label=role_label,
         publisher_username=publisher_username, version=update_manager.current_version(),
         url=public_path("/updates"),
     )
 
     panel_push_script = f'<script src="{html.escape(public_path("/static/push.js"), quote=True)}?v={_panel_asset_version()}" defer></script>'
+    notification_fields = panel_notifications.settings_content(
+        config, base_url=str(request.base_url), worker_url=public_path('/service-worker.js'),
+        monitoring_url=public_path('/monitoring'),
+    )
 
     xui_fields = panel_settings_view.xui_fields(
         config, inbound_status, public_url=cabinet_service.public_web_base_url(),
@@ -6618,21 +6697,7 @@ def settings(request: Request):
   </section>
   {updates_settings_block}
   <section class="setting-section" role="tabpanel" aria-labelledby="settings-tab-notifications" id="notifications" data-tab-section="notifications">
-    <div class="grid">
-      {panel_server_alerts.form(config)}
-      <div class="card full">
-        <h2>Браузерные и PWA уведомления</h2>
-        <div class="notice">Подключите этот браузер по HTTPS. На iPhone сначала добавьте панель на экран «Домой» и откройте её с иконки. Тест придёт на все подключённые устройства вашей учётной записи.</div>
-        <div class="two">
-          <div class="setting"><label>Состояние</label><div id="panel-push-status" class="badge">Не проверено</div><div id="panel-push-help" class="muted" style="margin-top:8px">Нажмите «Проверить», чтобы получить фактическое состояние.</div></div>
-          <div class="setting"><label for="setting-readonly-4">Публичный адрес Service Worker</label><input id="setting-readonly-4" value="{html.escape(str(request.base_url).rstrip('/') + public_path('/service-worker.js'), quote=True)}" readonly><a href="{html.escape(public_path('/service-worker.js'), quote=True)}" target="_blank" rel="noopener">Открыть Service Worker</a></div>
-        </div>
-        <div class="actions push-actions" style="display:flex;flex-wrap:wrap;gap:8px"><button type="button" id="panel-push-enable">Включить</button><button type="button" class="secondary" id="panel-push-test">Тест</button><button type="button" class="secondary" id="panel-push-disable">Выключить</button><button type="button" class="secondary" id="panel-push-check">Проверить</button><button type="button" class="secondary" id="panel-push-log-refresh">Обновить журнал</button></div>
-        {panel_notifications.form()}
-        <div class="setting" style="margin-top:16px"><label>Журнал Push / Service Worker</label><pre id="panel-push-log" class="log-output" data-auto-scroll-bottom style="max-height:360px;overflow:auto;white-space:pre-wrap;overflow-wrap:anywhere">Загрузка…</pre><div class="muted">Здесь фиксируются ответы backend и основные этапы регистрации браузерной подписки. Секреты и приватный VAPID-ключ в журнал не записываются.</div></div>
-        <div class="setting" style="margin-top:16px"><label>Лог приложения</label><div class="muted">Файл: <span class="code">{html.escape(str(getattr(config, "APP_LOG_PATH", "/var/log/vpn_bot.log")))}</span></div><div class="actions" style="margin-top:8px;display:flex;gap:8px;flex-wrap:wrap"><button type="button" class="secondary" id="app-log-refresh">Обновить</button><select id="app-log-limit"><option value="100">Последние 100 строк</option><option value="500" selected>Последние 500 строк</option><option value="1000">Последние 1000 строк</option></select></div><pre id="app-log-output" class="log-output" style="max-height:420px;overflow:auto;white-space:pre-wrap;overflow-wrap:anywhere">Загрузка…</pre></div>
-      </div>
-    </div>
+{notification_fields}
   </section>
   <section class="setting-section" role="tabpanel" aria-labelledby="settings-tab-data" id="data" data-tab-section="data">
 {panel_settings_view.data_fields(config)}
@@ -6765,11 +6830,10 @@ def _save_settings(request: Request, form):
     sub_raw = text_value("sub_url")
     sub_url = _http_url(sub_raw, "URL подписок", allow_empty=True, trailing_slash=True)
     faq_incy_url = _http_url(text_value("faq_incy_url"), "Ссылка Incy", allow_empty=True)
-    current_is_publisher = update_publisher_for_request(request)
-    github_configurable = current_is_publisher or (not update_manager.github_token() and "github_repository_owner" in form)
-    if not current_is_publisher and update_manager.is_publisher_username(web_username):
+    github_configurable = can_configure_github(request)
+    if not github_configurable and update_manager.is_publisher_username(web_username):
         raise HTTPException(403, "Логин главного издателя доступен только главной панели")
-    is_publisher = current_is_publisher
+    is_publisher = github_configurable
     release_fields = panel_settings_fields.release_fields(text_value, config, editable=github_configurable)
 
     welcome_text = text_value("bot_welcome_text")
@@ -7061,9 +7125,8 @@ def update_publisher_for_request(request: Request) -> bool:
 
 
 def can_configure_github(request: Request) -> bool:
-    """Restrict GitHub settings to the protected publisher identity."""
-    username = str(request.session.get("user") or "").strip()
-    return update_manager.is_publisher_username(username)
+    """Only the protected publisher may configure GitHub, including first use."""
+    return update_publisher_for_request(request)
 
 
 def can_publish_update(request: Request) -> bool:
@@ -7263,7 +7326,7 @@ def updates_check(request: Request):
 def updates_github_test(request: Request):
     require_auth(request)
     if not can_configure_github(request):
-        raise HTTPException(403, "Настройка GitHub доступна только главной панели или до первичной настройки")
+        raise HTTPException(403, "Настраивать GitHub может только назначенный издатель")
     wants_json = "application/json" in request.headers.get("accept", "").lower() or request.headers.get("x-requested-with", "").lower() == "xmlhttprequest"
     try:
         result = update_manager.github_validate_configuration()
@@ -7296,7 +7359,7 @@ def updates_github_test(request: Request):
 async def updates_github_config(request: Request):
     require_auth(request)
     if not can_configure_github(request):
-        raise HTTPException(403, "Настройка GitHub доступна только главной панели или до первичной настройки")
+        raise HTTPException(403, "Настраивать GitHub может только назначенный издатель")
     form = await request.form()
     return await run_in_threadpool(_updates_github_config, request, form)
 

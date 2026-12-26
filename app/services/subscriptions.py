@@ -16,7 +16,7 @@ import re
 import secrets
 import time
 import uuid
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -160,6 +160,12 @@ def get_user_by_tg_id(tg_id: int, db_path: str | Path | None = None) -> dict[str
     return dict(row) if row else None
 
 
+def _binding_digest(profile: dict[str, Any]) -> str:
+    """Compare the complete binding, including empty fields on a first purchase."""
+    identity = [str(profile.get(name) or "") for name in ("email", "uuid", "sub_id")]
+    return hashlib.sha256(json.dumps(identity).encode()).hexdigest()
+
+
 def _upsert_user(
     tg_id: int,
     username: str,
@@ -168,6 +174,8 @@ def _upsert_user(
     *,
     allow_seed_username: bool = True,
     observed_generation: int | None = None,
+    payment_connection: Any = None,
+    payment_plan: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     email = str(panel_client.get("email") or "").strip()
     if not email:
@@ -188,8 +196,11 @@ def _upsert_user(
         if tg_id > 0 else clean_username(username, tg_id)
     )
 
-    with _connect(db_path) as connection:
-        connection.execute("BEGIN IMMEDIATE")
+    # A recovered payment must commit the verified user and the receipt in
+    # one transaction. Other callers continue to own a separate transaction.
+    with (nullcontext(payment_connection) if payment_connection is not None else _connect(db_path)) as connection:
+        if payment_connection is None:
+            connection.execute("BEGIN IMMEDIATE")
         if observed_generation is None:
             mark_panel_change(connection)
         else:
@@ -202,6 +213,25 @@ def _upsert_user(
             if not current_query.fetchone():
                 saved = connection.execute("SELECT * FROM users WHERE tg_id=?", (tg_id,)).fetchone()
                 return dict(saved) if saved else {}
+        if payment_connection is not None:
+            local = connection.execute(
+                "SELECT uuid,sub_id,email FROM users WHERE tg_id=? FOR UPDATE", (int(tg_id),),
+            ).fetchone()
+            if not local:
+                raise RuntimeError("Получатель платежа больше не найден. Требуется ручная сверка")
+            if payment_plan is not None:
+                # The worker may have died before or after its local projection.
+                # No other profile, even a new shell for the same Telegram ID, is safe.
+                matches = _binding_digest(dict(local)) in (
+                    payment_plan["source_binding"], _binding_digest(payment_plan),
+                )
+            else:
+                # Historical plans do not carry the original binding.
+                matches = (not local[0] or str(local[0]).casefold() == uuid_value.casefold()) and (
+                    not local[1] or local[1] == sub_id
+                )
+            if not matches:
+                raise RuntimeError("Локальная привязка получателя изменилась. Требуется ручная сверка")
         current = connection.execute("SELECT username FROM users WHERE tg_id=?", (int(tg_id),)).fetchone()
         current_username = normalize_username(current[0], tg_id) if current and tg_id > 0 else (str(current[0] or "") if current else "")
         # For an existing Telegram-linked row, a subscription mutation is not a
@@ -247,6 +277,8 @@ def _upsert_user(
             from identity_migration import _merge_duplicate_user
             for alias in aliases:
                 _merge_duplicate_user(connection, int(tg_id), int(alias[0]), stored_username or "")
+        if payment_connection is not None:
+            return dict(connection.execute("SELECT * FROM users WHERE tg_id=?", (int(tg_id),)).fetchone())
     result = get_user_by_tg_id(tg_id, db_path)
     if not result:
         raise RuntimeError("Не удалось сохранить пользователя в локальной базе")
@@ -908,6 +940,33 @@ def release_stale_ocr_sync(payment_id: int, db_path: str | Path | None = None) -
         return result.rowcount == 1
 
 
+def _activation_context(connection: Any, payment: dict[str, Any]) -> str:
+    """Bind the plan to the checked receipt and family without copying their data."""
+    owner = int(payment["tg_id"])
+    links = connection.execute(
+        """SELECT telegram_id,profile_tg_id FROM telegram_profile_links
+           WHERE (profile_tg_id=? OR telegram_id=?) AND telegram_id<>profile_tg_id
+           ORDER BY telegram_id""", (owner, owner),
+    ).fetchall()
+    fields = ("id", "processed_by", "tg_id", "payer_tg_id", "expected_amount", "amount",
+              "purchased_days", "purchase_token", "quote_needs_review", "ocr_status",
+              "telegram_file_id", "receipt_sha256", "receipt_text_sha256", "receipt_phash")
+    values = [payment.get(name) for name in fields]
+    values.append([(int(row[0]), int(row[1])) for row in links])
+    return hashlib.sha256(json.dumps(values).encode()).hexdigest()
+
+
+def _activation_checksum(context: str, plan: dict[str, Any]) -> str:
+    target = {key: value for key, value in plan.items() if key != "checksum"}
+    return hashlib.sha256(json.dumps([context, target], sort_keys=True).encode()).hexdigest()
+
+
+def _check_activation_context(connection: Any, payment: dict[str, Any], plan: dict[str, Any]) -> None:
+    expected = _activation_checksum(_activation_context(connection, payment), plan)
+    if plan.get("version") != 3 or plan.get("checksum") != expected:
+        raise RuntimeError("Изменились данные платежа, план выдачи или состав семьи. Требуется ручная сверка")
+
+
 def approve_payment_sync(
     payment_id: int,
     processed_by: str,
@@ -920,9 +979,8 @@ def approve_payment_sync(
 
     PostgreSQL does not implement SQLite's ``BEGIN IMMEDIATE`` semantics.  The
     row lock stabilizes OCR evidence until the conditional UPDATE moves the
-    row from ``pending`` to ``processing``.  An ambiguous 3x-ui failure leaves
-    the payment in ``processing`` for explicit operator reconciliation instead
-    of silently returning it to ``pending`` and risking a second extension.
+    row from ``pending`` to ``processing``. A retry after an interrupted
+    activation may only read the panel and confirm the exact saved target.
     """
     payment_id = int(payment_id)
     claim_id = f"{str(processed_by)[:120]}:{secrets.token_hex(12)}"
@@ -1012,15 +1070,18 @@ def approve_payment_sync(
         payment = dict(row)
         status = str(payment.get("status") or "pending")
         if claimed:
+            context = _activation_context(connection, payment)
             already_processed = False
         elif status == "approved":
             already_processed = True
         elif status == "processing":
-            return PaymentApprovalResult(
-                False,
-                "Платёж уже обрабатывается или требует сверки после ошибки 3x-ui. "
-                "Проверьте запись в разделе оплат веб-панели.",
-            )
+            if not payment.get("activation_plan") or not _payment_ready_for_reconciliation(payment):
+                return PaymentApprovalResult(
+                    False,
+                    "Платёж уже обрабатывается или требует сверки после ошибки 3x-ui. "
+                    "Проверьте запись в разделе оплат веб-панели.",
+                )
+            already_processed = False
         elif status == "declined":
             return PaymentApprovalResult(False, "Платёж уже отклонён. Если перевод поступил, сверьте чек и выданный срок вручную.")
         elif status == "pending":
@@ -1042,23 +1103,52 @@ def approve_payment_sync(
             payer_tg_id=payment.get("payer_tg_id"),
         )
 
+    if not claimed:
+        # Release the row lock before waiting on a worker that may still hold
+        # the owner's advisory lock and need this same row to commit.
+        try:
+            return finalize_payment_processing_sync(
+                payment_id, processed_by, db_path, retry_claim=str(payment["processed_by"] or ""),
+            )
+        except Exception as error:
+            logger.warning("Платёж %s требует сверки после повтора (%s)", payment_id, type(error).__name__)
+            return PaymentApprovalResult(
+                False, "Не удалось подтвердить исходную выдачу в 3x-ui. Сверьте платёж вручную. "
+                "Повторного продления не было.",
+            )
+
+    saved_plan = None
+
     def remember_activation(email: str, uuid_value: str, expiry: int, created: bool,
                             inbounds: tuple[int, ...], sub_id: str = "") -> None:
-        if not email or not uuid_value or expiry <= 0:
+        nonlocal saved_plan
+        if (not email or not uuid_value or expiry <= 0 or not inbounds
+                or any(type(value) is not int or value <= 0 for value in inbounds)):
             raise RuntimeError("Не удалось зафиксировать ожидаемый срок и личность клиента")
-        plan = json.dumps({
+        plan = {
+            "version": 3, "days": int(payment.get("purchased_days") or days),
             "email": email, "uuid": uuid_value, "expiry": expiry,
             "created": created, "inbounds": list(inbounds), "sub_id": sub_id,
             "tg_id": int(payment["tg_id"]),
-        })
+        }
         with _connect(db_path) as connection:
+            local = connection.execute(
+                "SELECT * FROM users WHERE tg_id=? FOR UPDATE", (plan["tg_id"],),
+            ).fetchone()
+            if not local:
+                raise RuntimeError("Невозможно зафиксировать привязку получателя платежа")
+            plan["source_binding"] = _binding_digest(dict(local))
+            plan["checksum"] = _activation_checksum(context, plan)
+            saved_plan = json.dumps(plan)
             result = connection.execute(
                 """UPDATE payments SET activation_plan=?
-                   WHERE id=? AND status='processing' AND processed_by=? AND activation_plan IS NULL""",
-                (plan, payment_id, claim_id),
-            )
-            if result.rowcount != 1:
+                   WHERE id=? AND status='processing' AND processed_by=? AND activation_plan IS NULL
+                   RETURNING *""",
+                (saved_plan, payment_id, claim_id),
+            ).fetchone()
+            if not result:
                 raise RuntimeError("Платёж потерял право на изменение 3x-ui")
+            _check_activation_context(connection, dict(result), plan)
 
     try:
         result = ensure_subscription_sync(
@@ -1090,15 +1180,20 @@ def approve_payment_sync(
             UPDATE payments
                SET status='approved',processed_at=CURRENT_TIMESTAMP,
                    processed_by=?,last_error=NULL,auto_approved=?
-             WHERE id=? AND status='processing' AND processed_by=?
+             WHERE id=? AND status='processing' AND processed_by=? AND tg_id=?
+               AND activation_plan IS NOT DISTINCT FROM ?
+             RETURNING *
             """,
-            (str(processed_by), int(str(processed_by).startswith("ocr:")), payment_id, claim_id),
-        )
-        if cursor.rowcount != 1:
+            (str(processed_by), int(str(processed_by).startswith("ocr:")), payment_id, claim_id,
+             payment["tg_id"], saved_plan),
+        ).fetchone()
+        if not cursor:
             current = connection.execute("SELECT status FROM payments WHERE id=?", (payment_id,)).fetchone()
             if current and current[0] == "approved":
                 return PaymentApprovalResult(True, "Платёж уже был завершён при сверке", already_processed=True, payer_tg_id=payment.get("payer_tg_id"))
             raise RuntimeError("Платёж потерял атомарный claim до фиксации результата")
+        if saved_plan:
+            _check_activation_context(connection, dict(cursor, processed_by=claim_id), json.loads(saved_plan))
     action = "создана" if result.created else "продлена"
     referral_result = referral_rewards.apply_referral_reward(
         int(payment["tg_id"]), payment_id=payment_id, db_path=db_path
@@ -1172,6 +1267,7 @@ def finalize_payment_processing_sync(
     db_path: str | Path | None = None,
     *,
     verified_legacy_expiry: int | None = None,
+    retry_claim: str | None = None,
 ) -> PaymentApprovalResult:
     """Record an already-applied activation after verifying its exact outcome."""
     payment_id = int(payment_id)
@@ -1206,6 +1302,24 @@ def finalize_payment_processing_sync(
             plan = json.loads(plan_raw)
         else:
             raise RuntimeError("Изменение срока в 3x-ui ещё не начиналось. Верните платёж в очередь")
+        auto_approved = False
+        if retry_claim is not None:
+            if (not retry_claim or payment["processed_by"] != retry_claim
+                    or not payment.get("activation_claim_v2") or plan.get("version") != 3):
+                raise RuntimeError("Для этой выдачи требуется ручная сверка")
+            # Keep the original decision, including who made it. A retry from
+            # the OCR pipeline must never bypass a manual-only receipt.
+            original_actor = retry_claim.rsplit(":", 1)[0]
+            auto_approved = original_actor.startswith("ocr:")
+            if str(processed_by).startswith("ocr:") and not auto_approved:
+                raise RuntimeError("Для этой выдачи требуется ручная сверка")
+            processed_by = original_actor
+        if "version" in plan:
+            with _connect(db_path) as connection:
+                _check_activation_context(connection, payment, plan)
+            if (str(payment["processed_by"]).startswith("ocr:") and
+                    (payment.get("ocr_status") != "passed" or not payment.get("receipt_sha256"))):
+                raise RuntimeError("Нет подтверждения автоматической проверки чека")
         record = get_client_record_sync(plan["email"])
         client = record["normalized"]
         if plan.get("created"):
@@ -1213,6 +1327,9 @@ def finalize_payment_processing_sync(
             if plan.get("tg_id") != owner or not plan.get("sub_id"):
                 raise RuntimeError("Не подтверждены владелец или subId в плане первой выдачи. Нужна ручная сверка")
             client = verify_created_client(record, plan)
+        elif plan.get("version") == 3 and record.get("raw"):
+            from services.xui_api import verify_paid_renewal
+            client = verify_paid_renewal(record, plan)
         actual_expiry = int(client.get("expiry_time") or 0)
         actual_owner = int(client.get("tg_id") or 0)
         expiry_matches = actual_expiry == plan["expiry"]
@@ -1225,26 +1342,31 @@ def finalize_payment_processing_sync(
                 or (plan.get("sub_id") and client.get("sub_id") != plan["sub_id"])
                 or not expiry_matches
                 or not client.get("enable")
-                or not set(plan["inbounds"]).issubset(set(record["inbound_ids"]))):
+                or (not legacy and set(plan["inbounds"]) != set(record["inbound_ids"]))):
             raise RuntimeError("3x-ui не подтвердила ожидаемый срок, клиента или его подключения")
-        current = _upsert_user(owner, clean_username(payment.get("username"), owner), client, db_path)
         with _connect(db_path) as connection:
             result = connection.execute(
                 """UPDATE payments SET status='approved',processed_at=CURRENT_TIMESTAMP,
-                   processed_by=?,last_error=NULL,auto_approved=0
+                   processed_by=?,last_error=NULL,auto_approved=?
                    WHERE id=? AND tg_id=? AND status='processing' AND processed_by IS NOT DISTINCT FROM ? AND activation_plan IS NOT DISTINCT FROM ?
-                     AND COALESCE(NULLIF(ocr_status,''),'not_checked') IN ('not_checked','passed','manual','error')""",
-                (str(processed_by), payment_id, owner, payment["processed_by"], plan_raw),
-            )
-            if result.rowcount != 1:
+                     AND COALESCE(NULLIF(ocr_status,''),'not_checked') IN ('not_checked','passed','manual','error')
+                   RETURNING *""",
+                (str(processed_by), int(auto_approved), payment_id, owner, payment["processed_by"], plan_raw),
+            ).fetchone()
+            if not result:
                 raise RuntimeError("Платёж изменился во время сверки")
+            if "version" in plan:
+                _check_activation_context(connection, dict(result, processed_by=payment["processed_by"]), plan)
+            current = _upsert_user(owner, clean_username(payment.get("username"), owner), client, db_path,
+                                   payment_connection=connection,
+                                   payment_plan=plan if plan.get("version") == 3 else None)
     subscription = SubscriptionResult(
         owner, str(current.get("username") or ""), plan["email"], plan["uuid"],
         str(client.get("sub_id") or ""), actual_expiry, bool(plan["created"]),
     )
     referral_result = referral_rewards.apply_referral_reward(owner, payment_id=payment_id, db_path=db_path)
     return PaymentApprovalResult(True, "Срок подтверждён по данным 3x-ui", subscription=subscription,
-                                 referral=referral_result, purchased_days=payment.get("purchased_days"),
+                                 referral=referral_result, purchased_days=payment.get("purchased_days") or plan.get("days"),
                                  payer_tg_id=payment.get("payer_tg_id"))
 
 

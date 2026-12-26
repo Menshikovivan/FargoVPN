@@ -1,0 +1,297 @@
+/* Activated only after atlas-chat.js has recognised the complete GET form. */
+main .messages-toolbar { --atlas-chat-ready: 1 }
+html body.panel-page main.atlas-chat {
+  display: flex !important;
+  flex-direction: column;
+  box-sizing: border-box;
+  height: 100vh !important;
+  height: 100dvh !important;
+  min-height: 610px !important;
+  padding-block: 18px !important;
+}
+html body.panel-page .atlas-chat > .page-header { flex: none; margin-bottom: 12px !important }
+html body.panel-page .atlas-chat > .page-header > .actions, .atlas-chat .atlas-chat-back,
+.atlas-chat .atlas-chat-tools summary, html body.panel-page .atlas-chat [hidden] { display: none !important }
+.atlas-chat .atlas-chat-tools { flex: none; position: relative; margin-bottom: 12px }
+html body.panel-page .atlas-chat .atlas-chat-tools details {
+  padding: 0 !important;
+  margin: 0 !important;
+  border: none !important;
+  background: transparent !important;
+}
+html body.panel-page main.atlas-chat .messages-toolbar {
+  margin: 0 !important;
+  padding: 13px 16px !important;
+}
+html body.panel-page .atlas-chat .messages-toolbar form {
+  display: grid !important;
+  grid-template-columns: minmax(168px,1fr) 174px 154px 110px auto auto;
+  align-items: end;
+  gap: 12px;
+}
+html body.panel-page .atlas-chat .messages-toolbar form > label {
+  display: grid;
+  min-width: 0;
+  gap: 6px;
+  margin: 0 !important;
+  color: var(--muted);
+  font-size: 13px;
+  line-height: 1.35;
+}
+html body.panel-page .atlas-chat .messages-toolbar form :is(input, select, .button) {
+  min-width: 0 !important;
+  width: 100% !important;
+  height: 40px !important;
+  min-height: 40px !important;
+  box-sizing: border-box;
+  font-size: 14px !important;
+  margin: 0 !important;
+  padding-inline: 10px !important;
+}
+html body.panel-page .atlas-chat .messages-layout.messages-layout-modern {
+  display: grid !important;
+  grid-template-columns: minmax(275px,29%) minmax(0,1fr) !important;
+  grid-template-rows: minmax(0,1fr);
+  align-items: stretch !important;
+  flex: 1 1 0;
+  min-height: 0 !important;
+}
+html body.panel-page .atlas-chat .messages-layout.messages-layout-modern > section.card {
+  display: flex !important;
+  flex-direction: column;
+  box-sizing: border-box;
+  position: static !important;
+  height: 100% !important;
+  min-height: 0 !important;
+  max-height: none !important;
+  margin: 0 !important;
+  padding: 16px !important;
+}
+html body.panel-page .atlas-chat .messages-layout :is(.messages-users-list, .chat-window) {
+  flex: 1 1 0;
+  min-height: 120px !important;
+  height: auto !important;
+  max-height: none !important;
+  overflow-y: auto !important;
+  overscroll-behavior: contain;
+}
+html body.panel-page .atlas-chat .messages-layout :is(.chat-head, .compact-panel-head, .messages-search) {
+  flex: none;
+  gap: 8px !important;
+  margin: 0 0 10px !important;
+}
+.atlas-chat .chat-head > div { min-width: 0; overflow-wrap: anywhere }
+.atlas-chat .compact-panel-head .muted { display: none }
+.atlas-chat .chat-window > .chat-message { flex-shrink: 0 }
+.atlas-chat .chat-message :is(img, video, audio) { max-width: 100% }
+.atlas-chat .chat-message :is(img, video) { max-height: 38dvh; object-fit: contain }
+.atlas-chat :is([data-dialog-sync], [data-chat-sync]) { margin: 0 0 8px; overflow-wrap: anywhere }
+.atlas-chat .messages-users-list > .message-user-row {
+  flex: none;
+  grid-template-columns: minmax(0,1fr) auto auto;
+  grid-template-rows: auto auto;
+  align-items: center;
+  gap: 2px 6px;
+  padding: 7px 9px;
+}
+.atlas-chat .messages-users-list .message-user-open { grid-area: 1 / 1; min-width: 0 }
+.atlas-chat .messages-users-list .message-user-main { justify-content: flex-start; column-gap: 7px; flex-wrap: wrap }
+.atlas-chat .messages-users-list .message-user-main > span { font-size: 12px; color: var(--muted) }
+.atlas-chat .messages-users-list .message-unread-badge { grid-area: 1 / 2; justify-self: end }
+.atlas-chat .messages-users-list .message-user-telegram {
+  grid-area: 1 / 3 / 3 / 4;
+  font-size: 12px;
+  min-height: 44px;
+  display: inline-flex;
+  align-items: center;
+}
+.atlas-chat .messages-users-list .message-user-row > small {
+  grid-area: 2 / 1 / 3 / 3;
+  font-size: 11px;
+  line-height: 1.4;
+}
+html body.panel-page .atlas-chat .messages-history .messages-pagination {
+  display: flex;
+  flex: none;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 12px;
+  margin: 8px 0 0 !important;
+}
+html body.panel-page .atlas-chat .messages-history #messages-compose-form {
+  display: grid !important;
+  grid-template-columns: minmax(0,1fr) auto !important;
+  flex: none;
+  align-items: start;
+  gap: 8px;
+  margin: 10px 0 0 !important;
+}
+.atlas-chat #messages-compose-form .chat-compose-main { display: contents !important }
+html body.panel-page .atlas-chat #messages-compose-text {
+  min-height: 60px !important;
+  height: 60px !important;
+  resize: none;
+  box-sizing: border-box;
+}
+html body.panel-page .atlas-chat #messages-compose-form #messages-compose-send {
+  grid-area: 1 / 2;
+  min-height: 60px !important;
+  width: auto !important;
+}
+html body.panel-page .atlas-chat #messages-compose-form .chat-attachment {
+  grid-column: 1 / -1;
+  display: flex;
+  position: relative;
+  min-width: 0;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 2px 12px;
+  margin: 0 !important;
+  padding: 6px 10px !important;
+  cursor: pointer;
+}
+.atlas-chat .chat-attachment:focus-within { outline: 2px solid var(--accent); outline-offset: 2px }
+.atlas-chat #messages-compose-form .chat-attachment span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  max-width: 100%;
+}
+.atlas-chat #messages-compose-form .chat-attachment small { margin: 0 }
+html body.panel-page .atlas-chat #messages-compose-form .chat-attachment input[type=file] {
+  position: absolute !important;
+  inset: 0;
+  width: 100% !important;
+  max-width: 100% !important;
+  height: 100% !important;
+  min-height: 0 !important;
+  min-width: 0 !important;
+  opacity: 0;
+  cursor: pointer;
+}
+.atlas-chat #messages-compose-form :is(#messages-compose-status, #messages-compose-retry) {
+  grid-column: 1 / -1;
+  margin: 0 !important;
+  padding-block: 6px !important;
+  overflow-wrap: anywhere;
+}
+.atlas-chat #messages-compose-status { max-height: 5em; overflow-y: auto }
+.atlas-chat #messages-compose-retry { justify-self: start }
+
+@media (min-width: 901px) and (max-width: 1150px) {
+  html body.panel-page .atlas-chat .messages-toolbar form {
+    grid-template-columns: minmax(170px,1fr) minmax(135px,1fr) minmax(126px,1fr) 96px;
+    gap: 8px;
+  }
+  html body.panel-page .atlas-chat .messages-toolbar form .button { grid-column: span 2 }
+  html body.panel-page .atlas-chat .messages-layout.messages-layout-modern {
+    grid-template-columns: 252px minmax(0,1fr) !important;
+  }
+}
+
+@media (max-width: 900px) {
+  html body.panel-page main.atlas-chat {
+    min-height: 540px !important;
+    padding-top: calc(66px + env(safe-area-inset-top)) !important;
+    padding-bottom: max(12px, env(safe-area-inset-bottom)) !important;
+  }
+  html body.panel-page .atlas-chat .messages-layout.messages-layout-modern {
+    grid-template-columns: minmax(0,1fr) !important;
+  }
+  html body.panel-page .atlas-chat .messages-layout.messages-layout-modern > section.card {
+    padding: 12px !important;
+  }
+  html body.panel-page main.atlas-thread .messages-layout.messages-layout-modern > .messages-users,
+  html body.panel-page main.atlas-dialogs .messages-layout.messages-layout-modern > .messages-history,
+  html body.panel-page .atlas-dialogs .atlas-chat-tools,
+  html body.panel-page .atlas-dialogs .page-header .subtitle,
+  html body.panel-page .atlas-thread > .page-header { display: none !important }
+  .atlas-chat .atlas-chat-tools { margin-bottom: 9px }
+  html body.panel-page .atlas-thread .atlas-chat-tools :is(.atlas-chat-back, summary) {
+    display: flex !important;
+    align-items: center;
+    min-height: 44px;
+    gap: 8px;
+    font-size: 14px;
+    box-sizing: border-box;
+  }
+  .atlas-thread .atlas-chat-back {
+    position: absolute;
+    top: 0;
+    left: 0;
+    padding-inline: 5px;
+    font-weight: 600;
+    color: var(--accent);
+  }
+  .atlas-thread .atlas-chat-back::before {
+    content: "";
+    width: 8px;
+    height: 8px;
+    border: solid currentColor;
+    border-width: 0 0 2px 2px;
+    transform: rotate(45deg);
+  }
+  html body.panel-page .atlas-thread .atlas-chat-tools summary {
+    margin: 0 0 0 auto;
+    width: fit-content;
+    border-radius: 8px;
+    border: 1px solid var(--line);
+    padding: 0 12px;
+    background: var(--surface);
+    cursor: pointer;
+  }
+  .atlas-thread .atlas-chat-tools summary::before {
+    content: "";
+    width: 7px;
+    height: 7px;
+    border: solid currentColor;
+    border-width: 0 2px 2px 0;
+    transform: translateY(-2px) rotate(45deg);
+  }
+  .atlas-thread .atlas-chat-tools details[open] summary::before { transform: translateY(2px) rotate(225deg) }
+  html body.panel-page main.atlas-chat .messages-toolbar { padding: 12px !important; margin-top: 8px !important }
+  html body.panel-page .atlas-chat .messages-toolbar form {
+    grid-template-columns: repeat(2,minmax(0,1fr));
+    gap: 10px;
+  }
+  html body.panel-page .atlas-chat .messages-toolbar form > label { grid-column: auto }
+  html body.panel-page .atlas-chat .messages-toolbar form :is(label:first-of-type, label:nth-of-type(2)) {
+    grid-column: 1 / -1;
+  }
+  html body.panel-page .atlas-chat .messages-toolbar form :is(input, select, .button) {
+    min-height: 44px !important;
+    padding-inline: 8px !important;
+    grid-column: auto;
+  }
+  html body.panel-page .atlas-chat :is(#messages-dialog-filter, #messages-compose-text, .messages-toolbar form input) {
+    font-size: 16px !important;
+  }
+  html body.panel-page .atlas-chat .messages-history .chat-head .actions {
+    display: flex !important;
+    flex-wrap: wrap;
+    gap: 6px !important;
+  }
+  html body.panel-page .atlas-chat #messages-compose-text {
+    grid-column: 1 / -1;
+    height: 64px !important;
+  }
+  html body.panel-page .atlas-chat #messages-compose-form #messages-compose-send {
+    grid-area: 2 / 2;
+    min-height: 44px !important;
+    align-self: stretch;
+  }
+  html body.panel-page .atlas-chat #messages-compose-form .chat-attachment {
+    grid-column: 1;
+    justify-content: center;
+    min-height: 44px;
+    padding: 5px !important;
+    font-size: 13px !important;
+  }
+  .atlas-chat .chat-attachment small {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    clip-path: inset(50%);
+    overflow: hidden;
+  }
+}

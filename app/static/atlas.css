@@ -1,0 +1,169 @@
+/* FargoVPN · Атлас / Консоль. Unslop by Damir Sokolovsky (@heydamir), CC BY 4.0, used as design guidance. */
+html:has(body.panel-page){color-scheme:dark;--bg:#09121e;--bg-2:#0e1926;--surface:#101e2d;--surface-2:#172838;--surface-3:#0b1724;--line:#364c60;--line-soft:#223548;--text:#edf5fc;--muted:#a2b7c8;--blue:#77e9cf;--blue-strong:#66e8cb;--green:#73e4bc;--cyan:#62e1ca;--yellow:#f3be75;--red:#ff9698;--primary-fg:#062320;--radius:14px;--radius-sm:8px;--shadow:none;--font-ui:"Segoe UI Variable","Segoe UI",system-ui,sans-serif;--font-mono:"Cascadia Code",Consolas,monospace;--focus:0 0 0 2px var(--blue);--ui-shadow:none;--42-shadow:none;--42-glow:none}
+html:root body.panel-page {background:var(--bg)!important;font-family:var(--font-ui)!important;color:var(--text);font-variant-numeric:tabular-nums}
+body.panel-page :is(h1,h2,h3,b,strong,.kpi-label,.button,button,.nav-label,.header-tools a,.quick-action){font-weight:600!important}
+body.panel-page :is(h2,h3){letter-spacing:-.25px!important}
+body.panel-page h1{letter-spacing:-.7px!important}
+body.panel-page :is(.subtitle,.muted,small,.nav-group-label,.meta){letter-spacing:normal!important;color:var(--muted)!important}
+body.panel-page :is(button,a,input,select,textarea,summary):focus-visible{outline:2px solid #7be8d3!important;outline-offset:2px}
+html body.panel-page > aside#panel-sidebar,html body.panel-page .mobile-topbar{background:#0d1926!important;box-shadow:none!important;border-color:var(--line-soft)!important}
+#panel-sidebar .brand .brand-image,.mobile-topbar .mobile-brand-image{object-fit:contain!important;filter:none!important}
+#panel-sidebar .brand strong{font-size:18px!important;letter-spacing:-.45px}
+#panel-sidebar .brand small{font-size:12px!important;font-weight:400!important}
+body.panel-page > aside#panel-sidebar nav .nav-group-label{font-size:12px!important;font-weight:500!important;text-transform:none!important;color:#8da4ba!important}
+body.panel-page > aside#panel-sidebar nav a{border:0!important;color:#c1d1df!important;box-shadow:none!important;padding-left:12px!important}
+#panel-sidebar nav a:not(.active) .nav-label {font-weight:400!important}
+#panel-sidebar nav a .nav-icon svg,.quick-icon svg{width:18px!important;height:18px!important;stroke-width:1.55!important}
+body.panel-page > aside#panel-sidebar nav a:hover{background:#192c3c!important}
+body.panel-page > aside#panel-sidebar nav a.active{background:#163738!important;color:#8ff9df!important;border-radius:8px!important}
+#panel-sidebar .nav-unread-badge,.header-counter{background:none!important;color:#7bf0d4!important;box-shadow:none!important;border:0!important}
+html body.panel-page :is(.card,.user-row,.user-tools,.settings-block,.record-part,.toolbar,.message-sidebar,.payment-row){border-color:var(--line-soft)!important;box-shadow:none!important}
+html body.panel-page :is(.card,.user-row){background:var(--surface)!important;border-radius:14px!important}
+html body.panel-page :is(input:not([type=checkbox],[type=radio],[type=range],[type=file],[type=color]),textarea,select,.global-search){background:var(--surface-3)!important;color:var(--text)!important;border-color:var(--line)!important;border-radius:8px!important;box-shadow:none!important}
+html body.panel-page .header-tools label.global-search input{border:0!important;background:none!important}
+html body.panel-page .header-tools label.global-search span{display:inline-flex}
+html body.panel-page :is(.button,button,.header-icon){border-radius:8px!important;box-shadow:none!important;transition:background-color .15s ease-out,color .15s ease-out!important}
+html body.panel-page :is(.button.secondary,button.secondary,.header-icon,.quick-action){background:#152738!important;border:1px solid #284052!important;color:#dce7f1!important}
+html body.panel-page :is(.button.secondary,button.secondary,.header-icon,.quick-action):hover{background:#1d3648!important;border-color:#487184!important}
+html body.panel-page .header-icon:last-child{background:none!important;border-color:transparent!important;color:var(--muted)!important}
+html body.panel-page :is(.dash-kpis,.panel-matrix){gap:20px!important}
+html body.panel-page .dash-kpis{background:var(--surface)!important;border:1px solid var(--line-soft);border-radius:14px;gap:0!important;padding:20px 0;margin-bottom:20px!important}
+html body.panel-page .dash-kpis > .dash-kpi{padding:0 24px!important;border-radius:0!important;min-height:0!important;background:none!important;border:0!important;box-shadow:none!important}
+html body.panel-page .dash-kpis .dash-kpi+.dash-kpi{border-left:1px solid var(--line)!important}
+html body.panel-page .dash-kpi .kpi-label,html body.panel-page .dash-kpi small{font-size:13px!important;font-weight:400!important;color:#a8bdd1!important}
+html body.panel-page .dash-kpi strong{font-size:30px!important;font-weight:500!important;line-height:1.15!important;letter-spacing:-.6px!important;color:var(--text)!important;margin:6px 0!important}
+html body.panel-page .panel-matrix .dash-card{padding:20px!important}
+html body.panel-page .dash-section-head h2{font-size:18px!important}
+html body.panel-page .dash-section-head a{color:var(--blue)!important;text-decoration:none!important;font-size:13px!important}
+html body.panel-page .dash-section-head a:hover{text-decoration:underline!important}
+html body.panel-page .resources-grid{gap:16px!important}
+html body.panel-page .resources-grid .resource-box{border:0!important;background:none!important;padding:0!important;min-height:0!important}
+html body.panel-page .resources-grid .resource-box-head{font-size:13px!important;color:#acc1d3!important}
+html body.panel-page .resources-grid .resource-box-head b{font-size:14px!important;font-weight:500!important;color:var(--text)!important}
+html body.panel-page .resources-grid .resource-bar{height:4px!important;border-radius:4px!important;background:#263a4b!important;margin-top:8px!important}
+html body.panel-page .resources-grid .resource-bar span{background:#88acc8!important}
+html body.panel-page .network-speeds{display:flex!important;gap:24px!important;align-items:center;margin:0!important}
+html body.panel-page .network-speeds>div{display:flex!important;flex-wrap:wrap;gap:4px 8px;align-items:center}
+html body.panel-page .network-speeds dt{color:#aabed2!important;font-size:12px!important}
+.network-speeds dt:before{display:inline-block;content:"";width:12px;height:3px;margin:0 6px 3px 0;background:#6be8ca;border-radius:2px}
+.network-speeds div+div dt:before{background:#85b3ff}
+html body.panel-page .network-speeds dd{font-size:14px!important;color:var(--text)!important;margin:0!important}
+html body.panel-page .system-list .system-state{background:none!important;box-shadow:none!important;border:0!important;font-size:13px!important;padding:0!important;font-weight:500!important}
+html body.panel-page .system-list .system-state.ok{color:#83e5c4!important}
+html body.panel-page .system-list .system-state i{box-shadow:none!important}
+html body.panel-page .system-list .system-state.neutral i{display:none!important}
+html body.panel-page .system-list>div{border-color:#213446!important;min-height:36px!important}
+html body.panel-page .quick-actions-grid .quick-action{border-radius:8px!important;gap:12px!important;padding:12px!important;min-height:56px!important}
+html body.panel-page .quick-action .quick-icon{background:transparent!important;color:#8fe8d5!important;border:none!important;box-shadow:none!important;width:20px!important}
+html body.panel-page :is(.avatar,.activity-icon){color:#a1dbdf!important;background:#1e3846!important;border-color:transparent!important;font-weight:500!important}
+html body.panel-page th{background:#0c1a28!important;color:#aec4d6!important;font-weight:500!important}
+html body.panel-page tbody tr:hover{background:#15293a!important}
+html body.panel-page .panel-matrix .record-part{background:none!important;border:0!important;border-radius:0!important;padding:0!important}
+#dashboard-traffic{margin-top:8px;position:relative;cursor:crosshair;outline-offset:4px}
+#dashboard-traffic svg{display:block;width:100%;height:124px;overflow:visible}
+#dashboard-traffic .axis{font-size:11px;color:#99b2c7;font-variant-numeric:tabular-nums;display:flex;justify-content:space-between}
+#dashboard-traffic .readout{pointer-events:none;position:absolute;top:8px;padding:8px 12px;border:1px solid #38506b;background:#0b1826;color:#edf5fc;border-radius:8px;font-size:12px;line-height:1.55}
+@media(min-width:1180px){html body.panel-page .panel-matrix{grid-template-columns:minmax(0,1.14fr) minmax(0,1fr)!important}}
+@media(max-width:900px){html body.panel-page .dash-kpis{grid-template-columns:repeat(2,minmax(0,1fr))!important;padding:16px 0;row-gap:20px!important}html body.panel-page .dash-kpis > .dash-kpi{padding:0 16px!important}html body.panel-page .dash-kpis .dash-kpi:nth-child(3){border-left:0!important}html body.panel-page .dash-kpi strong{font-size:26px!important}html body.panel-page .panel-matrix{gap:16px!important}html body.panel-page .panel-matrix .dash-card{padding:16px!important}}
+@media(max-width:520px){html body.panel-page .dash-kpi .kpi-label,html body.panel-page .dash-kpi small{font-size:12px!important}html body.panel-page .network-speeds{gap:16px!important}html body.panel-page .dash-kpis>.dash-kpi{padding:0 12px!important}html body.panel-page .resources-grid{gap:12px!important}#dashboard-traffic svg{height:112px}}
+html body.panel-page>main>*{animation:none!important}
+html body.panel-page main .dash-kpis{border-radius:14px!important;overflow:hidden}
+html body.panel-page .network-speeds{margin-top:8px!important}
+html body.panel-page .resources-grid .resource-box.network{padding-top:12px!important;border-top:1px solid var(--line-soft)!important;border-radius:0!important}
+html body.panel-page .panel-matrix .resource-box:not(.network){border-radius:0!important}
+html body.panel-page .resources-grid .resource-box .fv-spark{height:20px;margin-top:8px}
+html body.panel-page main .panel-matrix{grid-auto-rows:auto!important;grid-template-rows:auto!important;gap:16px!important}
+html body.panel-page main .panel-matrix>.card{height:auto!important;min-height:0!important;max-height:none!important;padding:16px!important}
+html body.panel-page main .panel-matrix .quick-action>.quick-icon{background:transparent!important;color:#83dfca!important;border-radius:0!important;flex-basis:20px!important}
+html body.panel-page main .panel-matrix .system-list>div{min-height:34px!important}
+html body.panel-page main .panel-matrix .resources-grid{column-gap:20px!important}
+html body.panel-page main .panel-matrix .journal-card .record-part+.record-part{margin-top:16px!important}
+@media(min-width:1050px){
+.client-profile-541 .profile-overview{grid-template-rows:auto 1fr!important;align-items:start!important}
+.client-profile-541 :is(.profile-hwids,.profile-connections,.profile-overview-subscription){align-self:start!important}
+html body.panel-page #bot>.grid>.card.half:first-child{display:grid!important;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px!important;align-content:start}
+#bot>.grid>.card.half:first-child>:is(h2,h3,p,.actions){grid-column:1/-1}
+}
+html body.panel-page main .panel-matrix .quick-card{align-self:start!important}
+html body.panel-page main .panel-matrix .system-list{display:grid!important;grid-template-rows:repeat(8,1fr);flex:1}
+html body.panel-page main .panel-matrix .system-card{display:flex!important;flex-direction:column!important}
+html body.panel-page .user-tools>.actions .button,html body.panel-page .user-tools>.actions button{font-weight:500!important}
+/* Atlas · controls of the panel. The navigation, charts and log viewer own their controls. */
+html body.panel-page main:not(:has([data-atlas-log], .dash-kpis)):not([data-atlas-log])
+:is(a.button, .tabs > a, form button, .actions button, .user-tools > summary, .payment-manual > summary):not(
+  .header-icon, .quick-action, .icon-button, .row-more-menu *, [role="switch"], [role="menuitem"],
+  [aria-label]:has(svg), [aria-label]:empty, [data-atlas-log] *) {
+  --btn-bg:#0e1c2a;
+  --btn-line:#293c4e;
+  --btn-fg:#d0dfeb;
+  --btn-hover:#172c3c;
+  background:var(--btn-bg)!important;
+  color:var(--btn-fg)!important;
+  border:1px solid var(--btn-line)!important;
+  box-shadow:none!important;
+  text-shadow:none!important;
+  border-radius:8px!important;
+  font:500 14px/1.3 "Segoe UI Variable","Segoe UI",system-ui,sans-serif!important;
+  letter-spacing:normal!important;
+  text-decoration:none!important;
+  padding:8px 13px!important;
+  min-height:36px!important;
+  box-sizing:border-box!important;
+  transition:background-color .15s ease-out,border-color .15s ease-out!important;
+  &:is(.small,.tabs > a,.payment-manual > summary,.user-tools > summary) {
+    font-size:13px!important;
+    padding:7px 11px!important;
+    min-height:33px!important;
+  }
+  &:is(form button:not(.secondary,.danger,[type="reset"]), .user-tools .actions > a.button:not(.secondary,.danger)) {
+    --btn-bg:#78e3ca;
+    --btn-line:#78e3ca;
+    --btn-fg:#062a28;
+    --btn-hover:#92edd7;
+  }
+  &:is(.tabs > .active, [aria-selected="true"], [aria-current="page"], [aria-pressed="true"], .user-tools[open] > summary, .page-header .actions a[href*="direction="]:not(.secondary)) {
+    --btn-bg:#123738;
+    --btn-line:#28534f;
+    --btn-fg:#8debd5;
+    --btn-hover:#194542;
+  }
+  &.danger {
+    --btn-bg:#291f2a;
+    --btn-line:#543642;
+    --btn-fg:#ffabab;
+    --btn-hover:#3c2732;
+  }
+  &:hover:not(:disabled,[aria-disabled="true"]) {
+    background:var(--btn-hover)!important;
+    border-color:color-mix(in srgb,var(--btn-line),var(--btn-fg) 16%)!important;
+    transform:none!important;
+  }
+  &:is(:disabled,[aria-disabled="true"]) {opacity:.55!important;cursor:default}
+}
+html body.panel-page main:not(:has([data-atlas-log], .dash-kpis)):not([data-atlas-log])
+:is(.actions,.payment-actions,.user-actions,.tabs,.integration-actions) {
+  gap:8px!important;
+}
+html body.panel-page main:not(:has([data-atlas-log], .dash-kpis)):not([data-atlas-log]) .payment-actions {
+  display:flex;
+  flex-wrap:wrap;
+  align-items:center;
+  & > form.inline {margin:0!important}
+}
+
+html body.panel-page .resource-box .resource-bar[hidden]{display:none!important}
+html body.panel-page .resources-grid .resource-box .fv-spark svg{display:block;width:100%;height:100%}
+html body.panel-page .resources-grid .resource-box .fv-spark{display:block;position:relative}
+html body.panel-page .resources-grid .resource-box .fv-spark[hidden]{display:none!important}
+html body.panel-page #dashboard-traffic:focus-visible{outline:2px solid var(--blue)}
+html body.panel-page #dashboard-traffic .readout{z-index:2;max-width:100%;white-space:nowrap}
+
+body.panel-page :is(.mobile-topbar, #panel-sidebar .brand) img:is(.mobile-brand-image,.brand-image){
+  content:url("fargo-atlas.png");object-fit:contain!important;
+}
+html body.panel-page main .page-header .user-tools>.actions :is(button,.button){
+  min-height:42px!important;align-self:stretch!important;height:auto!important;display:inline-flex!important;
+  align-items:center!important;justify-content:center!important;line-height:1.26!important;
+}
+html body.panel-page main .page-header .user-tools>.actions{align-items:stretch!important}
+html body.panel-page main .page-header .user-tools[open]>summary{margin-bottom:8px}

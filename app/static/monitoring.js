@@ -54,6 +54,8 @@
   };
   const sample = (list, value) => { list.push(valid(value) ? value : null); if (list.length > 50) list.shift(); };
   let stopped = false, timer;
+  // One set of requests feeds both the accessible tables and the compact views.
+  const emit = (kind, data) => document.dispatchEvent(new CustomEvent('fv:monitor', {detail:{kind, data}}));
   const metrics = async () => {
     try {
       const d = await read('/api/metrics');
@@ -65,11 +67,12 @@
       text('mon-bytes-in', d.net_down || '0 Б/с');
       text('mon-bytes-out', d.net_up || '0 Б/с');
       serverCPU = d.cpu;
-    } catch (_) { text('mon-load', 'Метрики недоступны; повтор через 10 секунд'); }
+      emit('metrics', d);
+    } catch (_) { emit('metrics', null); text('mon-load', 'Метрики недоступны; повтор через 10 секунд'); }
   };
   const online = async () => {
-    try { const d = await read('/api/online-metrics'); text('mon-online', d.stale ? '—' : Math.max(0, number(d.count))); }
-    catch (_) { text('mon-online', '—'); }
+    try { const d = await read('/api/online-metrics'); text('mon-online', d.stale ? '—' : Math.max(0, number(d.count))); emit('online', d); }
+    catch (_) { emit('online', null); text('mon-online', '—'); }
   };
   // CSS changes the table's display on small screens. Preserve its semantics
   // for accessibility trees that would otherwise flatten grid rows.
@@ -127,7 +130,8 @@
       const card = document.getElementById('mon-xui-nodes-card');
       if (card) card.hidden = !nodes.length;
       text('mon-xui-nodes-count', `${nodes.filter(onlineNode).length}/${nodes.length} онлайн`);
-    } catch (e) { text('mon-xui-error', 'Телеметрия 3x-ui недоступна: ' + e.message); }
+      emit('telemetry', d);
+    } catch (e) { emit('telemetry', null); text('mon-xui-error', 'Телеметрия 3x-ui недоступна: ' + e.message); }
   };
   const decimal = new Intl.NumberFormat('ru-RU', {maximumFractionDigits: 1});
   const valid = value => Number.isFinite(value) && value >= 0;
@@ -646,10 +650,12 @@
             || !Array.isArray(d.speed) || !Array.isArray(d.disk)) throw new Error('history');
         report = d;
         display();
+        emit('history', d);
         status.textContent = '';
         next = Date.now() + 300000;
       } catch (_) {
         if (active !== request || document.hidden || stopped) return;
+        emit('history', null);
         status.textContent = 'Не удалось обновить историю. Повтор через минуту.';
         if (!report) { report = null; display(); }
         next = Date.now() + 60000;
@@ -709,13 +715,17 @@
     text('routing-next', fmtRoute(data?.next));
     const checked = data?.checked ? ' Проверено ' + fmtRoute(data.checked) + ' · Екатеринбург.' : '';
     text('routing-note', note + checked);
+    emit('routing', data);
   };
   const cascades = async token => {
     if (!document.getElementById('mon-cascades')) return;
     let result;
     try { result = await read('/api/monitoring/cascades'); }
     catch (_) { result = {state: 'unavailable'}; }
-    if (token === generation && !document.hidden) renderCascades(result);
+    if (token === generation && !document.hidden) {
+      renderCascades(result);
+      emit('cascades', result);
+    }
   };
   const tick = async () => {
     if (stopped || document.hidden) return;

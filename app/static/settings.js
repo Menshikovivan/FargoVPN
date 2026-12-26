@@ -3,6 +3,20 @@
   // Settings must remain usable even when an old PWA cache delays panel.js.
   const settingsForm=document.getElementById('settings-form');
   if(settingsForm){
+    // Keep the tab URL intact when jumping within this unsaved form.
+    const notifications=settingsForm.querySelector('#notifications');
+    if(notifications){
+      notifications.querySelectorAll('.notification-links a[href^="#"]').forEach(link=>{
+        link.addEventListener('click',event=>{
+          if(event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return;
+          const target=document.getElementById(link.hash.slice(1));
+          if(!target || !settingsForm.contains(target)) return;
+          event.preventDefault();
+          target.focus({preventScroll:true});
+          target.scrollIntoView({block:'center',behavior:'instant'});
+        });
+      });
+    }
     const admins=settingsForm.querySelector('[name="admin_ids"]');
     const recipient=settingsForm.querySelector('[name="server_alert_admin_id"]');
     const warning=document.getElementById('server-recipient-warning');

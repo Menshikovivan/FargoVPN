@@ -25,6 +25,7 @@ from typing import Any, Iterable
 import db as database_adapter
 import config
 import message_journal
+from worker_push import worker_notifier
 from backup_archive import write_verified_archive
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
@@ -876,16 +877,7 @@ def cleanup_old_backups() -> None:
             logger.warning("Не удалось удалить старый архив %s: %s", path, exc)
 
 
-
-def _push_result(event, detail=""):
-    """Short-lived worker. Finish the optional push before the process exits."""
-    try:
-        from push_service import publish_event
-        publish_event(event, detail)
-    except Exception:
-        # A missing optional sender must not change the job outcome.
-        import logging
-        logging.getLogger(__name__).warning("Push unavailable for %s", event)
+_push_result = worker_notifier(__name__)
 
 
 def main(argv: list[str] | None = None) -> int:

@@ -1403,6 +1403,31 @@ body.panel-page>aside#panel-sidebar .aside-foot { background:transparent!importa
 @media (forced-colors:active){:is(#push-preferences,#server-telegram,#node-telegram) input[role=switch]{appearance:auto}}
 
 /* Telegram alerts are part of the main settings form. */
+#notifications .notification-links {
+  display:grid;
+  grid-template-columns:repeat(auto-fit,minmax(min(100%,136px),1fr));
+  gap:8px;
+}
+#notifications > .notification-links {margin-bottom:14px}
+#notifications .notification-links a {
+  display:flex;
+  align-items:center;
+  justify-content:center;
+  min-height:44px;
+  padding:6px 8px;
+  border:1px solid var(--line);
+  border-radius:var(--radius-sm);
+  background:var(--surface-3);
+  color:var(--text);
+  font-size:14px;
+  font-weight:600;
+  line-height:1.35;
+  text-align:center;
+}
+#notifications .notification-links a:is(:hover,:focus-visible) {border-color:var(--cyan);text-decoration:underline}
+#notifications :is([tabindex="-1"],[role="switch"],select) {scroll-margin-block:110px 24px}
+#notifications :is(.notification-links a,[tabindex="-1"]):focus-visible {outline:2px solid currentColor;outline-offset:3px}
+#notifications .server-rule:focus-within {border-color:var(--cyan)}
 :is(#server-telegram,#node-telegram) .server-rule {
   display:grid;
   grid-template-columns:minmax(0,1fr) minmax(0,1fr);

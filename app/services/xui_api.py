@@ -2102,6 +2102,17 @@ def verify_created_client(
     record: dict[str, Any], plan: dict[str, Any], *, identity_only: bool = False,
 ) -> dict[str, Any]:
     """Verify the actual ClientRecord before attach and again after the last write."""
+    return _verify_client_plan(record, plan, identity_only=identity_only, renewal=False)
+
+
+def verify_paid_renewal(record: dict[str, Any], plan: dict[str, Any]) -> dict[str, Any]:
+    """Verify the same wire fields for payment read-back and restart recovery."""
+    return _verify_client_plan(record, plan, identity_only=False, renewal=True)
+
+
+def _verify_client_plan(
+    record: dict[str, Any], plan: dict[str, Any], *, identity_only: bool, renewal: bool,
+) -> dict[str, Any]:
     client = record["normalized"]
     # get_client_record_sync fills absent display fields for older panel APIs.
     # A missing email or implicit enable=True cannot confirm a paid activation.
@@ -2121,15 +2132,15 @@ def verify_created_client(
     # A second non-numeric credential must agree with the first one.
     if (isinstance(alternate_id, str) and alternate_id and not alternate_id.isdigit()
             and alternate_id != plan["uuid"]):
-        raise RuntimeError("3x-ui вернула противоречивые идентификаторы нового клиента")
+        raise RuntimeError("3x-ui вернула противоречивые идентификаторы клиента")
     if (client.get("email") != plan["email"] or client.get("uuid") != plan["uuid"]
-            or not plan.get("sub_id") or client.get("sub_id") != plan["sub_id"]
+            or (not renewal and not plan.get("sub_id")) or client.get("sub_id") != plan["sub_id"]
             or client.get("tg_id") != expected_owner
             or (source and (source.get("email") != plan["email"]
                             or _client_credential_id(source) != plan["uuid"]
-                            or source.get("subId") != plan["sub_id"]
+                            or source.get("subId", "") != plan["sub_id"]
                             or str(source.get("tgId", 0)) != str(expected_owner)))):
-        raise RuntimeError("3x-ui не подтвердила владельца, email, UUID или subId нового клиента")
+        raise RuntimeError("3x-ui не подтвердила владельца, email, UUID или subId клиента")
     if not identity_only:
         expected_enable = plan.get("enable", True)
         flags = [source.get("enable")] if source else []
@@ -2144,7 +2155,7 @@ def verify_created_client(
                 or (source and ("expiryTime" not in source
                                 or _validated_expiry(source["expiryTime"]) != plan["expiry"]))
                 or not plan["inbounds"] or {int(value) for value in attachments} != set(plan["inbounds"])):
-            raise RuntimeError("3x-ui не подтвердила ожидаемый срок, активность или подключения нового клиента")
+            raise RuntimeError("3x-ui не подтвердила ожидаемый срок, активность или подключения клиента")
     return client
 
 
@@ -2581,6 +2592,12 @@ def extend_client_sync(
             actual_owner = _int(actual.get("tgId"))
             if (actual_expiry >= expiry and actual_enable and _bool(normalized.get("enable"))
                     and actual_owner == changes.get("tgId", original_owner)):
+                if before_write is not None and expected_profile is not None:
+                    return verify_paid_renewal(updated, {
+                        "email": client_key, "uuid": client_uuid, "sub_id": original_sub_id,
+                        "tg_id": changes.get("tgId", original_owner), "expiry": expiry,
+                        "inbounds": checked_inbounds,
+                    })
                 normalized["expiry_time"] = actual_expiry
                 normalized["tg_id"] = actual_owner
                 return normalized

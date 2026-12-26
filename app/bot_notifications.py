@@ -90,7 +90,8 @@ async def check_unread_messages(bot: Bot) -> None:
     if total <= 0:
         # Clear the previous fingerprint so the next genuinely new
         # message starts a fresh notification cycle.
-        if state.get("fingerprint"):
+        if state.get("fingerprint") or state.get("delivered"):
+            state.pop("delivered", None)
             await asyncio.to_thread(_write_unread_notification_state, {**state, "fingerprint": ""})
         return
     items_all = list(summary.get("items") or [])
@@ -117,16 +118,32 @@ async def check_unread_messages(bot: Bot) -> None:
     lines.append("\nОткройте веб-панель → раздел «Сообщения».")
     text = "\n".join(lines)
     notification_markup = get_messages_notification_markup()
-    admin_ids = list(getattr(config, "ADMIN_IDS", []))
-    sent_count = 0
-    for admin_id in admin_ids:
+    # An acknowledged recipient must not receive the same summary again when
+    # another chat failed. A new snapshot automatically starts a new set.
+    recipients = {}
+    for value in getattr(config, "ADMIN_IDS", []):
+        if type(value) not in (str, int) or not str(value).isascii() or not str(value).isdecimal():
+            continue
+        if not 0 < len(str(value)) <= 19 or not (admin_id := int(value)):
+            continue
+        recipients[admin_id] = hashlib.sha256(f"{fingerprint}:{admin_id}".encode()).hexdigest()
+    previous = state.get("delivered")
+    delivered = {key for key in recipients.values() if isinstance(previous, list) and key in previous}
+    for admin_id, key in recipients.items():
+        if key in delivered:
+            continue
         try:
             with message_journal.service_message():
-                await bot.send_message(int(admin_id), text, reply_markup=notification_markup)
-            sent_count += 1
+                result = await bot.send_message(admin_id, text, reply_markup=notification_markup)
+                if not result:
+                    raise RuntimeError("Missing Telegram acknowledgement")
         except Exception as error:
-            logger.warning("Не удалось отправить уведомление админу %s: %s", admin_id, error)
-    if admin_ids and sent_count == len(admin_ids):
+            logger.warning("Сводка непрочитанных не доставлена (%s)", type(error).__name__)
+            continue
+        delivered.add(key)
+        if len(delivered) < len(recipients):
+            await asyncio.to_thread(_write_unread_notification_state, {**state, "delivered": sorted(delivered)})
+    if recipients and len(delivered) == len(recipients):
         payload = {"last_sent_at": time.time(), "fingerprint": fingerprint}
         if state.get("version"):
             payload["version"] = state["version"]

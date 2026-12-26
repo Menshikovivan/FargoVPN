@@ -5,6 +5,8 @@ const ASSETS = [
   `${BASE}static/panel.css?v=${VERSION}`,
   `${BASE}static/console-grid.css?v=${VERSION}`,
   `${BASE}static/console-mobile.css?v=${VERSION}`,
+  `${BASE}static/atlas.css?v=${VERSION}`,
+  `${BASE}static/fargo-atlas.png`,
   `${BASE}static/fargo-logo.png?v=${VERSION}`,
   `${BASE}static/panel.js?v=${VERSION}`,
   `${BASE}manifest.webmanifest?v=${VERSION}`,

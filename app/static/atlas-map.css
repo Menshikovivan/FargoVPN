@@ -1,0 +1,36 @@
+
+#fv-atlas-routes{container-type:inline-size;display:block;margin:0 0 16px;min-width:0;max-width:100%;border:1px solid #283f55;border-radius:15px;background:#111c2c;color:#e9f1fb}
+#fv-atlas-routes .fva-body{display:grid;grid-template-columns:minmax(0,1fr) minmax(210px,25%);border-top:1px solid #283f55;background:radial-gradient(ellipse at 38% 30%,#142f45,#0b1728 78%);border-radius:0 0 14px 14px;overflow:hidden}
+#fv-atlas-routes .fva-map{align-self:center;display:block;width:100%;max-height:365px;height:auto;min-width:0}
+#fv-atlas-routes .fva-map text{font:600 22px 'Segoe UI',sans-serif}
+#fv-atlas-routes [data-fva-line]{stroke:#76bfe9;stroke-width:2.4;fill:none;stroke-dasharray:6 5}
+#fv-atlas-routes [data-fva-line].fva-on{stroke:#73f7d5;stroke-width:4;stroke-dasharray:none;filter:drop-shadow(0 1px 5px #43ffcf70)}
+#fv-atlas-routes [data-fva-city]{cursor:pointer;color:#a6d9fc}
+#fv-atlas-routes [data-fva-city].fva-on{color:#73f7d5}
+#fv-atlas-routes .fva-home,#fv-atlas-routes [data-fva-city]:hover{color:#c0fb79}
+#fv-atlas-routes .fva-info{display:flex;flex-direction:column;justify-content:center;gap:12px;min-width:0;background:#111c2c;padding:16px}
+#fv-atlas-routes .fva-info output{font-size:15px;font-weight:600;line-height:1.45;color:#e9f1fb}
+#fv-atlas-routes .fva-info>small{font-size:11px;color:#9eb4cc}
+#fv-atlas-routes .fva-options{display:grid;gap:7px}
+#fv-atlas-routes .fva-options button{display:flex!important;align-items:center;justify-content:space-between;gap:3px;box-shadow:none!important;min-height:46px!important;min-width:0!important;margin:0!important;width:100%!important;padding:9px 12px!important;font:600 14px/1.3 "Segoe UI",sans-serif!important;border-radius:10px!important;border:1px solid #30445c!important;background:#152438!important;color:#d9e8fb!important;cursor:pointer}
+#fv-atlas-routes .fva-options button small{color:inherit!important;font-size:12px!important;font-weight:400}
+#fv-atlas-routes .fva-options button[aria-pressed=true]{color:#73f7d5!important;border-color:#4bcaa9!important;background:#143739!important}
+#fv-atlas-routes :is(button,summary):focus-visible{outline:2px solid #c0fb79!important;outline-offset:2px}
+@container(max-width:745px){
+ #fv-atlas-routes .fva-body{grid-template-columns:minmax(0,1fr)}
+ #fv-atlas-routes .fva-info{gap:9px;padding:12px}
+ #fv-atlas-routes .fva-options{grid-template-columns:repeat(3,minmax(0,1fr))}
+ #fv-atlas-routes .fva-options button{flex-direction:column;justify-content:center;padding:7px 2px!important}
+}
+@container(max-width:440px){#fv-atlas-routes .fva-map text{font-size:31px}}
+#fv-atlas-routes .fva-body{border-top:none}
+#fv-atlas-routes .fva-info{border-radius:0 14px 14px 0}
+#fv-atlas-routes .fva-options button[hidden],#fv-atlas-routes [data-fva-city][hidden],
+#fv-atlas-routes [data-fva-line][hidden],#fv-atlas-routes [hidden]{display:none!important}
+#fv-atlas-routes .fva-note{margin:0;padding:14px;color:var(--muted);font-size:14px}
+#fv-atlas-routes .fva-options button{min-width:0!important;overflow-wrap:anywhere;white-space:normal!important}
+#fv-atlas-routes .fva-info output{min-width:0;overflow-wrap:anywhere}
+@container(max-width:745px){
+ #fv-atlas-routes .fva-info{border-radius:0 0 14px 14px}
+ #fv-atlas-routes .fva-options button small{font-size:11px!important}
+}

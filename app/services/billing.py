@@ -29,12 +29,14 @@ def subscription_label(user: dict | None, now_ms: int | None = None) -> str:
     prefix = "Семейная · " if family else ""
     if not bool(enabled):
         return prefix + ("доступ отключён" if family else "Доступ отключён")
+    raw = user.get('family_owner_expiry_time') if family else user.get('expiry_time')
     try:
-        expiry = int(user.get('family_owner_expiry_time') if family else user.get('expiry_time') or 0)
-    except (TypeError, ValueError):
-        if family:
-            return "Семейная · срок не указан"
-        expiry = 0
+        # A missing term or a placeholder zero is not evidence of unlimited access.
+        expiry = int(str(raw).strip()) if user.get('expiry_known', True) else None
+    except (TypeError, ValueError, OverflowError):
+        expiry = None
+    if expiry is None:
+        return "Семейная · срок не указан" if family else "Срок не указан"
     if expiry < 0:
         return prefix + ("ожидает первого подключения" if family else "Ожидает первого подключения")
     if expiry == 0:

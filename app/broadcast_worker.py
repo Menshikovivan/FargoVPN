@@ -22,6 +22,7 @@ import broadcast_manager
 from broadcast_checkpoint import Cursor, file_digest
 import config
 import message_journal
+from worker_push import worker_notifier
 
 
 def _extract_file_id(kind: str, payload: dict[str, Any]) -> str:
@@ -264,16 +265,7 @@ def _observe(manifest, item, outcome, payload, detail):
         print("Не удалось дополнить журнал рассылки", flush=True)
 
 
-
-def _push_result(event, detail=""):
-    """Short-lived worker. Finish the optional push before the process exits."""
-    try:
-        from push_service import publish_event
-        publish_event(event, detail)
-    except Exception:
-        # A missing optional sender must not change the job outcome.
-        import logging
-        logging.getLogger(__name__).warning("Push unavailable for %s", event)
+_push_result = worker_notifier(__name__)
 
 
 def _report_to_admin(manifest, text, counts):

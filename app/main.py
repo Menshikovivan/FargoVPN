@@ -38,6 +38,8 @@ from update_manager import current_version
 import cabinet_service
 import bot_devices
 import bot_speed
+import bot_receipts
+import bot_receipt_recovery as receipt_recovery
 import referral_rewards
 import rate_limit
 import user_events
@@ -65,7 +67,7 @@ from services.telegram_events import (
     safe_int,
     telegram_message_media,
 )
-from services.receipt_ocr import ReceiptAnalysis, analyze_payment_receipt, payment_amounts
+from services.receipt_ocr import ReceiptAnalysis, analyze_payment_receipt, payment_amounts as payment_amounts
 from services.payment_submission import (
     cancel_purchase_quote_sync,
     get_purchase_quote_sync,
@@ -95,7 +97,7 @@ from bot_notifications import (
 from bot_payments import (
     SUBSCRIPTION_DAYS,
     _payment_review_row,
-    payment_actions,
+    payment_actions as payment_actions,
     payment_help_markup,
     payment_review,
     payment_text as payment_text,
@@ -219,6 +221,8 @@ def incoming_event_payload(event: Any, source: Any | None = None) -> tuple[str, 
     source = source or event
     if isinstance(source, CallbackQuery):
         message = getattr(source, "message", None)
+        if str(source.data or "").startswith(receipt_recovery.CONFIRM_PREFIX):
+            return "telegram_callback", "Подтверждение отправки чека", {}
         metadata = {
             "telegram_message_id": safe_int(getattr(message, "message_id", 0)),
             "callback_data": str(getattr(source, "data", "") or "")[:500],
@@ -2023,32 +2027,54 @@ class ActivePurchaseReceiptFilter(BaseFilter):
             get_purchase_quote_sync, int(msg.from_user.id), config.DB_PATH,
             include_submitted=active_state == FSMStates.wait_for_receipt.state,
         )
-        if quote_data or active_state == FSMStates.wait_for_receipt.state:
+        if (quote_data or active_state == FSMStates.wait_for_receipt.state
+                or (active_state is None and receipt_recovery.receipt_image(msg))):
             return {"purchase_data": quote_data}
         return False
 
 
+@dp.callback_query(F.data.startswith(receipt_recovery.CONFIRM_PREFIX))
+async def confirm_receipt_photo(call: CallbackQuery, state: FSMContext):
+    if await state.get_state() not in (None, FSMStates.wait_for_receipt.state, FSMStates.wait_for_holiday_guess.state):
+        await safe_callback_answer(call, "Сначала завершите текущий диалог.", show_alert=True)
+        return
+    quote = await asyncio.to_thread(
+        get_purchase_quote_sync, int(call.from_user.id), config.DB_PATH, include_submitted=False,
+    )
+    msg = receipt_recovery.confirmed_image(call, quote)
+    if not msg:
+        await safe_callback_answer(
+            call, "Кнопка больше не действует. Проверьте подписку в меню или напишите в поддержку. "
+            "Повторно платить не нужно.", show_alert=True,
+        )
+        return
+    await safe_callback_answer(call)
+    await process_receipt_photo(msg, state, quote, image_confirmed=True)
+
+
 @dp.message(F.photo, ActivePurchaseReceiptFilter())
 @dp.message(F.document, ActivePurchaseReceiptFilter())
-async def process_receipt_photo(msg: Message, state: FSMContext, purchase_data: dict | None):
-    if msg.photo:
-        file_id = msg.photo[-1].file_id
-    elif msg.document:
-        filename = str(msg.document.file_name or "").lower()
-        mime_type = str(msg.document.mime_type or "").lower()
-        if not (mime_type.startswith("image/") or filename.endswith((".jpg", ".jpeg", ".png", ".webp", ".bmp", ".tif", ".tiff"))):
+async def process_receipt_photo(msg: Message, state: FSMContext, purchase_data: dict | None, *, image_confirmed: bool = False):
+    image = receipt_recovery.receipt_image(msg)
+    if not image:
+        if msg.document:
             await msg.answer("Этот файл не подходит для проверки. Пришлите фото чека или его скриншот в формате PNG или JPG.")
-            return
-        file_id = msg.document.file_id
-    else:
         return
-
+    file_id = image.file_id
     if not purchase_data:
-        await msg.answer("Срок действия реквизитов истёк. Если перевод уже сделан, обратитесь к администратору с чеком.")
+        await receipt_recovery.explain_missing_quote(msg)
         return
 
     purchase_token = str(purchase_data["purchase_token"])
     payer_id = int(msg.from_user.id)
+    context = receipt_recovery.receipt_context(msg, purchase_data)
+    if context == "stale":
+        await msg.answer(
+            "Это фото относится к предыдущим реквизитам. К текущей оплате оно не добавлено. "
+            "Если перевод уже сделан, напишите в поддержку. Не платите повторно.",
+            reply_markup=payment_help_markup(),
+        )
+        return
     current_profile_id = await asyncio.to_thread(billing.payment_profile_id, payer_id, config.DB_PATH)
     current_amount = await asyncio.to_thread(billing.expected_payment_amount, current_profile_id, config.DB_PATH)
     billing_tg_id = int(purchase_data["billing_tg_id"])
@@ -2057,6 +2083,15 @@ async def process_receipt_photo(msg: Message, state: FSMContext, purchase_data: 
     needs_manual_review = purchase_quote_changed(
         billing_tg_id, expected_amount, current_profile_id, current_amount
     )
+    active_state = await state.get_state()
+    if active_state not in (None, FSMStates.wait_for_receipt.state, FSMStates.wait_for_holiday_guess.state):
+        return
+    if not image_confirmed and (
+        context == "ambiguous" or active_state == FSMStates.wait_for_holiday_guess.state
+        or (active_state is None and needs_manual_review)
+    ):
+        await receipt_recovery.confirm_image(msg, purchase_data, terms_changed=needs_manual_review)
+        return
 
     submit_limit = await asyncio.to_thread(
         rate_limit.consume,
@@ -2092,33 +2127,9 @@ async def process_receipt_photo(msg: Message, state: FSMContext, purchase_data: 
                 and await state.get_state() == FSMStates.wait_for_receipt.state):
             await state.clear()
 
-    # Receipt is durable. A failed Telegram reply must never cancel processing.
-    acknowledged = False
-    try:
-        await msg.answer(f"Чек №{payment_id} сохранён и ждёт проверки. Повторно отправлять его не нужно.",
-                         reply_markup=payment_help_markup())
-        acknowledged = True
-    except Exception as error:
-        logger.warning("Не доставлен номер чека %s (%s)", payment_id, type(error).__name__)
-
-    # Admin browser/PWA notification for every newly submitted payment.
-    # Telegram receipt delivery remains unchanged and is handled below.
-    try:
-        admin_username = str(getattr(config, "WEB_USERNAME", "admin") or "admin").strip()
-        price, receipt = payment_amounts(expected_amount, None, "checking" if ocr_enabled else "manual")
-        payer_label = telegram_display_label(msg.from_user.id, msg.from_user.username)
-        payment_url = str(getattr(config, "WEB_PUBLIC_PREFIX", "") or "") + "/payments"
-        _schedule_panel_push(
-            config.DB_PATH,
-            admin_username,
-            "Получен чек об оплате",
-            f"Чек #{payment_id} от {payer_label} · По тарифу {price} · На чеке — {receipt}",
-            payment_url,
-            "payment-received",
-            "high",
-        )
-    except Exception as push_error:
-        logger.debug("Admin payment Web Push не отправлен: %s", push_error)
+    acknowledged = await bot_receipts.acknowledge_receipt(msg, payment_id)
+    payer_label = await asyncio.to_thread(telegram_display_label, payer_id, msg.from_user.username)
+    bot_receipts.notify_panel(_schedule_panel_push, payer_label, payment_id, expected_amount, ocr_enabled)
 
     analysis: ReceiptAnalysis | None = None
     approval = None
@@ -2195,44 +2206,12 @@ async def process_receipt_photo(msg: Message, state: FSMContext, purchase_data: 
             user_reply = (f"Чек №{payment_id} сохранён. Пока не удалось подтвердить срок подписки. "
                           "Администратор сверит данные. Повторно платить или отправлять чек не нужно.")
 
-    receipt_user_label = html.escape(telegram_display_label(msg.from_user.id, msg.from_user.username))
-    price, receipt = payment_amounts(expected_amount, analysis.amount if analysis else None,
-                                     analysis.status if analysis else "manual")
-    amounts = f"По тарифу <b>{price}</b>\nНа чеке <b>{receipt}</b>"
-    user_info = (
-        f"📑 Чек #{payment_id} от {receipt_user_label} "
-        f"(ID: <code>{msg.from_user.id}</code>)\n{amounts}"
+    admin_caption, builder = bot_receipts.admin_review_message(
+        payer_id, payer_label, payment_id, expected_amount, purchased_days,
+        analysis=analysis, ocr_enabled=ocr_enabled, approval=approval,
+        automatically_approved=automatically_approved, needs_reconciliation=needs_reconciliation,
+        needs_manual_review=needs_manual_review, review_reason=review_reason,
     )
-    if needs_manual_review:
-        user_info += ("\n\n⚠️ " + html.escape(review_reason) + " "
-                      f"Исходный срок — {purchased_days} дней. "
-                      "Проверьте исходный профиль и чек в веб-панели.")
-    if analysis:
-        user_info += "\n\n<b>Автопроверка:</b>\n<pre>" + html.escape(analysis.compact_summary()) + "</pre>"
-    elif not ocr_enabled:
-        user_info += "\n\n⚪ Автопроверка отключена в настройках."
-    else:
-        user_info += "\n\n⚠ OCR не завершён; требуется ручная проверка."
-
-    builder = None
-    if automatically_approved:
-        user_info += f"\n\n✅ <b>Подтверждено автоматически, выдано {purchased_days} дней.</b>"
-    elif needs_reconciliation:
-        user_info += ("\n\n⚠️ Срок подписки не подтверждён. Откройте «Оплаты» в веб-панели "
-                      "и сверьте заявку с 3x-ui перед любым изменением срока.")
-    else:
-        if approval and not approval.success:
-            user_info += "\n\n⚠ Активация не выполнена. " + html.escape(approval.message)
-        builder = payment_actions(payer_id, payment_id, not needs_manual_review and
-                                  not (analysis and analysis.status == "duplicate"))
-
-    admin_caption = user_info
-    if len(admin_caption) > 1024:
-        admin_caption = (
-            f"📑 Чек #{payment_id} · ID <code>{msg.from_user.id}</code>\n{amounts}\n\n"
-            + ("✅ Подтверждено автоматически. " if automatically_approved else "")
-            + "Откройте подробности проверки в веб-панели."
-        )
     for admin_id in config.ADMIN_IDS:
         try:
             await send_receipt_to_admin(msg, admin_id, file_id, admin_caption, builder)

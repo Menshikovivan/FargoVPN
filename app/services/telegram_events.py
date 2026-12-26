@@ -149,6 +149,8 @@ def incoming_message_event_payload(message: Any) -> tuple[str, str, dict[str, An
     metadata: dict[str, Any] = {
         "telegram_message_id": safe_int(getattr(message, "message_id", 0)),
     }
+    if getattr(message, "edit_date", None) is not None:
+        metadata["telegram_edited"] = True
     if media:
         metadata["media"] = media
     return event_type, text, metadata

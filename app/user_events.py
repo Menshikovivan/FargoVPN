@@ -338,6 +338,20 @@ def record_event(
     ensure_schema(db_path)
     started = time.monotonic()
     with _connect(db_path) as connection:
+        # Edits have a new update ID but the same private Telegram message. Only
+        # consult the journal on an edit; ordinary inbound writes stay unchanged.
+        if (direction == "in" and tg_id > 0 and telegram_chat_id == tg_id
+                and telegram_message_id and isinstance(metadata, dict)
+                and metadata.get("telegram_edited") is True):
+            previous = connection.execute(
+                "SELECT metadata FROM user_events WHERE telegram_chat_id=? AND telegram_message_id=? "
+                "AND tg_id=? AND direction='in' AND message_kind='message' AND event_type=? "
+                "ORDER BY id DESC LIMIT 1", (tg_id, telegram_message_id, tg_id, event_type),
+            ).fetchone()
+            if previous:
+                reaction = _decode_metadata(previous[0]).get("panel_bot_reaction")
+                if isinstance(reaction, str) and len(reaction) <= 8:
+                    metadata = {**metadata, "panel_bot_reaction": reaction}
         cursor = connection.execute(
             """
             INSERT INTO user_events(

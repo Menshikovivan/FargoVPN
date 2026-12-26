@@ -50,7 +50,7 @@ class MessageLinks:
         return pagination
 
 
-def event_row(event, *, user_link_html: str, timestamp: str, media_html: str) -> str:
+def event_row(event, *, user_link_html: str, timestamp: str, media_html: str, bot_reaction: str | None = None) -> str:
     """The link and media are rendered by the panel. Escape raw event text here."""
     css = str(event.get("direction") or "system")
     kind_css = str(event.get("message_kind") or "message")
@@ -69,10 +69,11 @@ def event_row(event, *, user_link_html: str, timestamp: str, media_html: str) ->
     status_html = f'<span class="message-status {status_class}">{html.escape(status_label)}</span>'
     if error_note and status == "failed":
         status_html += f' <span class="muted">{error_note[:240]}</span>'
+    reaction_attr = f' data-reaction-group="{int(event.get("telegram_message_id") or 0)}" data-bot-reaction="{html.escape(bot_reaction, quote=True)}"' if bot_reaction is not None else ""
     kind_label = "служебное" if kind_css == "service" else "сообщение"
     return (
         f'<div class="chat-message {html.escape(css)} {html.escape(kind_css)} {status_class}" '
-        f'data-event-id="{int(event.get("id") or 0)}"><div class="muted">{html.escape(label)} · '
+        f'data-event-id="{int(event.get("id") or 0)}"{reaction_attr}><div class="muted">{html.escape(label)} · '
         f'{kind_label} · {user_link_html} · {at} · #{int(event.get("id") or 0)} · {status_html}</div>'
         f'{media_html}<div class="chat-message-text">{text}</div></div>'
     )
