@@ -19,43 +19,75 @@
       return await response.json();
     } finally { clearTimeout(timeout); controllers.delete(controller); }
   };
-  const samples = [], xuiCpu = [], download = [], upload = [];
-  let serverCPU, panelCPU;
-  const liveCPU = () => {
-    sample(samples, serverCPU);
-    sample(xuiCpu, panelCPU);
-    chart('monitor-chart', [samples, xuiCpu]);
-    const reading = v => typeof v === 'number' && Number.isFinite(v) ? decimal.format(v) + '%' : '—';
-    text('mon-cpu-server', 'Сервер ' + reading(serverCPU));
-    text('mon-cpu-xui', '3x-ui ' + reading(panelCPU));
-  };
+  // Both views consume the same hour of server measurements. Use the server
+  // clock as the origin so a wrong device clock cannot erase all the points.
+  const seedNode = document.getElementById('atlas-history-seed');
+  const started = Date.now(), now = Number(seedNode?.dataset.now)*1000 || started;
+  const serverTime = () => now + (Date.now() - started);
+  const seedGap = Math.max(20,Number(seedNode?.dataset.interval)*2 || 120)*1000;
+  let seed = [];
+  try {
+    const raw = JSON.parse(seedNode?.textContent || '[]');
+    if (Array.isArray(raw)) seed = raw.filter(p => Number.isSafeInteger(p?.ts) && p.ts > 0 &&
+      p.ts*1000 <= now && p.ts*1000 >= now-3600000).sort((a,b)=>a.ts-b.ts).slice(-361);
+  } catch { /* Missing or old history does not prevent live sampling. */ }
+  const samples = seed.map(p => ({...p, t:p.ts*1000, stored:true}));
+  let serverCPU, panelCPU, download, upload;
   const controllers = new Set();
-  const chart = (id, series, maximum = 100) => {
+  const chart = (id, keys, maximum = 100) => {
     const el = document.getElementById(id); if (!el) return;
     const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
     svg.setAttribute('viewBox', '0 0 800 210');
     svg.setAttribute('preserveAspectRatio', 'none');
     svg.setAttribute('role', 'img');
     svg.setAttribute('aria-label', el.closest('.chart-card')?.querySelector('h2')?.textContent || 'График метрик');
-    series.forEach((values, index) => {
-      const data = values.length === 1 ? [values[0], values[0]] : values;
-      let d = '', gap = true;
-      data.forEach((v, i) => {
-        if (!valid(v)) { gap = true; return; }
-        d += (gap ? 'M' : 'L') + (i*800/(data.length-1)) + ',' + (210 - Math.min(maximum,v)/maximum*210) + (gap ? 'h0' : '');
-        gap = false;
+    const start = samples[0].t, span = Math.max(1,samples.at(-1).t-start);
+    let count = 0;
+    keys.forEach((key, index) => {
+      let d = '', last = null, points = 0;
+      samples.forEach(p => {
+        const v = p[key];
+        if (!valid(v) || v > maximum) { last = null; return; }
+        const gap = !last || p.t-last.t > (last.stored ? seedGap : 20000);
+        d += (gap ? 'M' : 'L') + ((p.t-start)*800/span).toFixed(2) + ',' + (210-v/maximum*210).toFixed(2) + (gap ? 'h0' : '');
+        last = p;
+        points++;
       });
+      count = Math.max(count,points);
       const line = document.createElementNS(svg.namespaceURI, 'path');
       line.setAttribute('class', index ? 'live-line second' : 'live-line');
+      line.setAttribute('data-metric',key);
       line.setAttribute('d', d);
       svg.appendChild(line);
     });
     el.replaceChildren(svg);
+    return count;
   };
-  const sample = (list, value) => { list.push(valid(value) ? value : null); if (list.length > 50) list.shift(); };
   let stopped = false, timer;
   // One set of requests feeds both the accessible tables and the compact views.
   const emit = (kind, data) => document.dispatchEvent(new CustomEvent('fv:monitor', {detail:{kind, data}}));
+  const renderPlots = () => {
+    const peak = Math.max(1,...samples.flatMap(p=>[p.xui_net_down_bps,p.xui_net_up_bps]).filter(valid));
+    const cpu = chart('monitor-chart',['cpu','xui_cpu']);
+    const measured = chart('monitor-speed-chart',['xui_net_down_bps','xui_net_up_bps'],peak);
+    const hasNetwork = samples.some(p => (p.stored || p === samples.at(-1)) &&
+      valid(p.xui_net_down_bps) && valid(p.xui_net_up_bps));
+    const speed = hasNetwork ? measured : 0;
+    text('mon-speed-scale',speed ? 'Максимум шкалы: '+bytes(peak)+'/с' : 'Нет данных от 3x-ui');
+    emit('plots',{cpu,speed,stored:samples[0].stored});
+  };
+  const livePlots = () => {
+    const t = serverTime(), last = samples.at(-1);
+    const point = {t, cpu:serverCPU, xui_cpu:panelCPU, xui_net_down_bps:download, xui_net_up_bps:upload};
+    if (last?.t === t) {
+      for (const key of Object.keys(point)) if (valid(point[key])) last[key] = point[key];
+    } else if (!last || t > last.t) samples.push(point);
+    while (samples.length > 361 || samples[0].t < t-3600000) samples.shift();
+    renderPlots();
+    const reading = v => valid(percent(v)) ? decimal.format(v) + '%' : '—';
+    text('mon-cpu-server', 'Сервер ' + reading(serverCPU));
+    text('mon-cpu-xui', '3x-ui ' + reading(panelCPU));
+  };
   const metrics = async () => {
     try {
       const d = await read('/api/metrics');
@@ -66,7 +98,7 @@
       text('mon-disk-hint', 'Свободно ' + bytes(d.disk_free));
       text('mon-bytes-in', d.net_down || '0 Б/с');
       text('mon-bytes-out', d.net_up || '0 Б/с');
-      serverCPU = d.cpu;
+      serverCPU = d.ok === false ? null : d.cpu;
       emit('metrics', d);
     } catch (_) { emit('metrics', null); text('mon-load', 'Метрики недоступны; повтор через 10 секунд'); }
   };
@@ -92,9 +124,12 @@
       const available=s._available||{};const hasCpu=available.cpu!==false&&s.cpu!=null;const hasNetwork=available.network!==false&&s.net_down_speed!=null&&s.net_up_speed!=null;
       text('mon-xui-tcp', available.tcp_count!==false&&s.tcp_count!=null ? number(s.tcp_count) : 'Нет данных');
       text('mon-xui-speed', hasNetwork ? `${bytes(s.net_down_speed)}/с / ${bytes(s.net_up_speed)}/с` : 'Нет данных');
-      if (Object.keys(s).length && !d.error) {
+      if (Object.keys(s).length && !d.error && d.ok !== false) {
         panelCPU = hasCpu ? s.cpu : null;
-        if(hasNetwork){sample(download,s.net_down_speed);sample(upload,s.net_up_speed);chart('monitor-speed-chart',[download,upload],Math.max(1,...download,...upload));text('mon-speed-scale','Максимум шкалы: '+bytes(Math.max(1,...download,...upload))+'/с');}else{text('monitor-speed-chart','Пока нет данных скорости от 3x-ui');text('mon-speed-scale','Нет данных от 3x-ui');}
+        if (hasNetwork) {
+          download = s.net_down_speed;
+          upload = s.net_up_speed;
+        }
       }
       text('mon-xui-fail2ban', d.fail2ban?.status || 'Нет данных');
       text('mon-xui-error', d.error || '');
@@ -732,9 +767,9 @@
     const token = generation;
     history.update();
     void routing(token);
-    serverCPU = panelCPU = null;
+    serverCPU = panelCPU = download = upload = null;
     await Promise.allSettled([metrics(), online(), telemetry(), cascades(token)]);
-    if (!stopped && token === generation) liveCPU();
+    if (!stopped && token === generation) livePlots();
     if (!stopped && token === generation) timer = setTimeout(tick, 10000);
   };
   const pause = () => {
@@ -749,6 +784,8 @@
   window.addEventListener('pagehide', pause);
   window.addEventListener('pageshow', resume);
   document.addEventListener('visibilitychange', () => document.hidden ? pause() : resume());
+  emit('server-series',{seed,seedGap,serverTime});
+  if (samples.length) renderPlots();
   if (document.hidden) pause();
   else tick();
 })();

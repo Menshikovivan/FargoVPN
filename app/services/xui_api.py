@@ -893,6 +893,7 @@ def _copy_snapshot(snapshot: dict[str, Any]) -> dict[str, Any]:
         "by_email": {key: dict(value) for key, value in snapshot.get("by_email", {}).items()},
         "by_tg_id": {int(key): dict(value) for key, value in snapshot.get("by_tg_id", {}).items()},
         "online": set(snapshot.get("online", set())),
+        "online_available": snapshot.get("online_available", True),
         "traffic_summary": dict(snapshot.get("traffic_summary", {})),
         "server_traffic_summary": dict(snapshot.get("server_traffic_summary", {})),
         "duplicate_records": _int(snapshot.get("duplicate_records")),
@@ -979,17 +980,20 @@ def deduplicate_clients(clients: list[dict[str, Any]]) -> tuple[list[dict[str, A
 _SERVER_TRAFFIC_SAMPLE = {"ts": 0.0, "up": 0, "down": 0}
 _SERVER_TRAFFIC_SAMPLE_LOCK = threading.Lock()
 
-def _sample_network_rate(sent: int, received: int) -> tuple[float, float]:
+def _sample_network_rate(sent: int, received: int) -> tuple[float, float, bool]:
     now = time.monotonic()
+    panel = _panel_key()
     with _SERVER_TRAFFIC_SAMPLE_LOCK:
         previous = dict(_SERVER_TRAFFIC_SAMPLE)
-        _SERVER_TRAFFIC_SAMPLE.update({"ts": now, "up": sent, "down": received})
+        _SERVER_TRAFFIC_SAMPLE.update({"ts": now, "up": sent, "down": received, "panel": panel})
     elapsed = now - float(previous.get("ts") or 0.0)
-    if elapsed < 0.5 or not previous.get("ts"):
-        return 0.0, 0.0
+    if (elapsed < 0.5 or previous.get("panel") != panel or
+            sent < previous["up"] or received < previous["down"]):
+        return 0.0, 0.0, False
     return (
-        round(max(0.0, sent - _int(previous.get("up"))) / elapsed, 2),
-        round(max(0.0, received - _int(previous.get("down"))) / elapsed, 2),
+        round((sent - previous["up"]) / elapsed, 2),
+        round((received - previous["down"]) / elapsed, 2),
+        True,
     )
 
 def _traffic_counter(obj: dict[str, Any], *names: str) -> int:
@@ -1099,6 +1103,15 @@ def _copy_control_snapshot(value: dict[str, Any]) -> dict[str, Any]:
 
 def _normalize_server_status(value: Any) -> dict[str, Any]:
     raw = value if isinstance(value, dict) else {}
+    unavailable = raw.get("unavailableMetrics")
+    missing = {str(k).lower() for k in unavailable} if isinstance(unavailable, list) else set()
+
+    def provided(source: dict, keys: tuple[str, ...]) -> bool:
+        for key in keys:
+            if source.get(key) is not None:
+                return not isinstance(source[key], bool) and _finite_float(source[key], -1) >= 0
+        return False
+
     mem = raw.get("mem") if isinstance(raw.get("mem"), dict) else {}
     swap = raw.get("swap") if isinstance(raw.get("swap"), dict) else {}
     disk = raw.get("disk") if isinstance(raw.get("disk"), dict) else {}
@@ -1111,26 +1124,23 @@ def _normalize_server_status(value: Any) -> dict[str, Any]:
     xray = raw.get("xray") if isinstance(raw.get("xray"), dict) else {}
     net_up = _traffic_counter(net, "up", "sent", "tx", "netUp")
     net_down = _traffic_counter(net, "down", "recv", "received", "rx", "netDown")
+    network = False
+    net_up_speed = net_down_speed = 0.0
     if counters and netio:
-        net_up_speed = _finite_float(netio.get("up", netio.get("tx", 0)))
-        net_down_speed = _finite_float(netio.get("down", netio.get("rx", 0)))
-    elif net:
-        net_up_speed, net_down_speed = _sample_network_rate(net_up, net_down)
-    else:
-        net_up_speed = net_down_speed = 0.0
-    def provided(source: dict, keys: tuple[str, ...]) -> bool:
-        for key in keys:
-            try:
-                if source.get(key) is not None and math.isfinite(float(source[key])):
-                    return True
-            except (TypeError, ValueError, OverflowError):
-                continue
-        return False
+        if ("netio" not in missing and provided(netio, ("up", "tx"))
+                and provided(netio, ("down", "rx"))):
+            net_up_speed = _finite_float(netio.get("up", netio.get("tx")))
+            net_down_speed = _finite_float(netio.get("down", netio.get("rx")))
+            network = True
+    elif (net and ("nettraffic" if counters else "netio") not in missing
+          and provided(net, ("up", "sent", "tx", "netUp"))
+          and provided(net, ("down", "recv", "received", "rx", "netDown"))):
+        net_up_speed, net_down_speed, network = _sample_network_rate(net_up, net_down)
     return {
         "_available": {
-            "cpu": provided(raw, ("cpu",)),
-            "tcp_count": provided(raw, ("tcpCount",)),
-            "network": bool(netio or counters),
+            "cpu": "cpu" not in missing and provided(raw, ("cpu",)),
+            "tcp_count": "tcpcount" not in missing and provided(raw, ("tcpCount",)),
+            "network": network,
         },
         "cpu": _finite_float(raw.get("cpu")),
         "mem_current": _int(mem.get("current")),
@@ -1150,6 +1160,28 @@ def _normalize_server_status(value: Any) -> dict[str, Any]:
         "xray_state": str(xray.get("state") or "unknown"),
         "xray_version": str(xray.get("version") or ""),
     }
+
+
+def chart_status_sync() -> tuple[float | None, float | None, float | None]:
+    """3x-ui CPU and network only. Do not fetch nodes, Fail2ban or client data."""
+    missing = (None, None, None)
+    ttl = min(60, max(15, _int(getattr(config, "XUI_CONTROL_CACHE_SECONDS", 30), 30)))
+    key = _panel_key()
+    with _CONTROL_LOCK:
+        cache = _CONTROL_CACHE
+        fresh = cache.get("panel") == key and 0 <= time.time() - cache["ts"] < ttl
+        status = cache["status"] if fresh else None
+    if status is None:
+        result = request_json_sync("GET", "panel/api/server/status", timeout=3)
+        if key != _panel_key():
+            return missing
+        status = _normalize_server_status(result.get("obj"))
+    available = status.get("_available", {})
+    return (
+        status.get("cpu") if available.get("cpu") else None,
+        status.get("net_down_speed") if available.get("network") else None,
+        status.get("net_up_speed") if available.get("network") else None,
+    )
 
 
 def _normalize_node_summaries(value: Any) -> list[dict[str, Any]]:
@@ -1293,6 +1325,36 @@ def mark_panel_change(connection: Any) -> None:
     )
 
 
+def _online_users(timeout=None) -> set[str]:
+    path = "panel/api/clients/onlines"
+    data = request_json_sync("POST", path) if timeout is None else request_json_sync("POST", path, timeout=timeout)
+    if not isinstance(data.get("obj"), list):
+        raise ValueError("Нет данных об онлайне 3x-ui")
+    users = set()
+    for item in data["obj"]:
+        name = item.get("email") if isinstance(item, dict) else item
+        if not isinstance(name, str) or not name.strip():
+            raise ValueError("Некорректный ответ об онлайне 3x-ui")
+        users.add(name.strip().lower())
+    return users
+
+
+def online_count_sync() -> int | None:
+    """Reuse a fresh snapshot or fetch only the online list, never a full sync."""
+    ttl = min(60, max(5, _int(getattr(config, "XUI_CACHE_SECONDS", 15), 15)))
+    with _CACHE_LOCK:
+        cache = _panel_cache_locked()
+        if not cache.get("stale") and 0 <= time.time() - cache.get("ts", 0) < ttl:
+            return len(cache["online"]) if cache.get("online_available") else None
+    try:
+        count = len(_online_users(timeout=3))
+    except Exception as error:
+        logger.debug("3x-ui online count unavailable (%s)", type(error).__name__)
+        return None
+    with _CACHE_LOCK:
+        return count if cache is _panel_cache_locked() else None
+
+
 def fetch_snapshot_sync(force: bool = False, *, sync_target: str | None = None) -> dict[str, Any]:
     """Fetch and cache current clients, traffic, online status and last-seen data."""
     ttl = max(5, _int(getattr(config, "XUI_CACHE_SECONDS", 15), 15))
@@ -1413,14 +1475,10 @@ def fetch_snapshot_sync(force: bool = False, *, sync_target: str | None = None) 
                 last_online = _last_online_map(last_data.get("obj"))
             except Exception as error:
                 logger.debug("3x-ui lastOnline unavailable: %s", error)
+            online_available = False
             try:
-                online_data = request_json_sync("POST", "panel/api/clients/onlines")
-                if isinstance(online_data.get("obj"), list):
-                    online = {
-                        str(item.get("email") if isinstance(item, dict) else item).strip().lower()
-                        for item in online_data["obj"]
-                        if item
-                    }
+                online = _online_users()
+                online_available = True
             except Exception as error:
                 logger.debug("3x-ui onlines unavailable: %s", error)
     
@@ -1444,6 +1502,7 @@ def fetch_snapshot_sync(force: bool = False, *, sync_target: str | None = None) 
                     if int(item.get("tg_id") or 0) > 0
                 },
                 "online": online,
+                "online_available": online_available,
                 "traffic_summary": traffic_summary,
                 "server_traffic_summary": server_traffic_summary,
                 "duplicate_records": duplicate_records,

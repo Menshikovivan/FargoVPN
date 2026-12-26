@@ -69,7 +69,7 @@
  #fv-net .fv-linked{padding:0 12px}
 }
 @media(max-width:550px){
- #fv-net .net-line{grid-template-columns:1.04fr .56fr 1.08fr 1.08fr 13px;gap:6px!important}
+ #fv-net .net-line{grid-template-columns:minmax(92px,1.04fr) .56fr 1.08fr 1.08fr 13px;gap:6px!important}
  #fv-net .net-route .net-line{font-size:13px!important}
  #fv-net .net-speed b{font-size:13px!important;min-width:22px}
  #fv-net .net-more{grid-template-columns:repeat(2,minmax(0,1fr))}
@@ -80,7 +80,7 @@
 }
 @media(max-width:370px){
  #fv-net .net-flag{display:none}
- #fv-net .net-line{grid-template-columns:.82fr .52fr 1.05fr 1.05fr 12px;gap:4px!important}
+ #fv-net .net-line{grid-template-columns:minmax(70px,.82fr) .52fr 1.05fr 1.05fr 12px;gap:4px!important}
  #fv-net .net-speed{gap:4px!important}
  #fv-net .fv-linked{padding:0 8px}
  #fv-net .net-tabs .net-tab{font-size:12px!important}

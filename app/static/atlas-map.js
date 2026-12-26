@@ -2,15 +2,17 @@
 // (public domain, ne_110m_admin_0_countries). No coordinates are sent anywhere.
 (() => {
   'use strict';
-  const cities = [
-    {key:'lv',name:'Рига',country:'Латвия'},
-    {key:'by',name:'Минск',country:'Беларусь'},
-    {key:'de',name:'Берлин',country:'Германия'}
+  const exits = [
+    {key:'lv',alias:'Рига',country:'Латвия'},
+    {key:'by',alias:'Минск',country:'Беларусь'},
+    {key:'de',alias:'Берлин',country:'Германия'}
   ];
+  const clean = value => typeof value === 'string' ? value.trim() : '';
   let last, selected = null, root;
   const fmt = new Intl.NumberFormat('ru-RU', {maximumFractionDigits:1});
   function identify(n) {
-    return cities.findIndex(c => n.key ? n.key === c.key : (n.label === c.name || n.label === c.country));
+    const label=clean(n.label);
+    return exits.findIndex(c => n.key ? n.key === c.key : (label === c.alias || label === c.country));
   }
   function select(index) {
     const links = root.querySelectorAll('[data-fva-pick]');
@@ -20,7 +22,7 @@
     root.querySelectorAll('[data-fva-line],[data-fva-city]').forEach(n=>{
       n.classList.toggle('fva-on',Number(n.dataset.fvaLine??n.dataset.fvaCity)===index);
     });
-    const text='Москва → '+cities[index].name+' · '+cities[index].country;
+    const text='Москва → '+links[index].querySelector('span').textContent;
     const out=root.querySelector('output');
     if(out.textContent!==text) out.textContent=text;
   }
@@ -29,7 +31,7 @@
     if (!root) return;
     const valid = last?.ok === true && ['ok','warming','unavailable'].includes(last.state);
     const nodes = valid && Array.isArray(last.nodes) ? last.nodes.filter(n=>n&&typeof n==='object') : [];
-    const matches = cities.map((c,i) => nodes.filter(n=>identify(n)===i));
+    const matches = exits.map((c,i) => nodes.filter(n=>identify(n)===i));
     const links=root.querySelectorAll('[data-fva-pick]');
     let count=0;
     links.forEach((b,i)=>{
@@ -39,7 +41,9 @@
       root.querySelector('[data-fva-line="'+i+'"]').toggleAttribute('hidden',!present);
       if(!present)return;
       count++;
-      const rtt=matches[i][0].rtt_ms;
+      const {rtt_ms:rtt,label}=matches[i][0], {key,alias,country}=exits[i];
+      const name=clean(label);
+      b.querySelector('span').textContent=(!name || name===alias || name===key) ? country : name;
       b.querySelector('small').textContent=last.state!=='unavailable' && Number.isFinite(rtt) && rtt>=0
         ? fmt.format(rtt)+' мс' : 'Нет RTT';
     });
@@ -68,18 +72,18 @@
 <circle cx="419" cy="177" r="22" fill="currentColor" opacity=".15"/>
 <circle cx="419" cy="177" r="14" fill="none" stroke="currentColor" opacity=".65" stroke-width="2"/>
 <circle cx="419" cy="177" r="7" stroke="#122d42" stroke-width="2" fill="currentColor"/>
-<rect x="306" y="89" width="146" height="48" rx="11" fill="#0b1828" stroke="currentColor" stroke-opacity=".55"/>
-<text x="379" y="113" text-anchor="middle" dominant-baseline="central" fill="currentColor" font-weight="600">Рига</text></g><g data-fva-city="1">
+<rect x="301" y="89" width="156" height="48" rx="11" fill="#0b1828" stroke="currentColor" stroke-opacity=".55"/>
+<text x="379" y="113" text-anchor="middle" dominant-baseline="central" fill="currentColor" font-weight="600">${exits[0].country}</text></g><g data-fva-city="1">
 <circle cx="478" cy="249" r="22" fill="currentColor" opacity=".15"/>
 <circle cx="478" cy="249" r="14" fill="none" stroke="currentColor" opacity=".65" stroke-width="2"/>
 <circle cx="478" cy="249" r="7" stroke="#122d42" stroke-width="2" fill="currentColor"/>
-<rect x="450" y="291" width="146" height="48" rx="11" fill="#0b1828" stroke="currentColor" stroke-opacity=".55"/>
-<text x="523" y="315" text-anchor="middle" dominant-baseline="central" fill="currentColor" font-weight="600">Минск</text></g><g data-fva-city="2">
+<rect x="431" y="291" width="184" height="48" rx="11" fill="#0b1828" stroke="currentColor" stroke-opacity=".55"/>
+<text x="523" y="315" text-anchor="middle" dominant-baseline="central" fill="currentColor" font-weight="600">${exits[1].country}</text></g><g data-fva-city="2">
 <circle cx="238" cy="288" r="22" fill="currentColor" opacity=".15"/>
 <circle cx="238" cy="288" r="14" fill="none" stroke="currentColor" opacity=".65" stroke-width="2"/>
 <circle cx="238" cy="288" r="7" stroke="#122d42" stroke-width="2" fill="currentColor"/>
-<rect x="131" y="324" width="146" height="48" rx="11" fill="#0b1828" stroke="currentColor" stroke-opacity=".55"/>
-<text x="204" y="348" text-anchor="middle" dominant-baseline="central" fill="currentColor" font-weight="600">Берлин</text></g><g class="fva-home">
+<rect x="110" y="324" width="188" height="48" rx="11" fill="#0b1828" stroke="currentColor" stroke-opacity=".55"/>
+<text x="204" y="348" text-anchor="middle" dominant-baseline="central" fill="currentColor" font-weight="600">${exits[2].country}</text></g><g class="fva-home">
 <circle cx="650" cy="197" r="22" fill="currentColor" opacity=".15"/>
 <circle cx="650" cy="197" r="14" fill="none" stroke="currentColor" opacity=".65" stroke-width="2"/>
 <circle cx="650" cy="197" r="7" stroke="#122d42" stroke-width="2" fill="currentColor"/>
@@ -90,12 +94,12 @@
       <div class="fva-options" role="group" aria-label="Выбрать выходной узел"></div>
       <small>Задержка TCP от Москвы. Схема по странам на карте Natural Earth.</small></div>
       </div><p class="fva-note"></p>`;
-    cities.forEach((c,i)=>{
+    exits.forEach((c,i)=>{
       const b=document.createElement('button');
       b.type='button';
       b.dataset.fvaPick=String(i);
       const span=document.createElement('span');
-      span.textContent=c.name;
+      span.textContent=c.country;
       b.append(span,document.createElement('small'));
       root.querySelector('.fva-options').append(b);
     });

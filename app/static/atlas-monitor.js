@@ -35,6 +35,12 @@
     for (const [code, names] of countries) if (names.includes(label)) return code;
     return label ? 'label:' + label : '';
   }
+  function displayName(key, {tcp, speed, load}) {
+    const names = countries.get(key);
+    const label = clean(tcp?.label) || clean(speed?.label) || clean(load?.label);
+    if (names && (!label || names.includes(label) || label === key)) return names[0];
+    return label || clean(load?.key) || clean(speed?.key) || clean(tcp?.key) || 'Без названия';
+  }
 
   // Events may arrive before the deferred scripts have all completed.
   const pending = new Map(), listeners = new Map();
@@ -126,13 +132,7 @@
   function resources(pane, subtitle) {
     const box = el('section','fv-health'), head = el('div','fv-health-head');
     const rows = new Map();
-    const now = Date.now(), seedNode = get('atlas-history-seed');
-    const seedGap = Math.max(20,Number(seedNode?.dataset.interval) * 2 || 120)*1000;
-    let seed = [];
-    try {
-      seed = array(JSON.parse(seedNode?.textContent || '[]'))
-        .filter(p=>stamp(p.ts) && p.ts*1000 <= now && p.ts*1000 >= now-3600000).slice(-360);
-    } catch { /* Older panels may have no seed. Live sampling still works. */ }
+    const {seed = [], seedGap = 120000, serverTime = Date.now} = pending.get('server-series') || {};
     head.append(el('h2','','Москва'),el('span','',seed.length ? 'За последний час' : 'С открытия · до 1 часа'));
     box.append(head);
     pane.append(box);
@@ -143,13 +143,20 @@
       node.append(wave);
       box.append(node);
       const network = key.startsWith('net_');
-      const points = ['online','swap'].includes(key) ? [] : seed.map(p=>{
+      const points = seed.map(p=>{
         const rate = p[key+'_bps'];
-        return {t:p.ts*1000, v:network ? (valid(rate) ? rate/1048576 : null) : percent(p[key]), gap:seedGap};
+        const v = network ? (valid(rate) ? rate/1048576 : null) : key === 'online' ? count(p[key]) : percent(p[key]);
+        return {t:p.ts*1000, v, gap:seedGap};
       });
-      if (points.length) spark(wave,points,seedGap,label,network ? ' МБ/с' : '%');
+      if (points.length) spark(wave,points,seedGap,label,network ? ' МБ/с' : key === 'online' ? '' : '%');
       let first = true;
       rows.set(key, (v,unit,now) => {
+        const last = points.at(-1);
+        if (last && last.t > now) return;
+        if (last?.t === now) {
+          if (v == null) return;
+          points.pop();
+        }
         points.push({v,t:now,gap:first ? seedGap : 20000});
         first = false;
         while (points.length > 361 || points[0].t < now-3600000) points.shift();
@@ -178,10 +185,10 @@
     listen('online',data => {
       const v = data?.stale || data?.ok === false ? null : count(data?.count);
       get('mon-online').textContent = number(v);
-      rows.get('online')(v,'',Date.now());
+      rows.get('online')(v,'',serverTime());
     });
     listen('metrics',data => {
-      const d = data?.ok === false ? null : data, now = Date.now();
+      const d = data?.ok === false ? null : data, now = serverTime();
       for (const [key] of stats.slice(0,4)) {
         const v = percent(d?.[key]);
         if (v == null) get('mon-'+key).textContent = '—';
@@ -249,8 +256,7 @@
     function renderRow(key, entry, report) {
       const {tcp:a = {}, speed:s = {}, load:n = {}} = entry;
       const back = a.reverse || {}, names = countries.get(key);
-      const label = clean(a.label) || clean(s.label) || clean(n.label) || clean(n.key) || clean(s.key) || clean(a.key);
-      const name = names?.[1] || label || 'Без названия';
+      const name = displayName(key,entry);
       const validForward = report.state === 'ok' && valid(report.interval_s) && report.interval_s > 0 && valid(a.connections);
       const validReturn = valid(back.interval_s) && back.interval_s > 0;
       const live = n.status === 'online';
@@ -295,7 +301,7 @@
       const both = (v,w,unit='') => v===w ? number(v,unit) : number(v,unit)+' / '+number(w,unit);
       const matches = (node,comparable) => comparable ? count(node.sampled) : null;
       const left = matches(a,validForward), right = matches(back,validReturn);
-      specs.append(el('h3','',(names?.[0] || name)+' · Москва / выход'));
+      specs.append(el('h3','',name+' · Москва / выход'));
       item('Канал',number(capacity,' %'),'net-mobile');
       item('TCP из Москвы',conns.textContent,'net-mobile');
       if (back.connections !== a.connections) item('TCP на выходе',number(count(back.connections)));
@@ -356,7 +362,7 @@
       notice.textContent = alerts.filter(Boolean).join(' ');
       const chosen = load.recommendation, target = grouped.get(chosen?.key)?.load;
       const recommended = target?.eligible === true && target.status === 'online';
-      advice.textContent = recommended ? 'Рекомендуем · '+(countries.get(chosen.key)?.[1] || clean(target.label) || chosen.key) : '';
+      advice.textContent = recommended ? 'Рекомендуем · '+displayName(chosen.key,grouped.get(chosen.key)) : '';
       const comments = [
         recommended ? clean(chosen.reason) : 'Уверенной рекомендации пока нет.',
         clean(load.note), 'Стабильность — доля успешных проверок за последние 30 минут.',
@@ -403,7 +409,7 @@
     tools.setAttribute('role','group');
     tools.setAttribute('aria-label','Показатель в реальном времени');
     chart.append(tools);
-    const hints = [], ready = new Map();
+    const hints = [], period = el('span','','Шаг 10 с');
     function select(index) {
       plots.forEach((plot,i)=>{
         plot.hidden = i!==index;
@@ -429,15 +435,16 @@
       }
       chart.append(plot);
     });
-    function updatePlot(key,ok) {
-      ready.set(key,ok ? (ready.get(key)||0)+1 : 0);
-      const i = key === 'speed' ? 1 : 0;
-      const samples = i ? ready.get(key) : Math.max(ready.get('cpu')||0,ready.get('panel')||0);
+    function updatePlot(i,samples) {
       hints[i].textContent = samples ? 'Собираем данные…' : 'Нет данных';
       hints[i].hidden = samples >= 2;
       plots[i].querySelector('.chart').hidden = samples < 2;
     }
-    listen('metrics',data=>updatePlot('cpu',data?.ok !== false && valid(percent(data?.cpu))));
+    listen('plots',({cpu,speed,stored})=>{
+      period.textContent = stored ? 'За час · обновление 10 с' : 'Шаг 10 с';
+      updatePlot(0,cpu);
+      updatePlot(1,speed);
+    });
     listen('telemetry',data=>{
       const s = data?.status || {}, available = s._available || {};
       const nodes = array(data?.nodes);
@@ -445,11 +452,8 @@
       const running = ok && s.xray_state === 'running';
       const protectedHost = (data?.fail2ban?.status || data?.fail2ban?.state) === 'active';
       const network = ok && available.network !== false && valid(s.net_down_speed) && valid(s.net_up_speed);
-      updatePlot('panel',ok && available.cpu !== false && valid(percent(s.cpu)));
-      updatePlot('speed',network);
       if (!network) {
         speed.textContent = '—';
-        get('mon-speed-scale').textContent = '';
       }
       if (!ok || available.tcp_count === false || count(s.tcp_count) == null) tcp.textContent = '—';
       if (!ok) build.textContent = '—';
@@ -474,7 +478,7 @@
         }
       });
     });
-    tools.append(el('span','','Шаг 10 с'));
+    tools.append(period);
     select(0);
     const more = el('section','sys-more monitoring-grid');
     const nodeTable = get('mon-xui-nodes-card');

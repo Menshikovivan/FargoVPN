@@ -54,7 +54,8 @@
     for (const key of ['cpu', 'ram', 'disk', 'net_down_bps', 'net_up_bps']) {
       const n = source[key];
       const max = key.startsWith('net_') ? Number.MAX_SAFE_INTEGER : 100;
-      item[key] = Number.isFinite(n) && n >= 0 && n <= max ? n : null;
+      item[key] = Number.isFinite(n) && n >= 0 && n <= max ? n :
+        (last?.ts === ts && !last.live ? last[key] : null);
     }
     points.push(item);
     interrupted = false;
@@ -62,7 +63,8 @@
   }
   try {
     const history = JSON.parse(seed?.textContent || '[]');
-    const now = Date.now() / 1000;
+    // Both the seed and subsequent samples use the server clock.
+    const now = Number(seed?.dataset.now) || Date.now() / 1000;
     if (Array.isArray(history)) {
       for (const row of history) {
         if (row?.ts >= now - 3600 && row.ts <= now) collect(row, row.ts, false);

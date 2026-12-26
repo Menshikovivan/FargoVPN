@@ -61,7 +61,7 @@ import message_journal
 import push_service
 from services import panel_notifications, panel_server_alerts, holiday_panel
 from services import panel_messages, panel_settings_fields, panel_settings_view
-from services.panel_metrics import recent_metrics
+from services.panel_metrics import history_collector, recent_metrics, store_interval
 from services import panel_reactions
 from services.panel_settings_fields import form_float as _form_float, form_int as _form_int, http_url as _http_url
 import restore_manager
@@ -104,6 +104,8 @@ from services.xui_api import (
     delete_client_sync,
     fetch_and_sync,
     fetch_snapshot_sync,
+    online_count_sync,
+    chart_status_sync,
     fetch_client_extra_sync,
     get_client_record_sync,
     update_client_sync,
@@ -326,7 +328,8 @@ if not PYTHON.is_file():
 @asynccontextmanager
 async def _panel_lifespan(application: FastAPI):
     await run_in_threadpool(migrate_database)
-    yield
+    with history_collector(database, config, online_count_sync, chart_status_sync):
+        yield
 
 
 app = FastAPI(title=f"{config.SERVICE_NAME} Control Panel", docs_url=None, redoc_url=None,
@@ -348,7 +351,6 @@ NET_CACHE = {
     "in": psutil.net_io_counters().bytes_recv,
     "out": psutil.net_io_counters().bytes_sent,
 }
-METRICS_LAST_WRITE = 0.0
 CHAT_MEDIA_CACHE_DIR = Path(
     getattr(config, "CHAT_MEDIA_CACHE_DIR", "/var/cache/vpn-service/chat-media")
 ).expanduser()
@@ -1752,8 +1754,8 @@ def page(request: Request, title: str, body: str, active: str = "", scripts: str
             series = []
         # The series is restricted to fixed keys and finite numeric values or null.
         seed = json.dumps(series, separators=(",", ":"), allow_nan=False)
-        interval = max(10, int(getattr(config, "METRICS_STORE_INTERVAL_SECONDS", 60)))
-        scripts = f'<script type="application/json" id="atlas-history-seed" data-interval="{interval}">{seed}</script>' + scripts
+        interval = store_interval(config)
+        scripts = f'<script type="application/json" id="atlas-history-seed" data-interval="{interval}" data-now="{int(time.time())}">{seed}</script>' + scripts
     # Mobile navigation is handled by panel.js; no inline fallback is injected.
     mobile_nav_fallback = ""
     if active:
@@ -2664,23 +2666,11 @@ def metrics_api(request: Request):
     cpu = psutil.cpu_percent()
     ram = psutil.virtual_memory().percent
     disk = psutil.disk_usage("/").percent
-    global METRICS_LAST_WRITE
-    store_interval = max(10, int(getattr(config, "METRICS_STORE_INTERVAL_SECONDS", 60)))
-    if now - METRICS_LAST_WRITE >= store_interval:
-        try:
-            with database() as connection:
-                connection.execute(
-                    "INSERT INTO metrics(cpu,ram,disk,net_in,net_out) VALUES(?,?,?,?,?)",
-                    (cpu, ram, disk, int(down), int(up)),
-                )
-                connection.execute(
-                    "DELETE FROM metrics WHERE id NOT IN (SELECT id FROM metrics ORDER BY id DESC LIMIT 5000)"
-                )
-            METRICS_LAST_WRITE = now
-        except Exception:
-            pass
     vm = psutil.virtual_memory()
-    swap = psutil.swap_memory()
+    try:
+        swap = psutil.swap_memory()
+    except (OSError, RuntimeError):
+        swap = None
     disk_info = psutil.disk_usage("/")
     try:
         load = list(psutil.getloadavg() if hasattr(psutil, "getloadavg") else os.getloadavg())
@@ -2693,9 +2683,9 @@ def metrics_api(request: Request):
         "ram_total": vm.total,
         "disk": disk,
         "disk_free": disk_info.free,
-        "swap": swap.percent,
-        "swap_used": swap.used,
-        "swap_total": swap.total,
+        "swap": swap.percent if swap is not None else None,
+        "swap_used": swap.used if swap is not None else None,
+        "swap_total": swap.total if swap is not None else None,
         "load1": load[0],
         "load5": load[1],
         "load15": load[2],
@@ -2721,7 +2711,7 @@ def online_metrics_api(request: Request):
         online = snapshot.get("online") if isinstance(snapshot, dict) else set()
         online_count = len(online) if isinstance(online, (set, list, tuple)) else 0
         online_count = max(0, int(online_count))
-        stale = bool(snapshot.get("stale") or snapshot.get("error"))
+        stale = bool(snapshot.get("stale") or snapshot.get("error") or not snapshot.get("online_available", True))
         ONLINE_METRICS_CACHE = {
             "ts": now, "count": online_count, "stale": stale,
             "error": "Нет свежих данных 3x-ui" if stale else "",
@@ -5835,7 +5825,12 @@ def monitoring_cascades(request: Request):
 def monitoring(request: Request):
     require_auth(request)
     vm = psutil.virtual_memory()
-    swap = psutil.swap_memory()
+    try:
+        swap = psutil.swap_memory()
+    except (OSError, RuntimeError):
+        swap = None
+    swap_label = f"{swap.percent:.0f}%" if swap is not None else "—"
+    swap_hint = f"{fmt_bytes(swap.used)} из {fmt_bytes(swap.total)}" if swap is not None else "—"
     disk = psutil.disk_usage("/")
     boot = panel_from_timestamp(psutil.boot_time())
     load = psutil.getloadavg() if hasattr(psutil, "getloadavg") else os.getloadavg()
@@ -5866,7 +5861,7 @@ def monitoring(request: Request):
         processes.append(
             f'<tr><td>{process.info["pid"]}</td><td>{html.escape(process.info["name"] or "")}</td><td>{process.info.get("cpu_percent",0):.1f}%</td><td>{process.info.get("memory_percent",0):.1f}%</td></tr>'
         )
-    body = f'''<header><div><h1>Мониторинг сервера</h1><div class="subtitle">CPU, RAM, Swap, диск и сеть · обновление страницы каждые 10 секунд, кэш 3x-ui — 30 секунд</div></div></header><div class="grid monitoring-grid"><div class="card metric"><div class="label">CPU</div><div id="mon-cpu" class="value">{psutil.cpu_percent():.0f}%</div><div id="mon-load" class="hint">Load: {load[0]:.2f} / {load[1]:.2f} / {load[2]:.2f}</div></div><div class="card metric"><div class="label">RAM</div><div id="mon-ram" class="value">{vm.percent:.0f}%</div><div id="mon-ram-hint" class="hint">{fmt_bytes(vm.used)} из {fmt_bytes(vm.total)}</div></div><div class="card metric"><div class="label">Swap</div><div id="mon-swap" class="value">{swap.percent:.0f}%</div><div id="mon-swap-hint" class="hint">{fmt_bytes(swap.used)} из {fmt_bytes(swap.total)}</div></div><div class="card metric"><div class="label">Диск</div><div id="mon-disk" class="value">{disk.percent:.0f}%</div><div id="mon-disk-hint" class="hint">Свободно {fmt_bytes(disk.free)}</div></div><div class="card metric"><div class="label">Пользователи онлайн</div><div id="mon-online" class="value">—</div><div class="hint">Непосредственно из 3x-ui</div></div><div class="card side"><h2>Сетевые счётчики</h2><p style="font-size:25px">↓ <span id="mon-bytes-in">{fmt_bytes(net.bytes_recv)}</span></p><p style="font-size:25px">↑ <span id="mon-bytes-out">{fmt_bytes(net.bytes_sent)}</span></p><p class="subtitle">Uptime с <span id="mon-boot">{boot.strftime('%d.%m.%Y %H:%M')}</span></p></div><section class="card full" id="mon-cascades" aria-labelledby="cascade-title">
+    body = f'''<header><div><h1>Мониторинг сервера</h1><div class="subtitle">CPU, RAM, Swap, диск и сеть · обновление страницы каждые 10 секунд, кэш 3x-ui — 30 секунд</div></div></header><div class="grid monitoring-grid"><div class="card metric"><div class="label">CPU</div><div id="mon-cpu" class="value">{psutil.cpu_percent():.0f}%</div><div id="mon-load" class="hint">Load: {load[0]:.2f} / {load[1]:.2f} / {load[2]:.2f}</div></div><div class="card metric"><div class="label">RAM</div><div id="mon-ram" class="value">{vm.percent:.0f}%</div><div id="mon-ram-hint" class="hint">{fmt_bytes(vm.used)} из {fmt_bytes(vm.total)}</div></div><div class="card metric"><div class="label">Swap</div><div id="mon-swap" class="value">{swap_label}</div><div id="mon-swap-hint" class="hint">{swap_hint}</div></div><div class="card metric"><div class="label">Диск</div><div id="mon-disk" class="value">{disk.percent:.0f}%</div><div id="mon-disk-hint" class="hint">Свободно {fmt_bytes(disk.free)}</div></div><div class="card metric"><div class="label">Пользователи онлайн</div><div id="mon-online" class="value">—</div><div class="hint">Непосредственно из 3x-ui</div></div><div class="card side"><h2>Сетевые счётчики</h2><p style="font-size:25px">↓ <span id="mon-bytes-in">{fmt_bytes(net.bytes_recv)}</span></p><p style="font-size:25px">↑ <span id="mon-bytes-out">{fmt_bytes(net.bytes_sent)}</span></p><p class="subtitle">Uptime с <span id="mon-boot">{boot.strftime('%d.%m.%Y %H:%M')}</span></p></div><section class="card full" id="mon-cascades" aria-labelledby="cascade-title">
   <div class="cascade-head">
     <h2 id="cascade-title">Каскады</h2>
     <span class="badge" id="cascade-status" role="status">Получаем данные…</span>

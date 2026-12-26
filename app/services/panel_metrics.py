@@ -1,8 +1,22 @@
-"""Bounded read of previously collected server metrics for the first paint."""
+"""One background sampler per panel service. Browsers only read the history."""
+import logging
 import math
+import threading
+import time
+from contextlib import contextmanager
 from datetime import datetime, timezone
 
-_FIELDS = ('cpu', 'ram', 'disk', 'net_down_bps', 'net_up_bps')
+import psutil
+
+LOGGER = logging.getLogger(__name__)
+_FIELDS = {"cpu": "cpu", "ram": "ram", "disk": "disk", "net_down_bps": "net_in",
+           "net_up_bps": "net_out", "swap": "swap", "online": "online",
+           "xui_cpu": "xui_cpu", "xui_net_down_bps": "xui_net_down_bps",
+           "xui_net_up_bps": "xui_net_up_bps"}
+
+
+def store_interval(config):
+    return max(10, min(3600, int(getattr(config, "METRICS_STORE_INTERVAL_SECONDS", 60))))
 
 
 def _number(value, percent=False):
@@ -16,13 +30,17 @@ def _number(value, percent=False):
 def recent_metrics(connection, now):
     # At most one stored point every 10 seconds. Use the existing primary key,
     # then compare parsed timestamps instead of ordering textual timezone offsets.
-    rows = connection.execute(
-        'SELECT created_at,cpu,ram,disk,net_in,net_out FROM metrics ORDER BY id DESC LIMIT 361'
-    ).fetchall()
+    # Older restored rows lack swap/online. Export only the numeric allowlist.
+    cursor = connection.execute("SELECT * FROM metrics ORDER BY id DESC LIMIT 361")
+    rows = cursor.fetchall()
+    if not rows:
+        return []
+    names = rows[0].keys() if hasattr(rows[0], "keys") else [col[0] for col in cursor.description]
+    columns = {key: i for i, key in enumerate(names)}
     points = {}
     for row in rows:
         try:
-            stamp = datetime.fromisoformat(str(row[0]))
+            stamp = datetime.fromisoformat(str(row[columns["created_at"]]))
             if stamp.tzinfo is None:
                 stamp = stamp.replace(tzinfo=timezone.utc)
             ts = int(stamp.timestamp())
@@ -30,6 +48,90 @@ def recent_metrics(connection, now):
             continue
         if ts in points or not now - 3600 <= ts <= now:
             continue
-        points[ts] = {'ts': ts, **{field: _number(row[i + 1], i < 3)
-                                  for i, field in enumerate(_FIELDS)}}
+        point = {"ts": ts}
+        for field, column in _FIELDS.items():
+            if column not in columns:
+                continue
+            value = row[columns[column]]
+            if field == "online" and type(value) is not int:
+                value = None
+            point[field] = _number(value, field in ("cpu", "ram", "disk", "swap", "xui_cpu"))
+        points[ts] = point
     return [points[key] for key in sorted(points)]
+
+
+def _save(connection, stamp, cpu, ram, disk, incoming, outgoing, swap, online, xui=(None, None, None)):
+    row = connection.execute(
+        "INSERT INTO metrics(created_at,cpu,ram,disk,net_in,net_out,swap,online,"
+        "xui_cpu,xui_net_down_bps,xui_net_up_bps) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+        (datetime.fromtimestamp(stamp, timezone.utc).isoformat(),
+         cpu, ram, disk, incoming, outgoing, swap, online, *xui),
+    )
+    # Keep the existing 5000-row target. Prune in batches, not on every tick.
+    if row.lastrowid % 60 == 0:
+        connection.execute(
+            "DELETE FROM metrics WHERE id < (SELECT id FROM metrics ORDER BY id DESC LIMIT 1 OFFSET 4999)"
+        )
+
+
+def _rates(before, after, elapsed):
+    if before is None or after is None:
+        return None, None
+
+    def rate(a, b):
+        return int((b - a) / elapsed) if elapsed > 0 and b >= a else None
+    return rate(before.bytes_recv, after.bytes_recv), rate(before.bytes_sent, after.bytes_sent)
+
+
+def _sensor(name, read, missing=None):
+    """Keep independent readings when one OS counter or 3x-ui is unavailable."""
+    try:
+        return read()
+    except Exception as error:
+        LOGGER.debug("Metric %s unavailable (%s)", name, type(error).__name__)
+        return missing
+
+
+def _collect(stop, database, config, online_count, panel_status):
+    # psutil keeps its CPU baseline per thread. Keep it and the network baseline
+    # independent of short browser polling intervals and concurrent viewers.
+    previous = None
+    while not stop.is_set():
+        started = time.monotonic()
+        interval = store_interval(config)
+        try:
+            cpu = _sensor("cpu", psutil.cpu_percent)
+            net = _sensor("network", psutil.net_io_counters)
+            baseline, previous = previous, (started, net)
+            if baseline is not None:
+                stamp = int(time.time())
+                down, up = _sensor("rates", lambda: _rates(baseline[1], net, started - baseline[0]),
+                                   (None, None))
+                ram = _sensor("ram", lambda: psutil.virtual_memory().percent)
+                disk = _sensor("disk", lambda: psutil.disk_usage("/").percent)
+                swap = _sensor("swap", lambda: psutil.swap_memory().percent)
+                online = _sensor("online", online_count)
+                if stop.is_set():
+                    return
+                xui = _sensor("xui", panel_status, (None, None, None))
+                # Never hold a PostgreSQL connection while waiting for 3x-ui.
+                if not stop.is_set():
+                    with database() as connection:
+                        _save(connection, stamp, cpu, ram, disk, down, up, swap, online, xui)
+        except Exception as error:
+            LOGGER.warning("Server metrics sample unavailable (%s)", type(error).__name__)
+        stop.wait(max(1, interval - (time.monotonic() - started)))
+
+
+@contextmanager
+def history_collector(database, config, online_count, panel_status):
+    # panel_runtime starts exactly one Uvicorn worker.
+    stop = threading.Event()
+    worker = threading.Thread(target=_collect, args=(stop, database, config, online_count, panel_status),
+                              name="panel-metrics", daemon=True)
+    worker.start()
+    try:
+        yield
+    finally:
+        stop.set()
+        worker.join(timeout=0.25)

@@ -57,33 +57,36 @@ def exercise():
         assert not card.is_visible()
         q("#net-btn-2").tap()
         card.locator("output").wait_for()
-        assert buttons.all_inner_texts() == ["Рига\n12,4 мс", "Минск\n0 мс", "Берлин\nНет RTT"]
+        assert buttons.all_inner_texts() == ["Латвия\n12,4 мс", "Беларусь\n0 мс", "Германия\nНет RTT"]
         assert not card.locator(".fva-note").is_visible()
 
-        def selected(city):
-            assert card.locator("[aria-pressed=true]:visible span").all_text_contents() == [city]
-            assert card.locator("[data-fva-city].fva-on:visible text").all_text_contents() == [city]
+        def selected(country):
+            assert card.locator("[aria-pressed=true]:visible span").all_text_contents() == [country]
+            assert card.locator("[data-fva-city].fva-on:visible text").all_text_contents() == [country]
             line = card.locator("[data-fva-line].fva-on:visible")
             assert line.count() == 1
             assert line.get_attribute("data-fva-line") == card.locator(
                 "[aria-pressed=true]:visible").get_attribute("data-fva-pick")
-            assert card.locator("output").inner_text().startswith("Москва → "+city+" · ")
+            assert card.locator("output").inner_text() == "Москва → " + country
 
         for width in (320,390,768,1440):
             page.set_viewport_size({"width":width,"height":844})
             layout = page.evaluate(MEASURE)
             assert not any(layout.values()), (width,layout)
             assert all(button.bounding_box()["height"] >= 44 for button in buttons.all())
-            for i,city in enumerate(["Рига","Минск","Берлин"]):
+            assert card.locator("[data-fva-city] text").evaluate_all(
+                "labels => labels.every(n => n.getBBox().width <= n.previousElementSibling.getBBox().width - 10)"
+            )
+            for i,country in enumerate(["Латвия","Беларусь","Германия"]):
                 buttons.nth(i).tap()
-                selected(city)
+                selected(country)
             card.locator('[data-fva-city="1"] text').tap()
-            selected("Минск")
+            selected("Беларусь")
         page.set_viewport_size({"width":390,"height":844})
         q("#net-btn-2").press("ArrowLeft")
         assert q("#mon-history").is_visible() and not card.is_visible()
         q("#net-btn-1").press("ArrowRight")
-        selected("Минск")
+        selected("Беларусь")
         assert all(requests.count(endpoint) == 1 for endpoint in data), requests
 
         def update(nodes, state="ok"):
@@ -95,17 +98,17 @@ def exercise():
         update([dict(label="Рига", rtt_ms=10), dict(label="Беларусь", rtt_ms=43)])
         card.locator('[data-fva-pick="1"] small', has_text="43 мс").wait_for(state="attached")
         q("#net-btn-2").tap()
-        selected("Минск")
+        selected("Беларусь")
         assert buttons.count() == 2 and requests.count(path) == 2
         update([dict(key="lv", rtt_ms=-1), dict(label="<img src=x>", rtt_ms=5)])
         card.locator(".fva-note").wait_for()
-        selected("Рига")
+        selected("Латвия")
         assert buttons.count() == 1 and buttons.locator("small").inner_text() == "Нет RTT"
         assert not q("#fv-atlas-routes img, .net-route img").count()
         assert card.locator("[data-fva-city]:visible").count() == 1
         update([dict(label="Германия", rtt_ms=44)], "unavailable")
         card.locator('[data-fva-pick="2"]').wait_for()
-        selected("Берлин")
+        selected("Германия")
         assert buttons.locator("small").inner_text() == "Нет RTT"
         update([dict(label="Латвия"), dict(key="lv"), dict(label="Неизвестный")])
         card.locator(".fva-body").wait_for(state="hidden")
@@ -115,7 +118,7 @@ def exercise():
         assert not buttons.count() and requests.count(path) == 6
         update([dict(label="Германия", rtt_ms=17)])
         card.locator("output").wait_for()
-        selected("Берлин")
+        selected("Германия")
         assert buttons.locator("small").inner_text() == "17 мс"
         assert requests.count(path) == 7 and card.count() == 1
         assert not errors, errors
