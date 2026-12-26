@@ -9,9 +9,9 @@
   "DomesticDNSDomain": "https://77.88.8.8/dns-query",
   "DomesticDNSIP": "77.88.8.8",
   "Geoipurl": "https://raw.githubusercontent.com/Menshikovivan/FargoVPN/main/routing/public/geoip-7b5f2ebbe09af8e16f4de68fb9f3b3f0.dat",
-  "Geositeurl": "https://raw.githubusercontent.com/Menshikovivan/FargoVPN/main/routing/public/geosite-66970fb1982c0cd2b1cc862db81b91ef.dat",
-  "LastUpdated": "1798225246",
-  "lastUpdatedDate": "1798225246",
+  "Geositeurl": "https://raw.githubusercontent.com/Menshikovivan/FargoVPN/main/routing/public/geosite-6d96eefd0abdbf92f55178459577f9b3.dat",
+  "LastUpdated": "1798267243",
+  "lastUpdatedDate": "1798267243",
   "DnsHosts": {
     "lkfl2.nalog.ru": "213.24.64.175",
     "lknpd.nalog.ru": "213.24.64.181"
