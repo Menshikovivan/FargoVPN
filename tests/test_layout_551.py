@@ -181,6 +181,60 @@ MEASURE = r"""() => {
 }"""
 
 
+def assert_user_actions(page):
+    # The sidebar and the title take different amounts of room across viewports
+    # and fonts. Derive the available edges independently of the menu's width.
+    issues = page.locator(".page-header > .user-tools").evaluate(r"""tools => {
+        const header = tools.parentElement, title = header.firstElementChild.getBoundingClientRect();
+        const actions = tools.querySelector(':scope > .actions');
+        const problems = [], tolerance = 1; // fractional CSS pixel rounding
+        const rect = e => e.getBoundingClientRect();
+        function content(e) {
+            const r = rect(e), s = getComputedStyle(e);
+            return {left:r.left + parseFloat(s.borderLeftWidth) + parseFloat(s.paddingLeft),
+                    right:r.right - parseFloat(s.borderRightWidth) - parseFloat(s.paddingRight)};
+        }
+        function edges(name, actual, expected) {
+            for (const edge of ['left', 'right']) {
+                if (Math.abs(actual[edge] - expected[edge]) > tolerance)
+                    problems.push([name, edge, actual[edge], expected[edge]]);
+            }
+        }
+        edges('header', rect(header), content(header.closest('main')));
+        const area = content(header), box = rect(tools);
+        if (box.top < title.bottom && box.bottom > title.top)
+            area.left = title.right + (parseFloat(getComputedStyle(header).columnGap) || 0);
+        edges('tools', box, area);
+        edges('actions', rect(actions), content(tools));
+
+        const expected = new Set(['/users/expiry-snapshots', '/subscription-tools', '/broadcast',
+                                  '/users/import-identities', '/users/import-to-3xui', '/users/new']);
+        const bounds = rect(actions), seen = [];
+        for (const el of actions.querySelectorAll('a,button')) {
+            const target = el.getAttribute('href') || el.form?.getAttribute('action');
+            if (!expected.delete(target)) problems.push(['unexpected action', target]);
+            const r = rect(el);
+            const hit = document.elementFromPoint(r.left + r.width/2, r.top + r.height/2);
+            if (!el.checkVisibility({opacityProperty:true, visibilityProperty:true}) ||
+                !r.width || !r.height || !el.textContent.trim() || el.disabled || !el.contains(hit))
+                problems.push(['hidden or covered', target]);
+            if (r.left < bounds.left - tolerance || r.right > bounds.right + tolerance ||
+                r.top < bounds.top - tolerance || r.bottom > bounds.bottom + tolerance ||
+                el.scrollWidth > el.clientWidth + tolerance || el.scrollHeight > el.clientHeight + tolerance)
+                problems.push(['clipped', target]);
+            for (const [other, b] of seen) {
+                if (Math.min(r.right,b.right) - Math.max(r.left,b.left) > tolerance &&
+                    Math.min(r.bottom,b.bottom) - Math.max(r.top,b.top) > tolerance)
+                    problems.push(['overlap', target, other]);
+            }
+            seen.push([target, r]);
+        }
+        if (expected.size) problems.push(['missing actions', ...expected]);
+        return problems;
+    }""")
+    assert not issues, (page.viewport_size, issues)
+
+
 def audit(output=None):
     from playwright.sync_api import sync_playwright
     html = list(pages())
@@ -221,7 +275,7 @@ def audit(output=None):
                     assert page.locator(".mon-processes tbody tr").count() == 3
                 if name == "users":
                     page.evaluate("document.querySelector('.user-tools').open=true")
-                    assert page.locator(".user-tools .actions").bounding_box()["width"] > 0.6 * width
+                    assert_user_actions(page)
                 if name == "messages":
                     assert page.locator(".message-user-main > span").last.text_content() == "#1234567890"
                 tabs = page.locator("[data-tab]").evaluate_all("aa=>aa.map(a=>a.dataset.tab)") if name == "settings" else [""]

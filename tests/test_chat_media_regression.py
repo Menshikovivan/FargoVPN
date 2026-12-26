@@ -13,6 +13,7 @@ ROOT = Path(__file__).resolve().parents[1]
 APP = ROOT / "app"
 sys.path.insert(0, str(APP))
 
+from services import panel_reactions  # noqa: E402
 from services.telegram_events import incoming_message_event_payload  # noqa: E402
 
 
@@ -38,6 +39,7 @@ def _load_web_helpers():
         "Any": Any,
         "html": html,
         "re": re,
+        "panel_reactions": panel_reactions,
         "public_path": lambda path: "/panel" + path,
         "cabinet_service": SimpleNamespace(
             public_username=lambda tg_id, *values: next(
