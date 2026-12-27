@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 import asyncio
-from contextlib import closing
+from contextlib import closing, contextmanager
 import logging
 import math
 from pathlib import Path
@@ -307,25 +307,34 @@ class ClientWindow(client_traffic.Window):
                          setting(config, "SERVER_ALERT_CLIENT_GIB"), path)
 
 
-def _client_sample(config, window, ts):
-    # Same counters as 3x-ui ClientTrafficCounters. One primary key per traffic
-    # record, already aggregated across inbounds. No user fields and no joins.
+def alert_postgres(dsn):
+    import psycopg
+    return psycopg.connect(dsn.replace("postgresql+psycopg://", "postgresql://", 1),
+                           connect_timeout=2, options=(
+        "-c default_transaction_read_only=on -c lock_timeout=1000 -c statement_timeout=3000"
+    ))
+
+
+@contextmanager
+def traffic_db(config):
     from services import xui_api
-    query = "SELECT id, up, down FROM client_traffics"
     dsn = xui_api._xui_postgres_dsn()
     if dsn:
-        import psycopg
-        dsn = dsn.replace("postgresql+psycopg://", "postgresql://", 1)
-        with psycopg.connect(dsn, connect_timeout=2, options=(
-            "-c default_transaction_read_only=on -c lock_timeout=1000 -c statement_timeout=3000"
-        )) as conn:
-            rows = conn.execute(query).fetchall()
+        with alert_postgres(dsn) as conn:
+            yield conn
     else:
         path = Path(getattr(config, "XUI_DB_PATH", "/etc/x-ui/x-ui.db")).expanduser().resolve()
         with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=1)) as conn:
             deadline = time.monotonic() + 3
             conn.set_progress_handler(lambda: int(time.monotonic() >= deadline), 1000)
-            rows = conn.execute(query).fetchall()
+            yield conn
+
+
+def _client_sample(config, window, ts):
+    # Same counters as 3x-ui ClientTrafficCounters. One primary key per traffic
+    # record, already aggregated across inbounds. No user fields and no joins.
+    with traffic_db(config) as conn:
+        rows = conn.execute("SELECT id, up, down FROM client_traffics").fetchall()
     return window.sample(ts, rows)
 
 

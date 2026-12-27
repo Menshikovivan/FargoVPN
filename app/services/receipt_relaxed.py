@@ -302,3 +302,79 @@ def masked_fee_amount(
         scans.append(text)
         complete += 1
     return (reference[3], scans) if reference and complete == 2 else None
+
+
+# A transaction detail screen shows the account balance above a signed debit.
+# Use the two sparse scans independently. Never infer the debit from the price.
+_DEBIT = re.compile(r"[-−–—] ?(?:\d{1,3}(?: \d{3})+|\d+)(?:[.,]\d{1,2})? ?(?:р|p|₽|руб\.?|rub)")
+_BALANCE = re.compile(r"\d{1,3}(?: \d{3})*[.,]\d{2} [рp₽0-9]")
+_ACCOUNT = re.compile(r"\d{3,8}-(\d{1,6})-[рp₽] \+ \d+[.,]\d{2} ?[рp₽]")
+
+
+def debit_screen(layouts, aliases, phone, *, extract_amount, successful_status, failure, separate):
+    """Isolate a corroborated debit without changing the saved OCR fingerprint."""
+    if len(layouts) != 3 or len(phone) != 11 or not phone.startswith("7"):
+        return None
+    names = [_tokens(s) for s in aliases]
+    cleaned, amounts = [], set()
+    named = 0
+    for index, block in enumerate(layouts):
+        lines = _clean_lines(block)
+        if not lines:
+            return None
+        # A spurious € in a short status-bar icon group below the clock.
+        if (len(lines) >= 3 and re.fullmatch(r"\d{1,2}:\d{2}", lines[0])
+                and re.fullmatch(r"[а-яa-z] [а-яa-z]{1,4} €", lines[1])
+                and not re.search(r"\d", lines[2])):
+            del lines[1]
+        # A standalone toolbar icon *after* the complete phone number, at
+        # the very bottom of the pale-text scan. Do not mask monetary fields.
+        if index == 2 and "¥" in lines:
+            glyph = lines.index("¥")
+            if (glyph >= 2 and _NUMBER.fullmatch(lines[glyph - 2])
+                    and re.fullmatch(r"[^\w+−–—.,-]\d", lines[glyph - 1])
+                    and not any(re.search(r"\d", s) for s in lines[glyph + 1:])):
+                del lines[glyph]
+        joined = " ".join(lines)
+        if (_blocked(lines, successful_status, failure) or _OTHER.search(joined)
+                or re.search(r"\b(?:сумма|итого|комиссия|валюта|возврат|списано|зачислено|стоимость|аннулир\w*|отозван\w*)\b", joined)):
+            return None
+        phones = [i for i, line in enumerate(lines) if _NUMBER.fullmatch(line)]
+        if len(phones) != 1 or re.sub(r"\D", "", lines[phones[0]]) != phone:
+            return None
+        end = phones[0]
+        if not index:
+            rows = [i for i, line in enumerate(lines) if _ACCOUNT.fullmatch(line)]
+            if (len(rows) != 1 or rows[0] + 2 != end or not _matches(lines[end - 1], names)
+                    or "по операции" not in joined or "платеж" not in joined):
+                return None
+            account = lines[rows[0]]
+            del lines[rows[0]]
+        else:
+            rows = [i for i, line in enumerate(lines) if _DEBIT.fullmatch(line)]
+            if len(rows) != 1:
+                return None
+            pos = rows[0]
+            if not (0 < pos < end <= pos + 4 and _BALANCE.fullmatch(lines[pos - 1])):
+                return None
+            if end > pos + 1:
+                if not _matches(lines[pos + 1], names):
+                    return None
+                named += 1
+            amounts.add(extract_amount(lines[pos]))
+            # Adjacent account digits may be joined to the currency glyph.
+            lines[pos] = "сумма перевода " + lines[pos]
+            del lines[pos - 1]
+            for i, line in enumerate(lines[:pos - 1]):
+                if re.fullmatch(r"\d{6,9}(?:-\d[рp₽] \+| [рp₽])", line):
+                    lines[i] = ""
+        cleaned.append("\n".join(lines))
+    if not named or len(amounts) != 1 or None in amounts:
+        return None
+    if (extract_amount(cleaned[0]) is not None
+            or any(extract_amount(s) not in amounts for s in cleaned[1:])):
+        return None
+    value = next(iter(amounts))
+    if float(_ACCOUNT.fullmatch(account)[1]) != value and not separate(account, value):
+        return None
+    return cleaned

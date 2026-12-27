@@ -34,7 +34,8 @@ def payment_text_for_user(amount: int, days: int | None = None) -> str:
         f"• Номер: <code>{html.escape(str(config.PAYMENT_PHONE))}</code>\n"
         f"• Банк: <b>{html.escape(str(config.PAYMENT_BANK))}</b>\n"
         f"• Получатель: <b>{html.escape(str(config.PAYMENT_RECEIVER))}</b>\n\n"
-        "После перевода отправьте фото или скриншот чека в этот чат. Результат проверки придёт сюда."
+        "После перевода отправьте фото или скриншот чека в ответ на это сообщение. "
+        "Так я узнаю чек даже после /start или перезапуска бота. Результат проверки придёт сюда."
     )
 
 

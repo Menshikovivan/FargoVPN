@@ -171,8 +171,8 @@ def test_restart_preserves_pending_telegram_updates_for_polling(startup):
     main.dp.start_polling.assert_awaited_once_with(main.bot)
 
 
-def test_receipt_queued_during_restart_is_credited_once(case, monkeypatch):
-    """The quote survives an empty FSM. Replayed updates do not extend twice."""
+@pytest.fixture
+def dedup_db(case, monkeypatch):
     main = case.app
     case.db.executescript("""
         CREATE TABLE user_events(id, delivery_status);
@@ -186,12 +186,53 @@ def test_receipt_queued_during_restart_is_credited_once(case, monkeypatch):
           WHERE chat_id IS NOT NULL AND message_id IS NOT NULL AND update_type<>'';
     """)
     monkeypatch.setattr(main.user_events, "_SCHEMA_READY", set())
+
+
+def test_ordinary_photo_replayed_during_restart_stays_in_chat_once(case, dedup_db, monkeypatch):
+    from aiogram.types import Message
+
+    main = case.app
+    for name in ("_schedule_event_record", "_schedule_identity_refresh", "_schedule_legacy_keyboard_cleanup"):
+        monkeypatch.setattr(main, name, Mock())
+    msg = Message(
+        message_id=90, chat={"type": "private", "id": OWNER}, date=1,
+        from_user={"id": OWNER, "is_bot": False, "first_name": "QA"},
+        caption="Скриншот для поддержки",
+        photo=[{"file_id": "image", "file_unique_id": "unique", "width": 10, "height": 20}],
+    )
+    state = AsyncMock()
+    state.get_state.return_value = None
+
+    async def dispatch(event, data):
+        return await main.dp.message.trigger(event.message, state=state, raw_state=None,
+                                             event_router=main.dp, **data)
+
+    async def journal(event, data):
+        return await main.EventJournalMiddleware()(dispatch, event, data)
+
+    for update_id in (400, 400, 401):
+        event = SimpleNamespace(update_id=update_id, message=msg)
+        case.run(main.TelegramUpdateIdempotencyMiddleware()(journal, event, {"bot": main.bot}))
+    main._schedule_event_record.assert_called_once()
+    row = main._schedule_event_record.call_args.kwargs
+    assert row["event_type"] == "telegram_photo" and row["text"] == msg.caption
+    assert row["metadata"]["media"]["file_id"] == "image"
+    assert row["telegram_message_id"] == msg.message_id
+    main._schedule_panel_push.assert_called_once()
+    main.download_telegram_file.assert_not_called()
+    assert not case.grants and case.db.execute("SELECT COUNT(*) FROM payments").fetchone()[0] == 0
+
+
+def test_receipt_queued_during_restart_is_credited_once(case, dedup_db):
+    """A reply to current payment instructions survives a restart and replay."""
+    main = case.app
     msg = SimpleNamespace(
         message_id=90, chat=SimpleNamespace(type="private", id=OWNER),
         from_user=SimpleNamespace(id=OWNER, username="qa", full_name="QA"),
         answer=AsyncMock(), photo=[SimpleNamespace(file_id="image")], document=None,
     )
     case.run(main.start_purchase(msg, AsyncMock()))
+    msg.reply_to_message = SimpleNamespace(reply_markup=msg.answer.await_args.kwargs["reply_markup"])
     main.download_telegram_file.return_value = (receipt().encode(), "image/png", "test.png")
     state = AsyncMock()
     state.get_state.return_value = None

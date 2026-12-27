@@ -1770,14 +1770,15 @@ async def prompt_admin_broadcast(msg: Message, state: FSMContext) -> None:
         await state.set_data({"broadcast_prompt": prompt.message_id})
 
 
-# A navigation tap on an older message must disarm the next-message admin forms.
+# Navigating away ends the next-message form, but preserves an unpaid quote
+# so the payer can still reply directly to its payment instructions.
 @dp.callback_query.middleware()
 async def leave_admin_form(handler, event: CallbackQuery, data: dict):
     raw_state = data.get("raw_state")
     action = event.data or ""
     navigation = ("admin:", "menu:", "crm_page:", "crmv_", "faq:", "connect:",
                   "whitelist:", "device:", "family:", "show_instruction")
-    if raw_state == FSMStates.wait_for_holiday_guess.state and action.startswith(navigation):
+    if raw_state in {FSMStates.wait_for_holiday_guess.state, FSMStates.wait_for_receipt.state} and action.startswith(navigation):
         await data["state"].clear()
     if (
         raw_state in {FSMStates.wait_for_broadcast_msg.state, FSMStates.confirm_broadcast.state, FSMStates.wait_for_manual_username.state}
@@ -1792,7 +1793,7 @@ async def leave_admin_form(handler, event: CallbackQuery, data: dict):
 
 async def clear_admin_form(msg: Message, state: FSMContext) -> None:
     current = await state.get_state()
-    if current == FSMStates.wait_for_holiday_guess.state:
+    if current in {FSMStates.wait_for_holiday_guess.state, FSMStates.wait_for_receipt.state}:
         await state.clear()
         return
     if msg.from_user.id not in config.ADMIN_IDS:
@@ -2023,14 +2024,22 @@ class ActivePurchaseReceiptFilter(BaseFilter):
         active_state = await state.get_state()
         if active_state not in (None, FSMStates.wait_for_receipt.state, FSMStates.wait_for_holiday_guess.state):
             return False
+        # A saved quote survives /start and restarts. It is not consent to
+        # process subsequent chat photos. The journal already recorded them.
+        waiting = active_state == FSMStates.wait_for_receipt.state
+        direct_reply = receipt_recovery.purchase_reply_token(msg) is not None
+        if not waiting and not direct_reply:
+            return False
         quote_data = await asyncio.to_thread(
             get_purchase_quote_sync, int(msg.from_user.id), config.DB_PATH,
-            include_submitted=active_state == FSMStates.wait_for_receipt.state,
+            include_submitted=waiting,
         )
-        if (quote_data or active_state == FSMStates.wait_for_receipt.state
-                or (active_state is None and receipt_recovery.receipt_image(msg))):
-            return {"purchase_data": quote_data}
-        return False
+        if waiting and not quote_data:
+            if await state.get_state() == FSMStates.wait_for_receipt.state:
+                await state.clear()
+            if not direct_reply:
+                return False
+        return {"purchase_data": quote_data}
 
 
 @dp.callback_query(F.data.startswith(receipt_recovery.CONFIRM_PREFIX))
@@ -2085,6 +2094,10 @@ async def process_receipt_photo(msg: Message, state: FSMContext, purchase_data: 
     )
     active_state = await state.get_state()
     if active_state not in (None, FSMStates.wait_for_receipt.state, FSMStates.wait_for_holiday_guess.state):
+        return
+    # /start or an older menu button can end the wait during the DB lookups.
+    if (not image_confirmed and active_state != FSMStates.wait_for_receipt.state
+            and receipt_recovery.purchase_reply_token(msg) is None):
         return
     if not image_confirmed and (
         context == "ambiguous" or active_state == FSMStates.wait_for_holiday_guess.state

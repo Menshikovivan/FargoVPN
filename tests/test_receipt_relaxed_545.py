@@ -222,3 +222,84 @@ def test_unconfirmed_colour_grid_stays_manual(ocr, monkeypatch, old, new):
 def test_split_columns_do_not_override_conflicts(ocr, monkeypatch, old, new):
     monkeypatch.setattr(ocr, "_read_colour_grid", lambda *_: COLOUR_GRID)
     assert not fee_result(ocr, monkeypatch, sparse=SPLIT_FEE.replace(old, new)).passed
+
+
+# Fictitious account details, with balance and debit in different rows.
+_DETAIL = (
+    "11:01 сеть\n34567-250-р + 12345,67р\nТест В.\n+7 (900) 000-00-11\nПо операции Повторить платеж",
+    "11:01\n3456725-0р +\n12 345,67 0\n-250 p\n+7 (900) 000-00-11\nПо операции",
+    "11:01\nи абв €\nИконки\n3456725 р\n12 345,67 р\n-250 p\nТест В.\n+7 (900) 000-00-11",
+)
+
+
+def _screen(ocr, monkeypatch, scans, relaxed=True):
+    def primary(data, languages, timeout, layouts):
+        layouts.extend(scans[:2])
+        return "\n".join(scans[:2])
+
+    monkeypatch.setattr(ocr, "recognize_text", primary)
+    monkeypatch.setattr(ocr, "_read_light_text", lambda *_: scans[2])
+    return ocr.analyze_receipt(
+        b"screen", WHO, PHONE, minimum_amount=250, allow_missing_status=relaxed,
+    )
+
+
+def test_operation_screen_preserves_fingerprint(ocr, monkeypatch):
+    strict = _screen(ocr, monkeypatch, _DETAIL, relaxed=False)
+    recovered = _screen(ocr, monkeypatch, _DETAIL)
+    assert recovered.passed and recovered.amount == 250 and recovered.missing_status_basis == "name"
+    assert not strict.passed and strict.text_sha256 == recovered.text_sha256
+    assert strict.text == recovered.text
+
+
+@pytest.mark.parametrize("old,new,which", [
+    ("-250 p", "-249 p", (1, 2)), ("-250 p", "-251 p", (2,)),
+    ("-250 p", "-250 €", (2,)), ("-250 p", "-250", (1, 2)),
+    ("-250 p", "+250 p", (1,)), ("-250 p", "-250 p\n-150 p", (1,)),
+    ("Тест В.", "Другой В.", (2,)), ("000-00-11", "000-00-12", (0,)),
+    ("и абв €", "2 €", (2,)), ("По операции", "В обработке", (1,)),
+    ("По операции", "Платёж отменён", (1,)), ("По операции", "Сумма перевода 10 р", (1,)),
+])
+def test_operation_screen_rejects_bad_evidence(ocr, monkeypatch, old, new, which):
+    scans = [s.replace(old, new) if i in which else s for i, s in enumerate(_DETAIL)]
+    assert not _screen(ocr, monkeypatch, scans).passed
+
+
+@pytest.mark.parametrize(("extra", "expected"), [
+    ("•2\n¥", True), ("12\n¥", False), ("•2\n¥\n50", False), ("10 ¥", False),
+    ("¥ 10", False), ("Отменён\n¥", False), ("Платёж аннулирован", False), ("Перевод отозван", False), ("250 €", False),
+])
+def test_operation_screen_toolbar_vs_currency(ocr, monkeypatch, extra, expected):
+    scans = [*_DETAIL[:2], _DETAIL[2] + "\n" + extra]
+    assert _screen(ocr, monkeypatch, scans).passed is expected
+
+
+def test_operation_screen_no_inferred_debit(ocr, monkeypatch):
+    mismatch = [_DETAIL[0].replace("-250-", "-249-"), *_DETAIL[1:]]
+    assert not _screen(ocr, monkeypatch, mismatch).passed
+
+
+
+@pytest.mark.parametrize(("top", "height", "amount", "confidence", "currency", "ok"), [
+    (142, 25, "-250", 94, "p", True),
+    (101, 25, "-250", 94, "p", False),
+    (142, 12, "-250", 94, "p", False),
+    (142, 25, "-200", 94, "p", False),
+    (142, 25, "-250", 55, "p", False),
+    (142, 25, "-250", 94, "€", False),
+])
+def test_operation_screen_geometry(ocr, monkeypatch, top, height, amount, confidence, currency, ok):
+    def positions(image, *, lang, config, **kwargs):
+        if config.endswith("6"):
+            return dict(text=["34567-873-р"], top=[100], height=[16], conf=[20])
+        return dict(text=[amount, currency], top=[top, top], height=[height, height], conf=[confidence, 94])
+
+    monkeypatch.setattr(ocr, "_prepare_image", lambda _: ("source", "gray"))
+    fake = types.SimpleNamespace(image_to_data=positions, Output=types.SimpleNamespace(DICT="dict"))
+    monkeypatch.setitem(sys.modules, "pytesseract", fake)
+    scans = [_DETAIL[0].replace("-250-", "-873-"), *_DETAIL[1:]]
+    result = _screen(ocr, monkeypatch, scans)
+    assert result.passed is ok
+    if ok:
+        assert result.amount == 250
+

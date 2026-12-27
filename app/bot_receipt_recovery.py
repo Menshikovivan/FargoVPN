@@ -35,6 +35,18 @@ async def explain_missing_quote(msg: Message) -> None:
     )
 
 
+def purchase_reply_token(msg: Message) -> str | None:
+    """Only a direct reply to payment instructions carries the quote's cancel button."""
+    reply = getattr(msg, "reply_to_message", None)
+    rows = getattr(getattr(reply, "reply_markup", None), "inline_keyboard", ())
+    for row in rows:
+        for button in row:
+            data = str(button.callback_data or "")
+            if data.startswith("purchase:cancel:"):
+                return data.removeprefix("purchase:cancel:")
+    return None
+
+
 def receipt_context(msg: Message, quote: dict) -> str:
     """A queued message can predate the current quote or address a different prompt."""
     sent = getattr(msg, "date", None)
@@ -43,13 +55,10 @@ def receipt_context(msg: Message, quote: dict) -> str:
     reply = getattr(msg, "reply_to_message", None)
     if reply is None:
         return "ambiguous" if getattr(msg, "external_reply", None) else "current"
-    rows = getattr(getattr(reply, "reply_markup", None), "inline_keyboard", ())
-    for row in rows:
-        for button in row:
-            data = str(button.callback_data or "")
-            if data.startswith("purchase:cancel:"):
-                return "current" if data == f"purchase:cancel:{quote['cancel_token']}" else "stale"
-    return "ambiguous"
+    token = purchase_reply_token(msg)
+    if token is None:
+        return "ambiguous"
+    return "current" if token and token == quote["cancel_token"] else "stale"
 
 
 def _confirmation(msg: Message, quote: dict, expires: int) -> str:

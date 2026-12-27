@@ -1,4 +1,4 @@
-"""Local health alerts. One private Telegram destination, no client or DNS data."""
+"""Health alerts. Resolve client labels only for the designated private chat."""
 from __future__ import annotations
 
 import asyncio
@@ -15,7 +15,7 @@ from collections import deque
 from contextlib import suppress
 from pathlib import Path
 
-from services import cascade_alerts, node_alerts
+from services import alert_identity, cascade_alerts, node_alerts
 from services.alert_outbox import Outbox
 
 log = logging.getLogger(__name__)
@@ -274,21 +274,49 @@ class Monitor:
             sent = await self._send_group(bot, group, now, quiet)
 
     async def _send_group(self, bot, updates, now, quiet):
-        lines = []
+        if not self.target or recipient(self.config) != self.target:
+            return False
+        keys = {key for key in updates if node_alerts.client_key(key)}
+        labels, contacts = {}, {}
+        if keys:
+            try:
+                labels, contacts = await asyncio.wait_for(
+                    asyncio.to_thread(alert_identity.resolve, self.config, keys), timeout=5,
+                )
+            except Exception:  # noqa: BLE001 - never include lookup errors or SQL parameters in logs
+                # A failed lookup must not delay other alarms or log SQL parameters.
+                labels, contacts = {}, {}
+            if recipient(self.config) != self.target:
+                return False
+        lines, entities = [], []
         title_alarm = ("ℹ️ FargoVPN · Некорректные запросы" if quiet
                        else "⚠️ FargoVPN · Предупреждение сервера")
         title_ok = ("✅ FargoVPN · Некорректные запросы ниже порога" if quiet
                     else "✅ FargoVPN · Восстановление")
         for alarm, title in ((True, title_alarm), (False, title_ok)):
-            details = [text for state, text in updates.values() if state is alarm]
-            if details:
-                lines.append(title + "\n" + "\n".join("• " + text for text in details))
+            details = [(key, text) for key, (state, text) in updates.items() if state is alarm]
+            if not details:
+                continue
+            if lines:
+                lines.append("")
+            lines.append(title)
+            for key, text in details:
+                detail = alert_identity.render(key, text, labels) if key in keys else text
+                lines.append("• " + detail)
+                if key in contacts:
+                    from aiogram.types import MessageEntity
+                    lines[-1] += " · Telegram"
+                    offset = len("\n".join(lines).encode("utf-16-le")) // 2 - len("Telegram")
+                    entities.append(MessageEntity(type="text_link", offset=offset, length=len("Telegram"),
+                                                  url=f"tg://user?id={contacts[key]}"))
         import message_journal
         try:
             with message_journal.suppress():
                 options = {"disable_notification": True} if quiet else {}
+                if entities:
+                    options["entities"] = entities
                 sent = await asyncio.wait_for(
-                    bot.send_message(self.target, "\n\n".join(lines), parse_mode=None, **options),
+                    bot.send_message(self.target, "\n".join(lines), parse_mode=None, **options),
                     timeout=8,
                 )
                 if not sent:

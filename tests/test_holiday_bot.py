@@ -137,6 +137,9 @@ def test_stored_receipt_quote_is_still_discoverable_during_game(game, monkeypatc
     lookup = Mock(return_value=quote)
     monkeypatch.setattr(game.main, "get_purchase_quote_sync", lookup)
     msg = NS(from_user=NS(id=ACTOR), chat=game.chat)
+    assert game.run(game.main.ActivePurchaseReceiptFilter()(msg, game.state)) is False
+    lookup.assert_not_called()
+    msg.reply_to_message = NS(reply_markup=game.main.purchase_cancel_markup("current"))
     result = game.run(game.main.ActivePurchaseReceiptFilter()(msg, game.state))
     assert result == {"purchase_data": quote}
     lookup.assert_called_once_with(ACTOR, game.main.config.DB_PATH, include_submitted=False)

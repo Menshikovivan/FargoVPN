@@ -757,6 +757,41 @@ def _agreed_layout(layouts: list[str], receiver: str, aliases: str | Iterable[st
     return chosen
 
 
+
+
+def _separate_debit(content, languages, timeout, account, debit):
+    """Check that the garbled account expression belongs to a different row."""
+    try:
+        import pytesseract
+
+        _, gray = _prepare_image(content)
+
+        def words(psm):
+            table = pytesseract.image_to_data(
+                gray, lang=languages or "rus+eng", config=f"--oem 1 --psm {psm}",
+                timeout=max(5, min(timeout, 10)), output_type=pytesseract.Output.DICT,
+            )
+            return [(_normalize_space(word), int(table["top"][i]), int(table["height"][i]),
+                     float(table["conf"][i])) for i, word in enumerate(table["text"]) if word.strip()]
+
+        dense = words(6)
+        top = [(y, h) for word, y, h, _ in dense if word == account.split()[0]]
+        if len(top) != 1:
+            return False
+        y, h = top[0]
+        sparse = words(11)
+        hits = []
+        for (number, sy, sh, score), (currency, cy, ch, confidence) in zip(sparse, sparse[1:]):
+            if (not re.fullmatch(r"[-−–—]\d+", number)
+                    or not re.fullmatch(r"[рp₽]", currency) or abs(cy - sy) > sh / 3):
+                continue
+            hits.append(min(score, confidence) >= 80 and extract_amount(number + currency) == debit
+                        and sy > y + h and min(ch, sh) >= 1.2 * h)
+        return hits == [True]
+    except Exception:
+        logger.warning("Не удалось разделить строки операции и остатка при проверке чека")
+        return False
+
 def analyze_receipt(
     content: bytes,
     receiver: str,
@@ -846,6 +881,18 @@ def analyze_receipt(
         if not text:
             error = "OCR не нашёл текст"
 
+    debit = None
+    if (allow_missing_status and ocr_text is None and not masked_candidate and not error
+            and len(layouts) == 3 and not _successful_status(text)):
+        from services.receipt_relaxed import debit_screen
+        debit = debit_screen(
+            layouts, _split_aliases(receiver, aliases), _phone_digits(phone),
+            extract_amount=extract_amount, successful_status=_successful_status, failure=_UNSETTLED,
+            separate=lambda row, value: _separate_debit(content, languages, timeout_seconds, row, value),
+        )
+        if debit:
+            layouts = debit
+
     normalized_text = _normalize_space(text)
     text_hash = hashlib.sha256(normalized_text.encode("utf-8")).hexdigest() if normalized_text else ""
     recovered = None
@@ -854,6 +901,8 @@ def analyze_receipt(
     # The merged audit text may include a date stripped of its time in sparse OCR.
     # Use the verified dense timestamp rather than a synthetic noon in that case.
     reading = layouts[0] if fee_proof else recovered or text
+    if debit:
+        reading = "\n".join(debit)
     conflict = _layout_conflict(
         layouts, check_amount=check_amount or allow_missing_status,
         check_date=check_date or masked_candidate, check_phone=check_phone or masked_candidate,

@@ -94,6 +94,9 @@ class Outbox:
                 continue
             text = event.summary(key, now)
             size = len(text.encode("utf-16-le")) // 2 + 4
+            if key.startswith("CLIENT:"):
+                # The private chat label is resolved only after batching.
+                size += 112  # Includes optional Telegram text link.
             if size > remaining:
                 break
             group[key] = event.alarm, text
