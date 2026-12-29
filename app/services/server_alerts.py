@@ -234,6 +234,11 @@ class Monitor:
         values = self.conditions(point)
         active = self.outbox.observed(self.active)
         updates = self.nodes.changes(point, active, CLEAR_SECONDS, now=point.get("observed_at", now))
+        # Preserve retries across restarts. Only retire acknowledged incidents.
+        for key in self.nodes.retired_clients:
+            if key not in self.outbox.pending:
+                self.active.discard(key)
+                self.dirty = True
         updates.update(self.cascades.changes(point, active, CLEAR_SECONDS, now=point.get("observed_at", now)))
         for rule in RULES:
             if rule not in self.enabled or rule not in values:

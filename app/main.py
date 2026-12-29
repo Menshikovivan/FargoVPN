@@ -1027,12 +1027,27 @@ async def start_purchase(
     quote_data = await asyncio.to_thread(
         open_purchase_quote_sync, payer_id, profile_id, amount, purchased_days, config.DB_PATH
     )
+    # Two presses can reuse the same open quote. Only the latest prompt may
+    # arm the wait, and only after Telegram has accepted the instructions.
+    prompt = secrets.token_hex(8)
+    await state.set_data({"receipt_prompt": prompt})
     await state.set_state(FSMStates.wait_for_receipt)
-    await message.answer(
-        payment_text_for_user(quote_data["expected_amount"], quote_data["purchased_days"]),
-        parse_mode="HTML",
-        reply_markup=purchase_cancel_markup(quote_data["cancel_token"]),
-    )
+    delivered = False
+    try:
+        await message.answer(
+            payment_text_for_user(quote_data["expected_amount"], quote_data["purchased_days"]),
+            parse_mode="HTML",
+            reply_markup=purchase_cancel_markup(quote_data["cancel_token"]),
+        )
+        delivered = True
+    finally:
+        if (await state.get_state() == FSMStates.wait_for_receipt.state
+                and await state.get_value("receipt_prompt") == prompt):
+            if delivered:
+                await state.set_data({"receipt_token": quote_data["purchase_token"]})
+            else:
+                # The quote remains recoverable by directly replying to it.
+                await state.clear()
 
 
 @dp.callback_query(F.data.startswith("purchase:cancel"))
@@ -1087,6 +1102,9 @@ async def start_support(message: Message, state: FSMContext) -> None:
 
 @dp.message(CommandStart())
 async def cmd_start(msg: Message, state: FSMContext):
+    # Deep links may return early, including rejected family invitations.
+    if await state.get_state() == FSMStates.wait_for_receipt.state:
+        await state.clear()
     args = str(getattr(msg, "text", "") or "").split(maxsplit=1)
     payload = args[1].strip() if len(args) > 1 else ""
     current_user = await asyncio.to_thread(db_get_user, int(msg.from_user.id))
@@ -2018,6 +2036,12 @@ async def send_receipt_to_admin(msg: Message, admin_id: int, file_id: str, capti
 
 
 class ActivePurchaseReceiptFilter(BaseFilter):
+    @staticmethod
+    async def current_wait(state: FSMContext, purchase_token: str) -> bool:
+        if await state.get_state() != FSMStates.wait_for_receipt.state:
+            return False
+        return bool(purchase_token) and await state.get_value("receipt_token") == purchase_token
+
     async def __call__(self, msg: Message, state: FSMContext) -> bool | dict:
         if not msg.from_user or msg.chat.type != "private":
             return False
@@ -2027,17 +2051,22 @@ class ActivePurchaseReceiptFilter(BaseFilter):
         # A saved quote survives /start and restarts. It is not consent to
         # process subsequent chat photos. The journal already recorded them.
         waiting = active_state == FSMStates.wait_for_receipt.state
+        token = await state.get_value("receipt_token") if waiting else None
         direct_reply = receipt_recovery.purchase_reply_token(msg) is not None
-        if not waiting and not direct_reply:
+        if not token and not direct_reply:
             return False
         quote_data = await asyncio.to_thread(
             get_purchase_quote_sync, int(msg.from_user.id), config.DB_PATH,
-            include_submitted=waiting,
+            include_submitted=False,
         )
-        if waiting and not quote_data:
-            if await state.get_state() == FSMStates.wait_for_receipt.state:
-                await state.clear()
-            if not direct_reply:
+        if token:
+            same_wait = await self.current_wait(state, token)
+            if not quote_data or token != quote_data["purchase_token"]:
+                if same_wait:
+                    await state.clear()
+                if not direct_reply:
+                    return False
+            elif not same_wait and not direct_reply:
                 return False
         return {"purchase_data": quote_data}
 
@@ -2096,8 +2125,8 @@ async def process_receipt_photo(msg: Message, state: FSMContext, purchase_data: 
     if active_state not in (None, FSMStates.wait_for_receipt.state, FSMStates.wait_for_holiday_guess.state):
         return
     # /start or an older menu button can end the wait during the DB lookups.
-    if (not image_confirmed and active_state != FSMStates.wait_for_receipt.state
-            and receipt_recovery.purchase_reply_token(msg) is None):
+    needs_wait = not image_confirmed and receipt_recovery.purchase_reply_token(msg) is None
+    if needs_wait and not await ActivePurchaseReceiptFilter.current_wait(state, purchase_token):
         return
     if not image_confirmed and (
         context == "ambiguous" or active_state == FSMStates.wait_for_holiday_guess.state
@@ -2113,6 +2142,9 @@ async def process_receipt_photo(msg: Message, state: FSMContext, purchase_data: 
         int(getattr(config, "RECEIPT_SUBMIT_LIMIT", 5)),
         int(getattr(config, "RECEIPT_SUBMIT_WINDOW_SECONDS", 3600)),
     )
+    # Navigation and another purchase can also interleave with rate limiting.
+    if needs_wait and not await ActivePurchaseReceiptFilter.current_wait(state, purchase_token):
+        return
     if not submit_limit.allowed:
         await msg.answer(
             f"⏳ Слишком много чеков. Повторите через {max(1, submit_limit.retry_after // 60 + 1)} мин."
@@ -2132,13 +2164,11 @@ async def process_receipt_photo(msg: Message, state: FSMContext, purchase_data: 
             await msg.answer("Реквизиты больше не действуют. Если перевод уже сделан, обратитесь к администратору с чеком.")
         return
 
+    # The receipt is durable. Release only this wait before any Telegram or
+    # OCR work, even if a later acknowledgement or download fails.
+    if await ActivePurchaseReceiptFilter.current_wait(state, purchase_token):
+        await state.clear()
     needs_manual_review = bool(review_reason)
-
-    async def finish_receipt_wait() -> None:
-        current_quote = await asyncio.to_thread(get_purchase_quote_sync, payer_id, config.DB_PATH)
-        if ((current_quote or {}).get("purchase_token") == purchase_token
-                and await state.get_state() == FSMStates.wait_for_receipt.state):
-            await state.clear()
 
     acknowledged = await bot_receipts.acknowledge_receipt(msg, payment_id)
     payer_label = await asyncio.to_thread(telegram_display_label, payer_id, msg.from_user.username)
@@ -2165,7 +2195,6 @@ async def process_receipt_photo(msg: Message, state: FSMContext, purchase_data: 
             if analysis.status == "ignored":
                 # A moderator already closed the receipt or took over a stale OCR job.
                 # Do not recreate actionable buttons or report a stale decision.
-                await finish_receipt_wait()
                 return
             if analysis.passed and not needs_manual_review and bool(getattr(config, "RECEIPT_AUTO_APPROVE", True)):
                 activation_attempted = True
@@ -2184,7 +2213,6 @@ async def process_receipt_photo(msg: Message, state: FSMContext, purchase_data: 
 
     automatically_approved = bool(approval and approval.success and not approval.already_processed and approval.subscription)
     if approval and approval.success and approval.already_processed:
-        await finish_receipt_wait()
         return
     needs_reconciliation = False
     if activation_attempted and not automatically_approved:
@@ -2196,7 +2224,6 @@ async def process_receipt_photo(msg: Message, state: FSMContext, purchase_data: 
             logger.warning("Статус чека %s не подтверждён (%s)", payment_id, type(error).__name__)
             current = None
         if current and current.get("status") in {"approved", "declined"}:
-            await finish_receipt_wait()
             return
         needs_reconciliation = not current or (current.get("status") or "pending") != "pending"
         needs_manual_review = needs_manual_review or bool(current and current.get("quote_needs_review"))
@@ -2236,7 +2263,6 @@ async def process_receipt_photo(msg: Message, state: FSMContext, purchase_data: 
         await msg.answer(user_reply, reply_markup=await get_user_menu_async(
             msg.from_user.id, username=msg.from_user.username, display_name=msg.from_user.full_name
         ), parse_mode="HTML")
-    await finish_receipt_wait()
 
 @dp.message(lambda m: m.text and "Связь" in m.text)
 async def support_request(msg: Message, state: FSMContext):

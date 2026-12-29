@@ -23,7 +23,8 @@ GIB = 2**30
 
 
 def client_key(key):
-    return isinstance(key, str) and re.fullmatch(r"CLIENT:[0-9a-f]{24}", key) is not None
+    # Keep accepting old checkpoints and queued events, without identifying them.
+    return isinstance(key, str) and re.fullmatch(r"CLIENT:[0-9a-f]{24}(?::[0-9a-f]{24})?", key) is not None
 
 
 class Reading(NamedTuple):
@@ -54,8 +55,15 @@ class Window:
         self.refine = False
         self.loaded = False
 
-    def _tag(self, key):
-        return "CLIENT:" + hmac.digest(self._tags, str(key).encode(), "sha256")[:12].hex()
+    def _tag(self, key, uid=None, email=None, sub_id=None, tg_id=None):
+        counter = "CLIENT:" + hmac.digest(self._tags, str(key).encode(), "sha256")[:12].hex()
+        if not uid or not email:
+            return counter
+        # The counter ID can survive a reassignment. Bind its window and queued
+        # event to the profile seen in the same SQL snapshot as the counters.
+        owner = json.dumps([key, str(uid), email, sub_id or "", str(tg_id or 0)], separators=(",", ":"))
+        digest = hmac.digest(self._tags, b"binding-v1:" + owner.encode(), "sha256")
+        return counter + ":" + digest[:12].hex()
 
     def _restore(self, ts):
         try:
@@ -117,12 +125,13 @@ class Window:
     def sample(self, ts, rows):
         if type(ts) is not int or ts < 0:
             return None
-        counters = {}
-        for key, up, down in rows:
+        counters, tags = {}, {}
+        for key, up, down, *binding in rows:
             if (not all(type(v) is int and 0 <= v < 2**63 for v in (key, up, down))
                     or not key or key in counters):
                 return None
             counters[key] = up, down
+            tags[key] = self._tag(key, *binding)
         if not counters:
             return None
         if self.path and not self.loaded:
@@ -136,7 +145,7 @@ class Window:
         high, clear, current = {}, set(), {}
         self.refine = False
         for key, (up, down) in counters.items():
-            tag = self._tag(key)
+            tag = tags[key]
             q = self.history.get(tag)
             if not q or up < q[-1][1] or down < q[-1][2] or q[-1][0] < boundary - MAX_GAP:
                 q = deque()

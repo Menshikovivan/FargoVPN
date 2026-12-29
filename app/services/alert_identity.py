@@ -41,12 +41,16 @@ def _routes():
 
 
 def _clients(config, keys):
-    # Match the entire original tag. The eight printed characters are for humans only.
+    # Legacy alerts only contain the row fingerprint. Never attach a current
+    # contact to them, even if the numeric row ID happens to match.
+    wanted = {k.rsplit(":", 1)[0] for k in keys if k.count(":") == 2}
+    if not wanted:
+        return {}
     window = node_alerts.ClientWindow(config)
     rows = defaultdict(list)
     with node_alerts.traffic_db(config) as conn:
-        ids = {tid: key for (tid,) in conn.execute("SELECT id FROM client_traffics")
-               if (key := window._tag(tid)) in keys}
+        ids = [tid for (tid,) in conn.execute("SELECT id FROM client_traffics")
+               if window._tag(tid) in wanted]
         if not ids:
             return rows
         fields = "SELECT t.id, c.uuid, c.email, c.sub_id, c.tg_id, "
@@ -58,10 +62,18 @@ def _clients(config, keys):
         else:
             # Missing keys produce NULL on older PostgreSQL-backed 3x-ui schemas.
             query = fields + "to_jsonb(c)->>'comment'" + source + "= ANY(%s)"
-            records = conn.execute(query, (list(ids),))
+            records = conn.execute(query, (ids,))
         for tid, uid, email, sub_id, tg, comment in records:
-            rows[ids[tid]].append((_uuid(uid), email, sub_id, tg, comment))
-    return rows
+            rows[tid].append((uid, email, sub_id, tg, comment))
+    confirmed = {}
+    for tid, matches in rows.items():
+        if len(matches) != 1:
+            continue
+        uid, email, sub_id, tg, comment = matches[0]
+        key = window._tag(tid, uid, email, sub_id, tg)
+        if key in keys and key.count(":") == 2:
+            confirmed[key] = [(_uuid(uid), email, sub_id, tg, comment)]
+    return confirmed
 
 
 def _confirmed_links(conn, ids):

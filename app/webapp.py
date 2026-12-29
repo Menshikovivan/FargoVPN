@@ -346,11 +346,8 @@ app.add_middleware(
     max_age=max(900, int(getattr(config, "WEB_SESSION_MAX_AGE_SECONDS", 604_800))),
 )
 app.mount("/static", StaticFiles(directory=str(APP_DIR / "static")), name="static")
-NET_CACHE = {
-    "ts": time.time(),
-    "in": psutil.net_io_counters().bytes_recv,
-    "out": psutil.net_io_counters().bytes_sent,
-}
+NET_CACHE_LOCK = threading.Lock()
+NET_CACHE = {"ts": time.monotonic(), "sample": psutil.net_io_counters(), "rates": (None, None)}
 CHAT_MEDIA_CACHE_DIR = Path(
     getattr(config, "CHAT_MEDIA_CACHE_DIR", "/var/cache/vpn-service/chat-media")
 ).expanduser()
@@ -2653,16 +2650,28 @@ def xui_telemetry_api(request: Request):
     }, headers={"Cache-Control":"no-store"})
 
 
+def _live_network_rates():
+    # Concurrent dashboard and monitoring requests share a completed sample.
+    # Short polls must neither shift the baseline nor stretch the elapsed time.
+    with NET_CACHE_LOCK:
+        now = time.monotonic()
+        elapsed = now - NET_CACHE["ts"]
+        if elapsed < 0.1:
+            return NET_CACHE["rates"]
+        before = NET_CACHE["sample"]
+        after = psutil.net_io_counters()
+        rates = (
+            (after.bytes_recv - before.bytes_recv) / elapsed if after.bytes_recv >= before.bytes_recv else None,
+            (after.bytes_sent - before.bytes_sent) / elapsed if after.bytes_sent >= before.bytes_sent else None,
+        )
+        NET_CACHE.update(ts=now, sample=after, rates=rates)
+        return rates
+
+
 @app.get("/api/metrics")
 def metrics_api(request: Request):
     require_auth(request)
-    global NET_CACHE
-    counters = psutil.net_io_counters()
-    now = time.time()
-    elapsed = max(now - NET_CACHE["ts"], 0.1)
-    down = max(0, (counters.bytes_recv - NET_CACHE["in"]) / elapsed)
-    up = max(0, (counters.bytes_sent - NET_CACHE["out"]) / elapsed)
-    NET_CACHE = {"ts": now, "in": counters.bytes_recv, "out": counters.bytes_sent}
+    down, up = _live_network_rates()
     cpu = psutil.cpu_percent()
     ram = psutil.virtual_memory().percent
     disk = psutil.disk_usage("/").percent
@@ -2691,8 +2700,8 @@ def metrics_api(request: Request):
         "load15": load[2],
         "net_down_bps": down,
         "net_up_bps": up,
-        "net_down": f"{fmt_bytes(down)}/с",
-        "net_up": f"{fmt_bytes(up)}/с",
+        "net_down": f"{fmt_bytes(down)}/с" if down is not None else "—",
+        "net_up": f"{fmt_bytes(up)}/с" if up is not None else "—",
         "sampled_at": datetime.now(timezone.utc).isoformat(),
     }
 

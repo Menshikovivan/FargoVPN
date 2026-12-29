@@ -17,6 +17,7 @@ from types import SimpleNamespace as NS
 from unittest.mock import AsyncMock, Mock
 
 import pytest
+from aiogram.fsm.storage.base import StorageKey
 
 APP = Path(os.getenv("FARGOVPN_BILLING_APP", Path(__file__).resolve().parents[1] / "app")).resolve()
 OWNER, MEMBER, ADMIN = 101, 102, 901
@@ -135,10 +136,10 @@ class Scenario:
         media = NS(file_id=file_id, mime_type="image/png", file_name="test.png")
         msg = NS(from_user=NS(id=payer, username="qa", full_name="QA"), chat=NS(type="private"),
                  photo=[] if document else [media], document=media if document else None, answer=AsyncMock())
-        state = AsyncMock()
-        state.get_state.return_value = app.FSMStates.wait_for_receipt.state
+        state = app.FSMContext(app.MemoryStorage(), StorageKey(bot_id=1, user_id=payer, chat_id=payer))
         self.run(app.start_purchase(msg, state))
         data = self.run(app.ActivePurchaseReceiptFilter()(msg, state))
+        assert self.run(state.get_value("receipt_token")) == data["purchase_data"]["purchase_token"]
         app.download_telegram_file.return_value = (text.encode(), "image/png", "test.png")
         self.delivery = (msg, state, data["purchase_data"])
         self.replay()
@@ -328,7 +329,11 @@ def test_first_click_back_stale_and_repeated_confirmation(case, monkeypatch):
 
 def test_new_image_does_not_replace_first_and_support_is_visible(case):
     case.submit(receipt("Отказано"))
-    msg, _, _ = case.delivery
+    msg, state, quote = case.delivery
+    assert case.run(state.get_state()) is None
+    # Exercise a direct reply that passed the filter before the first DB commit.
+    msg.reply_to_message = NS(reply_markup=case.app.purchase_cancel_markup(quote["cancel_token"]))
+    msg.answer.reset_mock()
     case.replay()
     assert "№1" in msg.answer.await_args.args[0]
     msg.photo[0].file_id = "revised"

@@ -80,6 +80,7 @@ class Tracker:
         }
         self.percent = setting(config, "SERVER_ALERT_TRAFFIC_PERCENT")
         self.samples = {}
+        self.retired_clients = set()
         self.last_client = None
         self.last_poll = None
         self.heartbeats = {}
@@ -165,11 +166,17 @@ class Tracker:
                 self.samples.pop("CLIENT", None)
             elif self._confirmed("CLIENT", sample.ts, False, clear_seconds, MAX_CLIENT_GAP):
                 updates["CLIENT"] = (False, "Расход всех клиентов снова в пределах порога.")
+        # A full clean window with a different verified binding for this
+        # counter supersedes the old incident, but cannot prove its recovery.
+        bound = {key.rsplit(":", 1)[0] for key in sample.clear if key.count(":") == 2}
         for key in active:
             if not client_key(key):
                 continue
             if key not in sample.clear:
                 self.samples.pop(key, None)
+                counter = key.rsplit(":", 1)[0] if key.count(":") == 2 else key
+                if counter in bound:
+                    self.retired_clients.add(key)
             elif self._confirmed(key, sample.ts, False, clear_seconds, MAX_CLIENT_GAP):
                 updates[key] = (False, f"Клиент {key[7:15]}. Расход за {self.client_minutes} мин "
                                       f"снова в пределах {self.client_gib} ГиБ.")
@@ -181,6 +188,7 @@ class Tracker:
                                       f"за {self.client_minutes} мин. Расход от {amount * 100 // GIB / 100:.2f} ГиБ.")
 
     def changes(self, point, active, clear_seconds, *, now=None):
+        self.retired_clients.clear()
         now = point["ts"] if now is None else now
         updates = {}
         key = "XRAY_DOWN:msk"
@@ -331,10 +339,30 @@ def traffic_db(config):
 
 
 def _client_sample(config, window, ts):
-    # Same counters as 3x-ui ClientTrafficCounters. One primary key per traffic
-    # record, already aggregated across inbounds. No user fields and no joins.
-    with traffic_db(config) as conn:
-        rows = conn.execute("SELECT id, up, down FROM client_traffics").fetchall()
+    # One row per counter. Ignore ambiguous owners without losing their traffic.
+    # Only the keyed fingerprints leave Window.sample, never these identifiers.
+    rows = None
+    if getattr(config, "BOT_TOKEN", ""):
+        try:
+            with traffic_db(config) as conn:
+                rows = conn.execute("""
+                    SELECT t.id, t.up, t.down, c.uuid, t.email, c.sub_id, c.tg_id
+                      FROM client_traffics t
+                      LEFT JOIN (
+                          SELECT uuid, email, sub_id, tg_id, count(*) OVER (PARTITION BY email) AS matches
+                            FROM clients
+                      ) c ON c.email=t.email AND c.matches=1
+                """).fetchall()
+        except Exception as exc:
+            # Older schemas may expose only counters. Retry outside the aborted
+            # read-only transaction, and never retry a timeout or transport error.
+            missing = (isinstance(exc, sqlite3.OperationalError)
+                       and str(exc).startswith(("no such table:", "no such column:")))
+            if not missing and getattr(exc, "sqlstate", None) not in ("42P01", "42703"):
+                raise
+    if rows is None:
+        with traffic_db(config) as conn:
+            rows = conn.execute("SELECT id, up, down FROM client_traffics").fetchall()
     return window.sample(ts, rows)
 
 

@@ -149,6 +149,139 @@ def test_explicit_wait_consumes_one_photo_and_returns_to_chat(case, flow):
     assert case.db.execute("SELECT COUNT(*) FROM payments").fetchone()[0] == 1
 
 
+def test_prompt_timeout_leaves_chat_open_but_reply_can_recover(case, flow):
+    main = case.app
+    state = new_state()
+
+    async def timeout(*args, **kwargs):
+        assert await main.ActivePurchaseReceiptFilter()(flow.msg, state) is False
+        raise TimeoutError
+
+    prompt = NS(from_user=flow.msg.from_user, answer=AsyncMock(side_effect=timeout))
+    with pytest.raises(TimeoutError):
+        case.run(main.start_purchase(prompt, state))
+    assert case.run(state.get_state()) is None
+    flow.submit(state)
+    flow.untouched()
+    flow.msg.answer.assert_not_awaited()
+    flow.msg.reply_to_message = NS(reply_markup=prompt.answer.await_args.kwargs["reply_markup"])
+    flow.submit(state)
+    assert case.payment()["auto_approved"] and case.grants == [(OWNER, 30)]
+
+
+def test_failed_prompt_cannot_cancel_later_successful_prompt_for_same_quote(case, flow):
+    main = case.app
+    state = new_state()
+
+    async def retry(*args, **kwargs):
+        await main.start_purchase(flow.msg, state)
+        assert kwargs["reply_markup"] == flow.msg.answer.await_args.kwargs["reply_markup"]
+        raise TimeoutError
+
+    prompt = NS(from_user=flow.msg.from_user, answer=AsyncMock(side_effect=retry))
+    with pytest.raises(TimeoutError):
+        case.run(main.start_purchase(prompt, state))
+    flow.submit(state)
+    assert case.payment()["auto_approved"] and case.grants == [(OWNER, 30)]
+
+
+def test_navigation_during_prompt_cannot_rearm_wait(case, flow):
+    state = new_state()
+
+    async def navigate(*args, **kwargs):
+        await state.clear()
+
+    prompt = NS(from_user=flow.msg.from_user, answer=AsyncMock(side_effect=navigate))
+    case.run(case.app.start_purchase(prompt, state))
+    assert case.run(state.get_state()) is None
+    flow.submit(state)
+    flow.untouched()
+
+
+def test_rejected_family_start_leaves_payment_before_returning(case, flow, monkeypatch):
+    main = case.app
+    monkeypatch.setattr(main.billing, "approve_profile_link_sync", Mock(side_effect=ValueError("expired")))
+    msg = NS(from_user=flow.msg.from_user, text="/start family_expired", answer=AsyncMock())
+    case.run(main.cmd_start(msg, flow.waiting))
+    main.billing.approve_profile_link_sync.assert_called_once()
+    assert case.run(flow.waiting.get_state()) is None
+    flow.submit(flow.waiting)
+    flow.untouched()
+    flow.msg.answer.assert_not_awaited()
+
+
+def test_recorded_receipt_releases_chat_before_ack_and_ocr(case, flow, monkeypatch):
+    main = case.app
+    state = flow.waiting
+    check = main.ActivePurchaseReceiptFilter()
+
+    async def before_ocr(msg, payment_id):
+        assert case.payment(payment_id)["ocr_status"] == "checking"
+        assert await state.get_state() is None
+        assert await check(msg, state) is False
+        main.download_telegram_file.assert_not_called()
+        # Also cover a second update between the DB commit and FSM cleanup.
+        stale = new_state()
+        await stale.set_state(main.FSMStates.wait_for_receipt)
+        await stale.set_data({"receipt_token": case.payment(payment_id)["purchase_token"]})
+        assert await check(msg, stale) is False
+        assert await stale.get_state() is None
+        return True
+
+    ack = AsyncMock(side_effect=before_ocr)
+    monkeypatch.setattr(main.bot_receipts, "acknowledge_receipt", ack)
+    flow.submit(state)
+    ack.assert_awaited_once()
+    assert case.grants == [(OWNER, 30)]
+    main.download_telegram_file.assert_called_once()
+
+
+def test_receipt_commit_cannot_clear_a_different_wait(case, flow, monkeypatch):
+    main = case.app
+    state = flow.waiting
+    original = main.asyncio.to_thread
+
+    async def interleave(fn, *args, **kwargs):
+        result = await original(fn, *args, **kwargs)
+        if fn is main.record_quoted_receipt_sync:
+            await main.start_purchase(flow.msg, state)
+        return result
+
+    monkeypatch.setattr(main.asyncio, "to_thread", interleave)
+    flow.submit(state)
+    assert case.grants == [(OWNER, 30)]
+    match = case.run(main.ActivePurchaseReceiptFilter()(flow.msg, state))
+    assert match["purchase_data"]["purchase_token"] != case.payment()["purchase_token"]
+
+
+@pytest.mark.parametrize("pause", ["quote", "price", "limit"])
+def test_new_quote_during_lookup_does_not_consume_previous_photo(case, flow, monkeypatch, pause):
+    main = case.app
+    state = flow.waiting
+    original = main.asyncio.to_thread
+    pause_at = {"quote": main.get_purchase_quote_sync, "price": main.billing.expected_payment_amount,
+                "limit": main.rate_limit.consume}[pause]
+    changed = False
+
+    async def interleave(fn, *args, **kwargs):
+        nonlocal changed
+        result = await original(fn, *args, **kwargs)
+        if not changed and fn is pause_at:
+            changed = True
+            case.db.execute("DELETE FROM payment_quotes")
+            prompt = NS(from_user=flow.msg.from_user, answer=AsyncMock())
+            await main.start_purchase(prompt, state)
+        return result
+
+    monkeypatch.setattr(main.asyncio, "to_thread", interleave)
+    flow.submit(state)
+    assert changed
+    flow.untouched()
+    flow.msg.answer.assert_not_awaited()
+    flow.msg.reply.assert_not_awaited()
+    assert case.run(state.get_value("receipt_token")) == main.get_purchase_quote_sync(OWNER, ":memory:")["purchase_token"]
+
+
 @pytest.mark.parametrize("reason", ["expired", "cancelled", "other_payer"])
 def test_missing_quote_offers_a_safe_way_back(case, flow, reason):
     flow.msg.reply_to_message = NS(reply_markup=flow.markup)

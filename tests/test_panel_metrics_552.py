@@ -101,7 +101,7 @@ import test_layout_551 as fixture
 make_client = fixture.panel_client
 def panel_client(web):
     web.psutil.swap_memory = Mock(side_effect=RuntimeError("PDH"))
-    web.NET_CACHE = {"ts": web.time.time() - 10, "in": 0, "out": 0}
+    web.NET_CACHE.update(ts=web.time.monotonic() - 10, sample=fixture.NS(bytes_recv=0, bytes_sent=0))
     client = make_client(web)
     response = client.get("/api/metrics")
     assert response.status_code == 200
@@ -113,6 +113,42 @@ fixture.panel_client = panel_client
 fixture.PAGES = {"monitoring": "/monitoring"}
 _, _, page = next(fixture.pages())
 assert 'id="mon-swap" class="value">\u2014</div>' in page.decode()
+"""
+    subprocess.run([sys.executable, "-B", "-X", "utf8", "-c", script,
+                    str(Path(__file__).resolve().parent)], cwd=tmp_path, check=True, timeout=30)
+
+
+def test_live_network_rates_close_polls_share_sample(tmp_path):
+    script = """
+import sys
+from concurrent.futures import ThreadPoolExecutor
+from types import SimpleNamespace as NS
+from unittest.mock import Mock, patch
+sys.path.insert(0, sys.argv[1])
+from test_panel_settings_551 import load_panel
+with patch("psutil.net_io_counters", return_value=NS(bytes_recv=0, bytes_sent=0)):
+    web = load_panel("")
+now = 0.01
+web.time = NS(monotonic=lambda: now)
+web.NET_CACHE.update(ts=0)
+read = Mock(side_effect=[
+    NS(bytes_recv=10_000_000, bytes_sent=20_000_000),
+    NS(bytes_recv=11_000_000, bytes_sent=22_000_000),
+    NS(bytes_recv=1, bytes_sent=22_000_000),
+])
+web.psutil = NS(net_io_counters=read)
+assert web._live_network_rates() == (None, None)
+now = 10
+expected = (1_000_000, 2_000_000)
+with ThreadPoolExecutor(max_workers=4) as pool:
+    assert list(pool.map(lambda _: web._live_network_rates(), range(8))) == [expected] * 8
+now = 10.01
+assert web._live_network_rates() == expected
+assert web.NET_CACHE["ts"] == 10 and read.call_count == 1
+now = 11
+assert web._live_network_rates() == expected
+now = 12
+assert web._live_network_rates() == (None, 0)
 """
     subprocess.run([sys.executable, "-B", "-X", "utf8", "-c", script,
                     str(Path(__file__).resolve().parent)], cwd=tmp_path, check=True, timeout=30)

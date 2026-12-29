@@ -22,9 +22,10 @@ def incident(tmp_path, monkeypatch):
     monkeypatch.setattr(services, "xui_api", SimpleNamespace(_xui_postgres_dsn=lambda: ""), raising=False)
     with sqlite3.connect(cfg.XUI_DB_PATH) as c:
         c.executescript("""
-            CREATE TABLE client_traffics (id INTEGER PRIMARY KEY, email TEXT);
+            CREATE TABLE client_traffics (id INTEGER PRIMARY KEY, email TEXT,
+                                          up INTEGER DEFAULT 0, down INTEGER DEFAULT 0);
             CREATE TABLE clients (uuid TEXT, email TEXT, sub_id TEXT, tg_id INTEGER);
-            INSERT INTO client_traffics VALUES (1, 'label-a'), (2, 'label-b'), (3, 'missing');
+            INSERT INTO client_traffics (id, email) VALUES (1, 'label-a'), (2, 'label-b'), (3, 'missing');
         """)
         c.executemany("INSERT INTO clients VALUES (?, ?, ?, ?)", [
             (USER, "label-a", "sub-a", None), (ROUTE, "label-b", "sub-b", 0)])
@@ -37,7 +38,8 @@ def incident(tmp_path, monkeypatch):
     ]})
     monkeypatch.setitem(sys.modules, "message_journal", SimpleNamespace(suppress=nullcontext))
     window = node_alerts.ClientWindow(cfg)
-    return cfg, [window._tag(i) for i in (1, 2, 3)]
+    return cfg, [window._tag(1, USER, "label-a", "sub-a", None),
+                 window._tag(2, ROUTE, "label-b", "sub-b", 0), window._tag(3)]
 
 
 def test_dispatch_and_retry_resolve_only_in_private_chat(incident, tmp_path, monkeypatch, caplog):
@@ -72,6 +74,107 @@ def test_dispatch_and_retry_resolve_only_in_private_chat(incident, tmp_path, mon
     assert str(PERSON[0]) not in path.read_text() + repr(monitor.outbox.pending) + caplog.text
     assert "Каскад Москва → Германия. Предупреждение" in text
     assert not monitor.outbox.pending
+
+
+def test_reassigned_counter_after_restart_cannot_redirect_a_pending_contact(incident, tmp_path, monkeypatch):
+    cfg, (original, _, _) = incident
+    history, events = tmp_path / "counters", tmp_path / "events"
+    now = 1_800_000_000
+    window = node_alerts.ClientWindow(cfg, history)
+    assert node_alerts._client_sample(cfg, window, now) is None
+    with sqlite3.connect(cfg.XUI_DB_PATH) as c:
+        c.execute("UPDATE client_traffics SET up=? WHERE id=1", (11 * node_alerts.GIB,))
+    reading = node_alerts._client_sample(cfg, window, now + 60)
+    assert reading.high == {original: 11 * node_alerts.GIB}
+    monitor = server_alerts.Monitor(cfg, events)
+    bot = SimpleNamespace(send_message=AsyncMock(side_effect=TimeoutError()))
+    asyncio.run(monitor.dispatch(bot, {"ts": now + 60, "client_window": reading}))
+    assert "Фёдор" in bot.send_message.await_args.args[1]
+    assert bot.send_message.await_args.kwargs["entities"][0].url == f"tg://user?id={PERSON[0]}"
+
+    replacement = str(UUID(int=999))
+    with sqlite3.connect(cfg.XUI_DB_PATH) as c:
+        c.execute("INSERT INTO clients VALUES (?, 'label-c', 'sub-c', 52)", (replacement,))
+        c.execute("UPDATE client_traffics SET email='label-c', up=up+? WHERE id=1", (12 * node_alerts.GIB,))
+    profile = (52, "label-c", "sub-c", "Павел", "second_example")
+    monkeypatch.setattr(identity, "_profiles", lambda ids, private: ({replacement: [profile]}, {52: 52}))
+    restored = server_alerts.Monitor(cfg, events)
+    assert set(restored.outbox.pending) == {original}
+    bot.send_message.side_effect = None
+    batch = restored.outbox.batch(now + 120, False)
+    assert asyncio.run(restored._send_group(bot, batch, now + 120, False))
+    call = bot.send_message.await_args
+    assert f"Неопознанное подключение · {original[7:15]}" in call.args[1]
+    assert "entities" not in call.kwargs and "Павел" not in call.args[1]
+    window = node_alerts.ClientWindow(cfg, history)
+    assert node_alerts._client_sample(cfg, window, now + 120) is None
+    with sqlite3.connect(cfg.XUI_DB_PATH) as c:
+        c.execute("UPDATE client_traffics SET up=up+? WHERE id=1", (11 * node_alerts.GIB,))
+    new = node_alerts._client_sample(cfg, window, now + 180)
+    current, = new.high
+    assert current != original and new.high[current] == 11 * node_alerts.GIB
+    assert identity.resolve(cfg, {original, current}) == ({current: "Клиент Павел @second_example"}, {current: 52})
+    saved = events.read_text() + history.read_text() + repr(window.previous)
+    for private in (USER, replacement, "label-a", "label-c", "sub-c", "Павел", "second_example", "tg://"):
+        assert private not in saved
+
+
+@pytest.mark.parametrize("change", [
+    "UPDATE clients SET uuid='00000000-0000-0000-0000-000000000442' WHERE email='label-a'",
+    "UPDATE clients SET sub_id='reassigned' WHERE email='label-a'",
+    "UPDATE clients SET tg_id=123456789 WHERE email='label-a'",
+    "INSERT INTO clients SELECT * FROM clients WHERE email='label-a'",
+])
+def test_old_events_and_changed_bindings_stay_anonymous(incident, change):
+    cfg, (original, _, _) = incident
+    legacy = node_alerts.ClientWindow(cfg)._tag(1)
+    assert identity.resolve(cfg, {legacy}) == ({}, {})
+    assert node_alerts.client_key(original) and node_alerts.client_key(legacy)
+    assert not node_alerts.client_key(original + ":extra")
+    with sqlite3.connect(cfg.XUI_DB_PATH) as c:
+        c.execute(change)
+    assert identity.resolve(cfg, {original, legacy}) == ({}, {})
+    window = node_alerts.ClientWindow(cfg)
+    node_alerts._client_sample(cfg, window, 10)
+    assert original not in window.history and len(window.history) == 3
+
+
+def test_retire_only_acknowledged_reassigned_keys_without_false_recovery(incident, tmp_path):
+    cfg, (original, other, _) = incident
+    cfg.SERVER_ALERT_CLIENT_MINUTES = 1
+    window = node_alerts.ClientWindow(cfg)
+    legacy = window._tag(1)
+    events = tmp_path / "events"
+    monitor = server_alerts.Monitor(cfg, events)
+    monitor.active = {original, legacy, other}
+    now = 1_800_000_000
+    monitor.outbox.enqueue({original: (False, "pending")}, now)
+    pending = monitor.outbox.dump()
+    with sqlite3.connect(cfg.XUI_DB_PATH) as c:
+        c.execute("UPDATE clients SET sub_id='new-id' WHERE email='label-a'")
+    for ts in (now, now + 60):
+        sample = node_alerts._client_sample(cfg, window, ts)
+        assert not monitor.changes({"ts": ts, "client_window": sample})
+        if ts == now:
+            assert monitor.active == {original, legacy, other}
+    assert monitor.active == {original, other} and monitor.dirty
+    monitor.persist()
+    restored = server_alerts.Monitor(cfg, events)
+    assert restored.active == {original, other}
+    assert restored.outbox.dump() == pending
+
+
+def test_legacy_schema_still_samples_anonymous_traffic(incident):
+    cfg, _ = incident
+    window = node_alerts.ClientWindow(cfg)
+    with sqlite3.connect(cfg.XUI_DB_PATH) as c:
+        c.execute("DROP TABLE clients")
+    node_alerts._client_sample(cfg, window, 10)
+    with sqlite3.connect(cfg.XUI_DB_PATH) as c:
+        c.execute("UPDATE client_traffics SET down=? WHERE id=2", (12 * node_alerts.GIB,))
+    reading = node_alerts._client_sample(cfg, window, 70)
+    assert reading.high == {window._tag(2): 12 * node_alerts.GIB}
+    assert identity.resolve(cfg, set(reading.high)) == ({}, {})
 
 
 @pytest.mark.parametrize(("tag", "country"), [
@@ -139,7 +242,7 @@ def test_pg_traffic_looks_up_only_full_matching_keys(incident, monkeypatch):
     pg.execute.side_effect = [[(1,), (2,), (3,)], [(1, USER, "label-a", "sub-a", 0, "Мария")]]
     monkeypatch.setattr(services.xui_api, "_xui_postgres_dsn", lambda: "fixture")
     monkeypatch.setattr(node_alerts, "alert_postgres", lambda dsn: nullcontext(pg))
-    wrong = keys[1][:15] + "0" * 16
+    wrong = keys[1][:15] + "0" * 16 + keys[1][31:]
     assert identity.resolve(cfg, {keys[0], wrong}) == ({keys[0]: "Клиент Фёдор @fargo_example"}, {keys[0]: PERSON[0]})
     assert pg.execute.call_args.args[1] == ([1],)
     assert "to_jsonb(c)->>'comment'" in pg.execute.call_args.args[0]
