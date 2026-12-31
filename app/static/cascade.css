@@ -354,7 +354,7 @@
 }
 .mon-live { --live-a:#6be8ca; --live-b:#85b3ff; }
 .mon-live .chart:not([hidden]) { display:grid; grid-template-columns:max-content minmax(0,1fr); grid-template-rows:minmax(0,1fr); gap:10px; }
-.mon-live .live-axis { display:flex; flex-direction:column; justify-content:space-between; margin-block:-7px; color:var(--muted); font:12px/14px var(--font-ui); font-variant-numeric:tabular-nums; white-space:nowrap; }
+.mon-live .live-axis { display:flex; flex-direction:column; justify-content:space-between; align-self:stretch; margin-block:0; color:var(--muted); font:12px/14px var(--font-ui); font-variant-numeric:tabular-nums; white-space:nowrap; }
 .mon-live .chart svg { background:linear-gradient(var(--line-soft),var(--line-soft)) center/100% 1px no-repeat; border-block:1px solid var(--line-soft); }
 .mon-live .live-line { fill:none; stroke:var(--live-a); stroke-width:2; vector-effect:non-scaling-stroke; stroke-linecap:round; stroke-linejoin:round; }
 .mon-live .live-line.second { stroke:var(--live-b); }

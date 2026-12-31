@@ -283,3 +283,30 @@ def test_bot_saved_file_or_text_resumes_and_edits_only_confirmation(outbox, kind
     method = "sendMessage" if kind == "text" else "send" + kind.title()
     assert commands == [(method, 701), (method, 702), ("editMessageText", 77)]
     assert audit == ["broadcast_completed"]
+
+
+@pytest.mark.parametrize("delay, attempts", [(3601, 1), (70, 4)])
+def test_rate_limit_does_not_skip_to_next_chat(outbox, delay, attempts):
+    job = outbox.enqueue([701, 702, 703], photo=True)
+    sent, original = [], outbox.post
+
+    def limit(url, *, data, files=None):
+        target = int(data["chat_id"])
+        sent.append(target)
+        if target != 702:
+            return original(url, data=data, files=files)
+        return httpx.Response(429, json={"ok": False, "parameters": {"retry_after": delay}})
+
+    outbox.post = limit
+    before = time.time()
+    assert outbox.worker.run(job) == 1
+    assert sent == [701] + [702] * attempts
+    status = outbox.manager.read_status()
+    assert status["state"] == "failed" and str(delay) in status["message"]
+    assert status["delivered"] == status["processed"] == 1
+    assert status["failed"] == status["uncertain"] == 0
+    saved = json.loads((outbox.manager.job_dir(job) / "delivery.json").read_text())
+    assert not saved["in_flight"] and saved["retry_at"] >= before + delay
+    assert not outbox.manager.broadcast_busy()
+    assert outbox.resume() == 0
+    assert sent == [701] + [702] * attempts

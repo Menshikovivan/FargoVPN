@@ -2691,6 +2691,59 @@ def _upload_release_asset(base, release_id, payload, upload_url, name, data, con
     return matches[0]
 
 
+def _prune_publication_cache(archive: Path, previous: Path | None) -> None:
+    """Keep the new file, the previous Latest, active installs and two recent objects."""
+    try:
+        pinned = {archive.resolve()}
+        if previous is not None:
+            pinned.add(previous.resolve())
+        status = read_status()
+        if update_job_busy(status):
+            manifest = read_job_manifest(status["job_id"])
+            active = manifest["update"].get("path")
+            if active:
+                pinned.add(Path(active).resolve())
+        # This directory and filename format belong only to the new cache.
+        # Never prune legacy versioned FULL files or user-provided archives.
+        old = sorted(
+            (p for p in archive.parent.glob("*.tar.gz")
+             if re.fullmatch(r"[a-f0-9]{64}\.tar\.gz", p.name)
+             and not p.is_symlink() and p.is_file() and p.resolve() not in pinned),
+            key=lambda p: p.stat().st_mtime_ns, reverse=True,
+        )
+        for path in old[2:]:
+            path.unlink(missing_ok=True)
+    except Exception as error:
+        LOGGER.warning("Очистка кэша публикаций отложена (%s)", type(error).__name__)
+
+
+def _store_publication(target: Path, metadata: dict[str, Any], make_latest: bool) -> None:
+    """Commit a verified local copy before switching the atomic Latest pointer."""
+    previous = latest_local_update(verify=False)
+    latest = _latest_path()
+    archive = target.parent.parent / f"{metadata['sha256']}.tar.gz"
+    metadata["path"] = str(archive)
+    staged_meta = target.with_name("latest.json")
+    if make_latest:
+        staged_meta.write_text(json.dumps(metadata, ensure_ascii=False, indent=2), encoding="utf-8")
+        os.chmod(staged_meta, 0o600)
+    created = not archive.exists()
+    if created:
+        target.replace(archive)
+    elif archive.is_symlink() or sha256_file(archive) != metadata["sha256"]:
+        raise UpdateError("Файл в кэше публикаций не соответствует контрольной сумме")
+    if make_latest:
+        try:
+            staged_meta.replace(latest)
+        except OSError:
+            if created and staged_meta.exists():
+                archive.unlink(missing_ok=True)
+            raise
+        invalidate_update_cache()
+    if previous or not latest.exists() or make_latest:
+        _prune_publication_cache(archive, Path(previous["path"]) if previous else None)
+
+
 def _publish_update_locked(source: Path, original_name: str = "update.tar.gz", progress: Callable[[int, str, str], None] | None = None) -> dict[str, Any]:
     def report(percent: int, phase: str, message: str) -> None:
         if progress:
@@ -2698,26 +2751,31 @@ def _publish_update_locked(source: Path, original_name: str = "update.tar.gz", p
     report(4, "validating", "Проверяется архив обновления")
     info = inspect_archive(source)
     version = str(info["version"])
-    root = update_dir()
-    published = root / "published"
-    published.mkdir(parents=True, exist_ok=True)
-    safe_version = re.sub(r"[^0-9A-Za-z._+-]", "_", version)
-    target = published / f"vpn_service_update_{safe_version}.tar.gz"
-    temp = target.with_suffix(".tmp")
-    shutil.copy2(source, temp)
-    os.chmod(temp, 0o600)
-    temp.replace(target)
-    checksum = sha256_file(target)
+    tag = github_release_tag(version)
+    if _release_tag_sha(tag):
+        raise UpdateError(f"Тег {tag} уже существует. Публикация остановлена; версия релиза должна быть новой.")
+    cache = update_dir() / "published" / "objects"
+    if cache.parent.is_symlink() or cache.is_symlink() or not _path_inside_update_dir(cache):
+        raise UpdateError("Недопустимый каталог кэша публикаций")
+    cache.mkdir(parents=True, exist_ok=True, mode=0o700)
+    with tempfile.TemporaryDirectory(prefix=".pending-", dir=cache) as pending:
+        target = Path(pending) / "candidate.tar.gz"
+        shutil.copyfile(source, target)
+        os.chmod(target, 0o600)
+        checksum = sha256_file(target)
+        if info.get("sha256", checksum) != checksum:
+            raise UpdateError("Архив изменился после проверки")
+        return _publish_staged(target, version, tag, checksum, original_name, report)
+
+
+def _publish_staged(target: Path, version: str, tag: str, checksum: str, original_name: str,
+                    report: Callable[[int, str, str], None]) -> dict[str, Any]:
     changelog = _read_changelog_from_archive(target, version)
     asset_name = github_asset_name(version, original_name)
-    tag = github_release_tag(version)
     release_name = github_release_name(version)
     body = github_notes(changelog, version, checksum, target.stat().st_size)
     base = f"/repos/{quote(github_owner(), safe='')}/{quote(github_repo(), safe='')}"
     endpoint = f"{base}/releases/tags/{quote(tag, safe='')}"
-
-    if _release_tag_sha(tag):
-        raise UpdateError(f"Тег {tag} уже существует. Публикация остановлена; версия релиза должна быть новой.")
 
     report(10, "validating", "Архив проверен; подготавливаются данные GitHub")
     repo_settings = _github_configure_repository()
@@ -2819,7 +2877,6 @@ def _publish_update_locked(source: Path, original_name: str = "update.tar.gz", p
             "size": target.stat().st_size,
             "sha256": checksum,
             "published_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
-            "path": str(target),
             "source": "github",
             "changelog": changelog,
             "github_release_id": release_id,
@@ -2839,12 +2896,7 @@ def _publish_update_locked(source: Path, original_name: str = "update.tar.gz", p
             "github_release_assets": list(verified_release.get("assets") or []),
             "github_release_verified": True,
         }
-        if make_latest:
-            temp_meta = _latest_path().with_suffix(".tmp")
-            temp_meta.write_text(json.dumps(metadata, ensure_ascii=False, indent=2), encoding="utf-8")
-            os.chmod(temp_meta, 0o600)
-            temp_meta.replace(_latest_path())
-            invalidate_update_cache()
+        _store_publication(target, metadata, make_latest)
         if main_sync.get("backup_ref"):
             try:
                 _github_delete_ref(str(main_sync["backup_ref"]))

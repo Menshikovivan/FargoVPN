@@ -79,12 +79,12 @@ def _telegram_call(
                     retry_after = int(parameters.get("retry_after") or 0)
                 except (TypeError, ValueError):
                     retry_after = 0
-            if response.status_code == 429 and attempt < 3:
-                # Never retry before Telegram's requested cooldown. Refuse an
-                # excessive wait rather than silently shortening it.
-                if retry_after > 3600:
-                    return False, payload, description + " (retry_after превышает час; повтор отложен)"
-                (retry or time.sleep)(max(1, retry_after))
+            if response.status_code == 429:
+                delay = max(1, retry_after)
+                if delay > 3600 or attempt == 3:
+                    # Do not bypass the cooldown by POSTing to the next recipient.
+                    return False, {"_http_status": 429, "_cooldown": delay}, description
+                (retry or time.sleep)(delay)
                 continue
             return False, payload, description
         except httpx.RequestError as error:
@@ -328,6 +328,18 @@ def _deliver(job_id, manifest, status, *, resume):
             _wait(0)
             ok, payload, detail = _send(client, manifest, cursor, directory, int(item["tg_id"]))
             cursor.in_flight = False
+            if not ok and payload.get("_http_status") == 429:
+                # The request was explicitly rejected. Keep the current recipient
+                # pending and preserve the cooldown if interrupted before status save.
+                delay = payload["_cooldown"]
+                cursor.retry_at = math.ceil(time.time()) + delay
+                cursor.save(directory)
+                message = f"Рассылка остановлена. Telegram ограничил отправку на {delay} с."
+                broadcast_manager.write_status(
+                    job_id, "failed", finished_at=_now(), **_progress(cursor, total, message),
+                    error="Проверьте доставку. Повтор всей рассылки может создать дубли.",
+                )
+                return 1
             if payload.get("_offline"):
                 # The boot unit allows at most three starts. Do not lose one
                 # recipient per retry or leave the panel blocked at its limit.

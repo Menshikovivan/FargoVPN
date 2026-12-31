@@ -35,13 +35,29 @@ window.fvPercentRange = (min,max) => {
 window.fvServerClock = start => {
   const ticks = () => performance.now();
   let origin = start - ticks();
+  let pending = null, lastStamp = null;
   const now = () => origin + ticks();
   const sync = stamp => {
     const server = typeof stamp === 'string' ? Date.parse(stamp) : NaN;
-    const delta = server - now();
-    // Reject malformed jumps and old concurrent replies. A slow page load or
-    // normal polling latency must not invalidate every subsequent measurement.
-    if (delta > 0 && delta <= 120000) origin += delta;
+    if (!Number.isFinite(server) || server === lastStamp) return;
+    lastStamp = server;
+    const tick = ticks(), delta = server - (origin + tick);
+    if (delta <= 120000) {
+      if (delta > 0) origin += delta;
+      if (delta >= -1000) pending = null;
+      return;
+    }
+    // performance.now() can pause while the device sleeps. Confirm a large
+    // jump across polls, not with a replay or two concurrent API calls.
+    if (pending && server < pending.server) {
+      // Do not turn A, an older B and a replay of A into two fresh samples.
+      pending = null;
+    } else if (!pending || Math.abs(delta - pending.delta) > 1000) {
+      pending = {server, tick, delta};
+    } else if (tick - pending.tick >= 1000 && server - pending.server >= 1000) {
+      origin += delta;
+      pending = null;
+    }
   };
   return {now, sync};
 };
