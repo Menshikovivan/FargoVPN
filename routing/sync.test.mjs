@@ -6,6 +6,7 @@ import { tmpdir } from 'node:os';
 import { basename, join } from 'node:path';
 import test from 'node:test';
 import { pathToFileURL } from 'node:url';
+import { planPrune } from './prune.mjs';
 
 const base = 'https://raw.githubusercontent.com/Menshikovivan/FargoVPN/main/routing/public/';
 const source = 'https://raw.githubusercontent.com/SpeedeMiner/RU-Speede-VPN/main/happ/ru-speede-vpn.json';
@@ -192,4 +193,132 @@ test('late install error rolls back all changed files and removes unpublished as
   }
   const bytes = files => files.map(([name, hash]) => [name, hash]);
   assert.deepEqual(bytes(await snapshot()), bytes(before));
+});
+
+// Small, offline Git fixture. Snapshots are ordered from HEAD to the oldest
+// first-parent commit. No repository, staging area or user Git settings are used.
+const now = 1800000000;
+const cutoff = now - 7 * 86400;
+const asset = (type, text) => type + '-' + sha(text).slice(0, 32) + '.dat';
+const current = asset('geoip', 'current');
+const previous = asset('geoip', 'previous');
+const oldSite = asset('geosite', 'old');
+const currentSite = asset('geosite', 'current-site');
+
+function published(ipName = current) {
+  const ref = (file, content) => ({ file, sha256: sha(content) });
+  const doc = { Geoipurl: base + ipName, Geositeurl: base + currentSite };
+  return {
+    'profile.json': JSON.stringify(doc),
+    'navigator-test.json': JSON.stringify(doc),
+    'navigator-test-happ.txt': 'happ://routing/onadd/' + Buffer.from(JSON.stringify(doc)).toString('base64'),
+    'server.json': JSON.stringify({ version: 1, geoip: ref(ipName, ipName === current ? 'current' : 'previous'),
+      geosite: ref(currentSite, 'current-site') }),
+  };
+}
+
+async function archiveFixture(t) {
+  const root = await fs.mkdtemp(join(tmpdir(), 'routing-archive-'));
+  t.after(() => fs.rm(root, { recursive: true, force: true }));
+  const dir = join(root, 'routing', 'public');
+  await fs.mkdir(dir, { recursive: true });
+  const stored = {
+    ...published(), [current]: 'current', [previous]: 'previous', [oldSite]: 'old', [currentSite]: 'current-site',
+    [previous + '.sha256']: sha('previous') + '\n', 'geoip-custom.dat': 'custom',
+    'geosite.dat': 'unversioned', [asset('geoip', 'absent') + '.sha256']: 'unpaired',
+  };
+  const working = { ...stored, [asset('geoip', 'local')]: 'local' };
+  const update = async files => {
+    for (const [name, data] of Object.entries(files)) await fs.writeFile(join(dir, name), data);
+  };
+  await update(working);
+  const old = { ...stored, ...published(previous) };
+  const snapshots = [[now - 30, stored], [cutoff - 1, old]];
+  const hash = data => createHash('sha1').update(data).digest('hex');
+  const ids = [hash('head'), hash('base'), hash('older')];
+  const blobs = new Map();
+  const options = { shallow: false, fetch: [], changed: '' };
+  function git(cmd, ...args) {
+    switch (cmd) {
+      case 'rev-parse': return args.includes('--is-shallow-repository') ? String(options.shallow) : ids[0];
+      case 'log': return snapshots.slice(0, options.shallow ? 1 : snapshots.length)
+        .map(([ts], i) => ts + ' ' + ids[i]).join('\n');
+      case 'fetch':
+        options.fetch.push(args);
+        options.shallow = false;
+        return '';
+      case 'ls-tree': {
+        const commit = args[1].split(':')[0];
+        return Object.entries(snapshots[ids.indexOf(commit)][1]).map(([name, data]) => {
+          const id = hash(data);
+          blobs.set(id, data);
+          return '100644 blob ' + id + '\t' + name + '\0';
+        }).join('');
+      }
+      case 'cat-file': return blobs.get(args[1]);
+      case 'diff': return args.includes('--cached') ? '' : options.changed;
+      default: assert.fail(cmd);
+    }
+  }
+  return { plan: (deepen = false) => planPrune({ root, now, git, deepen }), update, stored, old, snapshots, options, dir };
+}
+
+test('retention includes the cutoff snapshot, direct and Happ links, and protects a reactivated database', async t => {
+  const { plan, stored, old, snapshots, update, dir } = await archiveFixture(t);
+  const pair = [previous, previous + '.sha256'];
+  assert.deepEqual(plan(), [oldSite]);
+  snapshots.unshift([now, stored]);
+  snapshots[1] = [cutoff, stored];
+  assert.deepEqual(plan(), [oldSite], 'replacement exactly seven days ago');
+  snapshots[1][0]--;
+  assert.deepEqual(plan(), [...pair, oldSite], 'replacement more than seven days ago');
+  snapshots[1][0] = now - 1;
+  snapshots[2][1] = stored;
+  for (const [name, value] of Object.entries(published(previous))) {
+    snapshots[1][1] = { ...stored, [name]: value };
+    assert.deepEqual(plan(), [oldSite], 'historical ' + name);
+  }
+  snapshots[1][1] = stored;
+  await update(published(previous));
+  assert.deepEqual(plan(), [oldSite], 'retain HEAD and newly generated profiles');
+  assert.equal(await fs.readFile(join(dir, oldSite), 'utf8'), old[oldSite], 'dry run never removes files');
+});
+
+test('retention skips new, untracked, changed or unexpected assets and checks the sidecar', async t => {
+  const { plan, old, snapshots, options, update } = await archiveFixture(t);
+  snapshots[1][1] = { ...old, ...published() };
+  delete snapshots[1][1][previous + '.sha256'];
+  assert.deepEqual(plan(), [oldSite], 'new sidecar protects the pair');
+  delete snapshots[1][1][oldSite];
+  assert.deepEqual(plan(), [], 'new unreferenced asset is retained');
+  snapshots[1][1] = { ...old, ...published() };
+  options.changed = 'routing/public/' + previous + '.sha256\0';
+  await update({ [oldSite + '.sha256']: sha('old') });
+  assert.deepEqual(plan(), [], 'modified tracked and untracked sidecars are retained');
+  options.changed = '';
+  await update({ [previous + '.sha256']: sha('unexpected') });
+  assert.throws(() => plan(), /Unverified/);
+});
+
+test('retention fails closed on shallow history, bad profiles, missing data or timestamps out of order', async t => {
+  const { plan, old, snapshots, options, update } = await archiveFixture(t);
+  options.shallow = true;
+  assert.throws(() => plan(), /Unverified/);
+  assert.deepEqual(options.fetch, []);
+  assert.deepEqual(plan(true), [oldSite]);
+  assert.equal(options.fetch.length, 1);
+  assert.ok(options.fetch[0].includes('--no-tags') && options.fetch[0].includes('--deepen'));
+  assert.equal(options.fetch[0].at(-2), 'origin');
+  assert.match(options.fetch[0].at(-1), /^[0-9a-f]{40}$/);
+  snapshots[1][0] = now;
+  assert.throws(() => plan(), /Unverified/);
+  snapshots[1][0] = cutoff - 1;
+  snapshots[1][1] = { ...old, 'navigator-test-happ.txt': 'invalid' };
+  assert.throws(() => plan(), /Unverified/);
+  snapshots[1][1] = { ...old };
+  delete snapshots[1][1][previous];
+  assert.throws(() => plan(), /Unverified/);
+  snapshots[1][1] = old;
+  await update({ 'profile.json': '{}' });
+  assert.throws(() => plan());
 });

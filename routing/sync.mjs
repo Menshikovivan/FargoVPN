@@ -1,8 +1,8 @@
 import { createHash } from 'node:crypto';
-import { mkdir, mkdtemp, readFile, rename, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, rename, rm, unlink, writeFile } from 'node:fs/promises';
 import { isIP } from 'node:net';
 import { join } from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 
 const upstream = 'https://raw.githubusercontent.com/SpeedeMiner/RU-Speede-VPN/main/happ/ru-speede-vpn.json';
 const sourceBase = 'https://cdn.jsdelivr.net/gh/SpeedeMiner/Geosite-ru-light@release/geosite_RU.dat';
@@ -349,3 +349,21 @@ await writeOutputs([
   ['server.json', asJson(server)],
 ]);
 console.log('Verified MapKit direct and Discord proxy routing; profile timestamp ' + timestamp);
+
+// Only the checked-out publish job can retire databases. Keep manual generation
+// and test imports free of Git access, including in the Actions verify job.
+if (process.argv[1] && pathToFileURL(process.argv[1]).href === import.meta.url
+    && process.env.GITHUB_ACTIONS === 'true' && process.env.GITHUB_JOB === 'publish'
+    && process.env.GITHUB_REPOSITORY === 'Menshikovivan/FargoVPN' && process.env.GITHUB_REF === 'refs/heads/main'
+    && process.env.GITHUB_WORKFLOW_REF === 'Menshikovivan/FargoVPN/.github/workflows/sync-fargovpn-routing.yml@refs/heads/main') {
+  let retired = [];
+  try {
+    const { planPrune } = await import('./prune.mjs');
+    retired = planPrune({ deepen: true });
+  } catch {
+    console.warn('::warning::Skipped routing cleanup. Could not verify seven days of Git history, profiles or assets.');
+  }
+  // An I/O failure here must fail the job before git add and push.
+  for (const name of retired) await unlink(join(output, name));
+  if (retired.length) console.log('Retired routing files including checksums: ' + retired.length);
+}
