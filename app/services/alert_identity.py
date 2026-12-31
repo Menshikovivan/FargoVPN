@@ -1,6 +1,7 @@
 """Transient labels for traffic alerts. No profile cache, journal or outbox data."""
 from __future__ import annotations
 
+import hmac
 import re
 import sqlite3
 import time
@@ -10,7 +11,7 @@ from uuid import UUID
 
 from user_identity import normalize_username
 
-from services import cascade_monitor, node_alerts
+from services import cascade_monitor, client_traffic, node_alerts
 
 
 def _uuid(value):
@@ -43,7 +44,7 @@ def _routes():
 def _clients(config, keys):
     # Legacy alerts only contain the row fingerprint. Never attach a current
     # contact to them, even if the numeric row ID happens to match.
-    wanted = {k.rsplit(":", 1)[0] for k in keys if k.count(":") == 2}
+    wanted = {client_traffic.counter_key(k) for k in keys if client_traffic.verified(k)}
     if not wanted:
         return {}
     window = node_alerts.ClientWindow(config)
@@ -76,6 +77,15 @@ def _clients(config, keys):
     return confirmed
 
 
+class _Links(dict):
+    """Keep SQL link times transient. The public mapping still contains IDs."""
+
+    def __init__(self):
+        super().__init__()
+        self.since = {}
+        self.cards = {}
+
+
 def _confirmed_links(conn, ids):
     # init_db also creates automatic self-links for positive profile numbers.
     # Require a later incoming private message. Count all other links, even a
@@ -101,19 +111,26 @@ def _confirmed_links(conn, ids):
            AND NOT EXISTS (SELECT 1 FROM telegram_profile_links other
                             WHERE other.telegram_id=l.profile_tg_id AND other.profile_tg_id<>l.profile_tg_id)
     """, (sorted(ids),))
-    confirmed = {}
+    confirmed = _Links()
     for profile, contact, linked, seen in rows:
+        # A link with malformed times must not be treated as "no link" when
+        # deciding if it is safe to disclose a label from the current profile.
+        confirmed.since[profile] = None
         if type(contact) is not int or not 0 < contact < 2**52 or not linked or not seen:
             continue
         # user_events uses the bot host's local clock. linked_at may include
         # an explicit PostgreSQL time zone, so comparing text is not safe.
         try:
-            start = datetime.fromisoformat(str(linked)).timestamp()
+            instant = datetime.fromisoformat(str(linked))
+            start = instant.timestamp()
             message = datetime.fromisoformat(str(seen)).timestamp()
         except (ValueError, OverflowError, OSError):
             continue
         if start < message <= time.time():
             confirmed[profile] = contact
+            if (instant.tzinfo is not None
+                    and re.search(r"(?:Z|[+-](?:(?:0[0-9]|1[0-3])(?::?[0-5][0-9])?|14(?::?00)?))$", str(linked))):
+                confirmed.since[profile] = start
     return confirmed
 
 
@@ -224,7 +241,7 @@ def resolve(config, keys):
     except Exception:  # noqa: BLE001 - never log driver exceptions with identifying data
         # A separate FargoVPN DB outage does not invalidate confirmed routes.
         return labels, {}
-    contacts = {}
+    contacts = _Links()
     for key, (uid, email, sub_id, remote_tg, comment) in people.items():
         matches = profiles.get(uid, ())
         if len(matches) != 1:
@@ -236,9 +253,34 @@ def resolve(config, keys):
             continue
         labels[key] = _person(matches[0], key[7:15], comment=comment, private=bool(admin),
                               confirmed=bool(admin and links.get(tg) == tg))
+        contacts.cards[key] = tg
+        if tg in getattr(links, "since", {}):
+            contacts.since[key] = links.since[tg]
         if admin and tg in links:
             contacts[key] = links[tg]
     return labels, contacts
+
+
+def check_delivery(config, outbox, keys, labels, contacts, now):
+    """Deny a new or unverifiable contact, even on a retry after restart."""
+    secret = str(getattr(config, "BOT_TOKEN", "") or "").encode()
+    for key in keys:
+        event = outbox.pending[key]
+        if key not in labels or labels[key].startswith("Каскад Москва → "):
+            continue
+        card = getattr(contacts, "cards", {}).get(key)
+        since = getattr(contacts, "since", {}).get(key, 0)
+        contact = contacts.get(key)
+        material = f"contact-v1:{key}:{event.first}:{card}:{contact or card}:{since}"
+        stamp = hmac.digest(secret, material.encode(), "sha256")[:16].hex()
+        previous = outbox.witness.get(key)
+        immediate = event.first == now and event.count == 1 and event.detail and not previous
+        if (not secret or since is None or since >= event.first
+                or not immediate and (previous != stamp or not contact and labels[key] != f"Клиент · ID профиля {card}")):
+            labels.pop(key, None)
+            contacts.pop(key, None)
+        elif immediate:
+            outbox.witness[key] = stamp
 
 
 def render(key, text, labels):

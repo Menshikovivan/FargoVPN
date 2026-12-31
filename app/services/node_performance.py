@@ -65,7 +65,10 @@ def _empty(status="unknown", ts=None):
     return dict.fromkeys(FIELDS) | dict(ts=ts, status=status, xray_state="unknown")
 
 
-def _normalize(row, now):
+def normalize_node(row, now):
+    """Use identical freshness and availability rules in history and the live table."""
+    if row.get("enable", row.get("enabled", True)) is not True:
+        return _empty()
     heartbeat = _integer(row.get("lastHeartbeat"))
     if not heartbeat or heartbeat > now or row.get("status") not in ("online", "offline"):
         return _empty()
@@ -113,7 +116,7 @@ def _encode(rows, now):
         key = _key(row)
         if key:
             indexed[key] = None if key in indexed else row
-    values = [_normalize(indexed.get(key) or {}, now) for key in KEYS]
+    values = [normalize_node(indexed.get(key) or {}, now) for key in KEYS]
     return [now, *[[row[k] for k in FIELDS] for row in values]]
 
 
