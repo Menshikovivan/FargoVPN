@@ -107,24 +107,28 @@
       return;
     }
     const min = Math.min(...values), max = Math.max(...values);
+    const [low,high] = (unit === '%' && window.fvPercentRange) ? window.fvPercentRange(min,max) : [min,max];
     const start = points[0].t, span = points[points.length-1].t - start;
     if (span <= 0) return;
-    let last = null, path = '';
+    const coords = [];
+    let last = null;
     for (const {t,v,gap} of points) {
       if (!valid(v)) { last = null; continue; }
-      const x = 1+98*(t-start)/span, y = max === min ? 12 : 20-16*(v-min)/(max-min);
+      const x = 1+98*(t-start)/span, y = high === low ? 12 : 20-16*(v-low)/(high-low);
       const move = last == null || t-last > (gap || maxGap);
-      path += (move ? 'M' : 'L') + x.toFixed(2)+' '+y.toFixed(2)+(move ? 'h.01' : '');
+      coords.push([x,y,move]);
       last = t;
     }
     host.title = title+' · '+number(min)+'–'+number(max)+unit;
+    if (unit === '%') host.title += ' · Шкала '+number(low)+'–'+number(high)+'%';
     const svg = document.createElementNS('http://www.w3.org/2000/svg','svg');
     const line = document.createElementNS(svg.namespaceURI,'path');
     svg.setAttribute('viewBox','0 0 100 24');
     svg.setAttribute('preserveAspectRatio','none');
     svg.setAttribute('role','img');
     svg.setAttribute('aria-label',host.title);
-    line.setAttribute('d',path);
+    const shown = window.fvThinLine?.(coords, 1.5) ?? coords;
+    line.setAttribute('d', window.fvMetricPath?.(shown) ?? coords.map(([x,y,m]) => (m?'M':'L')+x+' '+y).join(''));
     svg.append(line);
     host.append(svg);
   }
@@ -395,6 +399,7 @@
       cell.append(el('span','',label),value);
       services.append(cell);
     }
+    fail.title = 'Служба на сервере FargoVPN';
     health.append(route,services,state,error);
     pane.append(health);
     xui.remove();
@@ -429,8 +434,8 @@
       canvas.before(hint);
       canvas.hidden = true;
       if (i) {
-        const rate = el('div','sys-rate','↓ Приём / ↑ отдача ');
-        rate.append(speed);
+        const rate = el('div','sys-rate live-key');
+        rate.append(el('span','','↓ Приём'), el('span','','↑ Отдача'),speed);
         hint.before(rate);
       }
       chart.append(plot);
@@ -463,7 +468,7 @@
       else build.removeAttribute('aria-label');
       state.hidden = !!running;
       if (!ok) state.textContent = 'Нет связи с 3x-ui';
-      fail.textContent = protectedHost ? 'Активен' : clean(data?.fail2ban?.status || data?.fail2ban?.state) || '—';
+      fail.textContent = clean(data?.fail2ban?.label) || (protectedHost ? 'Активен' : 'Нет данных');
       fail.classList.toggle('sys-ok',protectedHost);
       const up = nodes.filter(online).length;
       indicator.textContent = nodes.length ? up+' из '+nodes.length+' в сети' : 'Нет данных об узлах';

@@ -1283,6 +1283,10 @@ def github_validate_configuration() -> dict[str, Any]:
     }
 
 
+def _release_body(payload: dict[str, Any]) -> str:
+    return re.sub(r"\s*<!-- fargovpn-publish-[0-9a-f]{32} -->\s*$", "", str(payload.get("body") or ""))
+
+
 def github_latest_release() -> dict[str, Any]:
     owner = github_update_owner()
     if not owner:
@@ -1333,7 +1337,7 @@ def github_latest_release() -> dict[str, Any]:
         raise UpdateError("Размер архива последнего GitHub Release вне допустимого диапазона")
     digest = str(asset.get("digest") or "").strip().lower()
     checksum = digest.split(":", 1)[1] if digest.startswith("sha256:") else ""
-    body = str(payload.get("body") or "")
+    body = _release_body(payload)
     if not checksum:
         match = re.search(r"SHA-256:\s*`?([0-9a-f]{64})", body, flags=re.I)
         checksum = match.group(1).lower() if match else ""
@@ -1382,7 +1386,7 @@ def _github_release_metadata(payload: dict[str, Any]) -> dict[str, Any]:
         raise UpdateError(f"Размер архива релиза {version} вне допустимого диапазона")
     digest = str(asset.get("digest") or "").strip().lower()
     checksum = digest.split(":", 1)[1] if digest.startswith("sha256:") else ""
-    body = str(payload.get("body") or "")
+    body = _release_body(payload)
     if not checksum:
         match = re.search(r"SHA-256:\s*`?([0-9a-f]{64})", body, flags=re.I)
         checksum = match.group(1).lower() if match else ""
@@ -1721,20 +1725,60 @@ def _github_main_public_files(archive_root: Path, archive_path: Path, version: s
     return files
 
 
-def _github_main_tree_state(owner: str, repo: str, commit_sha: str) -> dict[str, tuple[str, str, str]]:
-    """Return each Git file's type, mode, and content SHA from a complete tree."""
-    commit = github_request("GET", f"/repos/{owner}/{repo}/git/commits/{quote(commit_sha, safe='')}")
+_GITHUB_TEMPORARY = {408, 500, 502, 503, 504}
+
+
+def _github_repeatable(method: str, path: str, **kwargs: Any) -> httpx.Response:
+    """Only reads and immutable, content-addressed objects can be replayed."""
+    is_tree = path.endswith("/git/trees")
+    if method != "GET" and not (method == "POST" and (is_tree or path.endswith("/git/blobs"))):
+        raise ValueError("Unsafe GitHub retry")
+    for attempt in range(3):
+        try:
+            response = github_request(method, path, **kwargs)
+        except UpdateError as error:
+            if attempt == 2 or not isinstance(error.__cause__, (httpx.NetworkError, httpx.TimeoutException, httpx.RemoteProtocolError)):
+                raise
+            reason = type(error.__cause__).__name__
+        else:
+            # A normal validation error is permanent. GitHub also returns 422
+            # for a timeout while materializing a large Git tree.
+            timeout = (is_tree and method == "POST" and response.status_code == 422 and
+                       "request timed out" in github_json_error(response).casefold())
+            if attempt == 2 or (response.status_code not in _GITHUB_TEMPORARY and not timeout):
+                return response
+            if getattr(response, "headers", {}).get("retry-after"):
+                return response
+            reason = f"HTTP {response.status_code}"
+        LOGGER.warning("GitHub %s, %s. Повтор %d из 2", method, reason, attempt + 1)
+        time.sleep(2 ** attempt)
+    raise AssertionError("unreachable")
+
+
+def _github_commit_tree_sha(owner: str, repo: str, commit_sha: str) -> str:
+    commit = _github_repeatable("GET", f"/repos/{owner}/{repo}/git/commits/{quote(commit_sha, safe='')}")
     if commit.status_code >= 400:
         raise UpdateError(f"Не удалось получить дерево текущего main: HTTP {commit.status_code}: {github_json_error(commit)}")
     tree_sha = str(((commit.json().get("tree") or {}).get("sha")) or "").strip()
     if not re.fullmatch(r"[0-9a-f]{40}", tree_sha):
         raise UpdateError("GitHub вернул некорректный SHA дерева текущего main")
-    tree = github_request("GET", f"/repos/{owner}/{repo}/git/trees/{quote(tree_sha, safe='')}", params={"recursive": "1"})
+    return tree_sha
+
+
+def _github_main_tree_state(owner: str, repo: str, commit_sha: str) -> dict[str, tuple[str, str, str]]:
+    """Return each Git file's type, mode, and content SHA from a complete tree."""
+    return _github_tree_files(owner, repo, _github_commit_tree_sha(owner, repo, commit_sha))
+
+
+def _github_tree_files(owner: str, repo: str, tree_sha: str) -> dict[str, tuple[str, str, str]]:
+    tree = _github_repeatable("GET", f"/repos/{owner}/{repo}/git/trees/{quote(tree_sha, safe='')}", params={"recursive": "1"})
     if tree.status_code >= 400:
         raise UpdateError(f"Не удалось прочитать дерево текущего main: HTTP {tree.status_code}: {github_json_error(tree)}")
     payload = tree.json()
     if not isinstance(payload, dict) or not isinstance(payload.get("tree"), list):
         raise UpdateError("GitHub вернул некорректное дерево main")
+    if payload.get("sha", tree_sha) != tree_sha:
+        raise UpdateError("GitHub вернул дерево другого коммита")
     if payload.get("truncated"):
         raise UpdateError("GitHub вернул усечённое дерево main; публикация остановлена, чтобы не удалить файлы неверно")
     files: dict[str, tuple[str, str, str]] = {}
@@ -1878,7 +1922,8 @@ def _github_main_sync_public_files(public_files: dict[str, bytes], version: str,
     if not re.fullmatch(r"[0-9a-f]{40}", base_sha):
         raise UpdateError(f"GitHub вернул некорректный SHA ветки {branch}")
 
-    current_tree = _github_main_tree_state(owner, repo, base_sha)
+    base_tree = _github_commit_tree_sha(owner, repo, base_sha)
+    current_tree = _github_tree_files(owner, repo, base_tree)
     # Routing has its own publisher. Reuse its original Git objects and modes.
     # The independent CI workflow and its test are maintained in GitHub as well.
     preserved = {
@@ -1906,7 +1951,7 @@ def _github_main_sync_public_files(public_files: dict[str, bytes], version: str,
             blob_sha = digest.hexdigest()
             upload = blob_sha not in known_blobs
             if upload:
-                blob = github_request(
+                blob = _github_repeatable(
                     "POST", f"/repos/{owner}/{repo}/git/blobs",
                     json={"content": base64.b64encode(data).decode("ascii"), "encoding": "base64"},
                 )
@@ -1926,16 +1971,26 @@ def _github_main_sync_public_files(public_files: dict[str, bytes], version: str,
             entries.append({"path": path, "type": kind, "mode": mode, "sha": sha})
         expected.update(preserved)
 
-        # IMPORTANT: build the new tree from scratch. Do not inherit base_tree.
-        # The expected file set is the complete public repository surface, so
-        # omitted paths are physically absent from the new main tree. This is
-        # the strongest possible guarantee against stale files surviving in main.
-        tree = github_request("POST", f"/repos/{owner}/{repo}/git/trees", json={"tree": entries})
-        if tree.status_code >= 400:
-            raise UpdateError(f"Не удалось собрать дерево main: HTTP {tree.status_code}: {github_json_error(tree)}")
-        tree_sha = str((tree.json() or {}).get("sha") or "").strip()
-        if not re.fullmatch(r"[0-9a-f]{40}", tree_sha):
-            raise UpdateError("GitHub вернул некорректный SHA дерева main")
+        # A normal update touches only a few files. Preserve unchanged Git
+        # objects by inheritance, but explicitly remove every retired path.
+        delta = [e for e in entries if current_tree.get(e["path"]) != expected[e["path"]]]
+        for path in stale_paths:
+            kind, mode, _ = current_tree[path]
+            delta.append({"path": path, "type": kind, "mode": mode, "sha": None})
+        tree_sha = base_tree
+        if delta:
+            # For bulk replacements or file/directory swaps, rebuild the
+            # complete tree to avoid parent-child conflicts in a single diff.
+            paths = {e["path"] for e in delta}
+            bulk = len(delta) * 2 > total_files
+            conflict = any(str(p) in paths for path in paths for p in PurePosixPath(path).parents)
+            body = {"tree": entries} if bulk or conflict else {"base_tree": base_tree, "tree": delta}
+            tree = _github_repeatable("POST", f"/repos/{owner}/{repo}/git/trees", json=body)
+            if tree.status_code != 201:
+                raise UpdateError(f"Не удалось собрать дерево main: HTTP {tree.status_code}: {github_json_error(tree)}")
+            tree_sha = str((tree.json() or {}).get("sha") or "").strip()
+            if not re.fullmatch(r"[0-9a-f]{40}", tree_sha):
+                raise UpdateError("GitHub вернул некорректный SHA дерева main")
 
         commit = github_request(
             "POST", f"/repos/{owner}/{repo}/git/commits",
@@ -1948,6 +2003,7 @@ def _github_main_sync_public_files(public_files: dict[str, bytes], version: str,
         if not re.fullmatch(r"[0-9a-f]{40}", commit_sha):
             raise UpdateError("GitHub вернул некорректный SHA commit main")
 
+        _verify_github_main_tree(owner, repo, commit_sha, expected)
         _wait_for_routing_check(owner, repo, base_sha, commit_sha, progress)
         latest_ref = github_request("GET", ref_path)
         if latest_ref.status_code >= 400:
@@ -2030,13 +2086,31 @@ def _prepare_release_tag(tag: str, commit_sha: str) -> bool:
     actual = _release_tag_sha(tag)
     if actual and actual != commit_sha:
         raise UpdateError(f"Тег {tag} уже указывает на другой коммит. Выберите новую версию; существующий тег не перезаписывается. main уже обновлён до {commit_sha}.")
-    if actual is None:
-        base = f"/repos/{quote(github_owner(), safe='')}/{quote(github_repo(), safe='')}"
+    if actual is not None:
+        return False
+    return _post_release_tag(tag, commit_sha)
+
+
+def _post_release_tag(tag: str, commit_sha: str) -> bool:
+    base = f"/repos/{quote(github_owner(), safe='')}/{quote(github_repo(), safe='')}"
+    try:
         response = github_request("POST", base + "/git/refs", json={"ref": "refs/tags/" + tag, "sha": commit_sha})
-        if response.status_code != 201:
+    except UpdateError as error:
+        reason = str(error)
+    else:
+        if response.status_code == 201:
+            return True
+        if response.status_code not in _GITHUB_TEMPORARY | {409, 422}:
             raise UpdateError(f"main обновлён, но тег не создан: HTTP {response.status_code}: {github_json_error(response)}")
-        return True
-    return False
+        reason = f"HTTP {response.status_code}"
+    # Even the same SHA does not establish who created the tag. A second
+    # writer can have won the race, so never delete or recreate this ref.
+    try:
+        current = _release_tag_sha(tag)
+    except Exception as error:
+        raise _ReleaseUncertain(f"Не удалось подтвердить тег {tag} после сбоя ({reason})") from error
+    state = "SHA совпадает" if current == commit_sha else "другой SHA" if current else "тег пока не виден"
+    raise _ReleaseUncertain(f"Создание тега {tag} не подтверждено ({reason}), {state}. Проверьте тег и main")
 
 
 def _verify_routing_advance(owner: str, repo: str, release_sha: str, head_sha: str) -> None:
@@ -2057,11 +2131,13 @@ def _verify_routing_advance(owner: str, repo: str, release_sha: str, head_sha: s
             raise UpdateError(f"После публикации релиза в main изменён файл вне маршрутизации: {path}")
 
 
-def _verify_draft_files(base, release_id, tag, files):
-    result = github_request("GET", f"{base}/releases/{release_id}")
+def _verify_draft_files(base, release_id, tag, files, payload):
+    result = _github_repeatable("GET", f"{base}/releases/{release_id}")
     if result.status_code != 200:
         raise UpdateError("Не удалось прочитать черновик GitHub")
     release = result.json()
+    if not _own_draft(release, payload) or release["id"] != release_id:
+        raise _ReleaseUncertain("Изменились данные черновика")
     assets = release.get("assets", [])
     by_name = {item["name"]: item for item in assets}
     if (release.get("draft") is not True or release.get("tag_name") != tag or
@@ -2071,7 +2147,7 @@ def _verify_draft_files(base, release_id, tag, files):
         entry = by_name[name]
         if entry.get("state") != "uploaded" or entry.get("size") != len(content):
             raise UpdateError("Файл загружен не полностью. " + name)
-        response = github_request("GET", f"{base}/releases/assets/{int(entry['id'])}",
+        response = _github_repeatable("GET", f"{base}/releases/assets/{int(entry['id'])}",
                                   headers={"Accept": "application/octet-stream"})
         if response.status_code == 302:
             # Do not forward the GitHub token or log the signed download URL.
@@ -2509,6 +2585,112 @@ def publish_update(source: Path, original_name: str = "update.tar.gz", progress:
         _PUBLISH_LOCK.release()
 
 
+class _ReleaseUncertain(UpdateError):
+    """A release may now depend on our tag. Do not remove any refs blindly."""
+
+
+def _own_draft(item: dict[str, Any], payload: dict[str, Any]) -> bool:
+    # Validate a server-generated id separately from the opaque marker in body.
+    return (isinstance(item, dict) and type(item.get("id")) is int and item["id"] > 0
+            and item.get("draft") is True
+            and all(item.get(k) == payload[k] for k in ("tag_name", "target_commitish", "name", "body", "prerelease")))
+
+
+def _find_created_draft(endpoint: str, payload: dict[str, Any]) -> dict[str, Any] | None:
+    """GET by tag omits unpublished drafts. Only the authenticated list can recover one."""
+    if not github_token():
+        raise _ReleaseUncertain("Для проверки черновика требуется доступ к GitHub")
+    found = None
+    for page in range(1, 11):
+        response = _github_repeatable("GET", endpoint, params={"per_page": 100, "page": page})
+        items = response.json() if response.status_code == 200 else None
+        if not isinstance(items, list):
+            raise _ReleaseUncertain("Не удалось получить список черновиков")
+        for item in items:
+            if not isinstance(item, dict) or not item.get("tag_name"):
+                raise _ReleaseUncertain("GitHub вернул неполные данные о релизах")
+            if item["tag_name"] == payload["tag_name"]:
+                if found is not None or not _own_draft(item, payload) or item.get("assets") != []:
+                    raise _ReleaseUncertain("Нельзя однозначно определить новый черновик")
+                found = item
+        if len(items) < 100:
+            return found
+    raise _ReleaseUncertain("Список черновиков слишком велик для автоматического восстановления")
+
+
+def _create_release_draft(endpoint: str, payload: dict[str, Any]) -> dict[str, Any]:
+    # A timeout on POST does not mean the draft wasn't created. Never repeat a
+    # non-idempotent POST on the strength of a single (possibly stale) read.
+    accepted = False
+    try:
+        response = github_request("POST", endpoint, json=payload)
+    except UpdateError as error:
+        if not isinstance(error.__cause__, httpx.RequestError):
+            raise
+        reason = type(error.__cause__).__name__
+    else:
+        if response.status_code == 201:
+            accepted = True
+            try:
+                item = response.json()
+            except ValueError:
+                item = None
+            if _own_draft(item, payload):
+                return item
+        elif response.status_code in {409, 422}:
+            # Another publisher may have claimed this tag between GET and POST.
+            # Rolling our tag back would also detach the concurrent release.
+            try:
+                details = response.json()
+            except ValueError:
+                details = {}
+            errors = details.get("errors") if isinstance(details, dict) else None
+            if response.status_code == 409 or (isinstance(errors, list) and any(
+                isinstance(e, dict) and e.get("code") == "already_exists" for e in errors
+            )):
+                raise _ReleaseUncertain("Конфликт создания релиза. Тег может использоваться другой публикацией")
+            raise UpdateError(f"GitHub отклонил параметры релиза: HTTP 422: {github_json_error(response)}")
+        elif response.status_code not in _GITHUB_TEMPORARY:
+            raise UpdateError(f"Не удалось создать GitHub Release: HTTP {response.status_code}: {github_json_error(response)}")
+        reason = f"HTTP {response.status_code}"
+    LOGGER.warning("GitHub Release, %s. Проверяем состояние черновика", reason)
+    for delay in (1, 3):
+        time.sleep(delay)
+        try:
+            draft = _find_created_draft(endpoint, payload)
+        except Exception as error:
+            raise _ReleaseUncertain(f"Результат создания черновика неизвестен ({reason})") from error
+        if draft:
+            return draft
+    if accepted:
+        raise _ReleaseUncertain("GitHub подтвердил создание черновика, но его данные не удалось проверить")
+    raise UpdateError(f"Создание GitHub Release прервалось ({reason}). После двух проверок черновик не найден.")
+
+
+def _upload_release_asset(base, release_id, payload, upload_url, name, data, content_type):
+    """Reconcile a lost upload acknowledgement before the four byte-for-byte checks."""
+    headers = {**github_headers(), "Content-Type": content_type, "Content-Length": str(len(data))}
+    try:
+        upload = httpx.post(upload_url, params={"name": name}, headers=headers, content=data, timeout=600.0, follow_redirects=False)
+    except httpx.RequestError as error:
+        reason = type(error).__name__
+    else:
+        if upload.status_code == 201:
+            return upload.json()
+        if upload.status_code not in _GITHUB_TEMPORARY:
+            raise UpdateError(f"Не удалось загрузить asset {name} в GitHub Release: HTTP {upload.status_code}: {github_json_error(upload)}")
+        reason = f"HTTP {upload.status_code}"
+    # Never delete a starter asset or issue another upload on an ambiguous response.
+    result = _github_repeatable("GET", f"{base}/releases/{release_id}")
+    item = result.json() if result.status_code == 200 else {}
+    if not _own_draft(item, payload) or item["id"] != release_id:
+        raise _ReleaseUncertain("Не удалось подтвердить черновик после сбоя загрузки")
+    matches = [a for a in item["assets"] if a.get("name") == name]
+    if len(matches) != 1:
+        raise UpdateError(f"Загрузка файла {name} не подтверждена ({reason})")
+    return matches[0]
+
+
 def _publish_update_locked(source: Path, original_name: str = "update.tar.gz", progress: Callable[[int, str, str], None] | None = None) -> dict[str, Any]:
     def report(percent: int, phase: str, message: str) -> None:
         if progress:
@@ -2531,7 +2713,8 @@ def _publish_update_locked(source: Path, original_name: str = "update.tar.gz", p
     tag = github_release_tag(version)
     release_name = github_release_name(version)
     body = github_notes(changelog, version, checksum, target.stat().st_size)
-    endpoint = f"/repos/{quote(github_owner(), safe='')}/{quote(github_repo(), safe='')}/releases/tags/{quote(tag, safe='')}"
+    base = f"/repos/{quote(github_owner(), safe='')}/{quote(github_repo(), safe='')}"
+    endpoint = f"{base}/releases/tags/{quote(tag, safe='')}"
 
     if _release_tag_sha(tag):
         raise UpdateError(f"Тег {tag} уже существует. Публикация остановлена; версия релиза должна быть новой.")
@@ -2560,7 +2743,7 @@ def _publish_update_locked(source: Path, original_name: str = "update.tar.gz", p
         report(50, "creating-release", f"Создаётся GitHub Release {tag}")
         created_tag = _prepare_release_tag(tag, str(main_sync["commit_sha"]))
         _verify_release_tag(tag, str(main_sync["commit_sha"]))
-        existing = github_request("GET", endpoint)
+        existing = _github_repeatable("GET", endpoint)
         draft = bool(getattr(config, "GITHUB_RELEASE_DRAFT", False))
         prerelease = bool(getattr(config, "GITHUB_RELEASE_PRERELEASE", False))
         make_latest = bool(getattr(config, "GITHUB_RELEASE_MAKE_LATEST", True)) and not draft and not prerelease
@@ -2568,19 +2751,16 @@ def _publish_update_locked(source: Path, original_name: str = "update.tar.gz", p
             "tag_name": tag,
             "target_commitish": str(main_sync["commit_sha"]),
             "name": release_name,
-            "body": body,
+            "body": body + f"\n\n<!-- fargovpn-publish-{secrets.token_hex(16)} -->",
             "draft": True,
             "prerelease": prerelease,
             "make_latest": "false",
         }
         if existing.status_code == 404:
-            response = github_request("POST", f"/repos/{quote(github_owner(), safe='')}/{quote(github_repo(), safe='')}/releases", json=payload)
-            if response.status_code >= 400:
-                raise UpdateError(f"Не удалось создать GitHub Release: HTTP {response.status_code}: {github_json_error(response)}")
-            release = response.json()
-            release_id = int(release.get("id") or 0)
+            release = _create_release_draft(f"{base}/releases", payload)
+            release_id = release["id"]
         elif existing.status_code == 200:
-            raise UpdateError(f"GitHub Release для {tag} уже существует; версия должна публиковаться один раз")
+            raise _ReleaseUncertain(f"GitHub Release для {tag} уже существует")
         else:
             raise UpdateError(f"GitHub вернул HTTP {existing.status_code}: {github_json_error(existing)}")
 
@@ -2602,14 +2782,7 @@ def _publish_update_locked(source: Path, original_name: str = "update.tar.gz", p
         report(58, "uploading-assets", f"GitHub: подготовлено {len(assets_payloads)} assets")
         for asset_index, (name, data, content_type) in enumerate(assets_payloads, start=1):
             report(58 + int((asset_index - 1) * 8), "uploading-assets", f"GitHub: загружается asset {asset_index}/{len(assets_payloads)} — {name}")
-            headers = {**github_headers(), "Content-Type": content_type, "Content-Length": str(len(data))}
-            try:
-                upload = httpx.post(upload_url, params={"name": name}, headers=headers, content=data, timeout=600.0, follow_redirects=False)
-            except httpx.RequestError as error:
-                raise UpdateError(f"Не удалось подключиться к GitHub при загрузке asset {name}: {error}") from error
-            if upload.status_code >= 400:
-                raise UpdateError(f"Не удалось загрузить asset {name} в GitHub Release: HTTP {upload.status_code}: {github_json_error(upload)}")
-            uploaded = upload.json()
+            uploaded = _upload_release_asset(base, release_id, payload, upload_url, name, data, content_type)
             if (str(uploaded.get("name") or "") != name or int(uploaded.get("size") or 0) != len(data) or str(uploaded.get("state") or "") != "uploaded"):
                 raise UpdateError(f"GitHub не подтвердил размер/состояние asset {name}")
             digest = str(uploaded.get("digest") or "")
@@ -2619,10 +2792,9 @@ def _publish_update_locked(source: Path, original_name: str = "update.tar.gz", p
             report(58 + int(asset_index * 8), "uploading-assets", f"GitHub: asset {asset_index}/{len(assets_payloads)} загружен")
 
         asset = next(item for item in uploaded_assets if str(item.get("name") or "") == asset_name)
-        base = f"/repos/{quote(github_owner(), safe='')}/{quote(github_repo(), safe='')}"
         # The push workflow runs independently. Routing was verified during main sync.
         report(95, "verifying", "Сверяем оба архива и два файла SHA-256 в черновике")
-        _verify_draft_files(base, release_id, tag, assets_payloads)
+        _verify_draft_files(base, release_id, tag, assets_payloads, payload)
         _verify_release_tag(tag, str(main_sync["commit_sha"]))
         verified_release = _verify_published_release(release_id, tag, str(main_sync["commit_sha"]), [name for name, _, _ in assets_payloads], target.stat().st_size, checksum)
 
@@ -2635,7 +2807,7 @@ def _publish_update_locked(source: Path, original_name: str = "update.tar.gz", p
                 raise UpdateError("GitHub не подтвердил публикацию черновика")
             release = response.json()
             if make_latest:
-                latest = github_request("GET", base + "/releases/latest")
+                latest = _github_repeatable("GET", base + "/releases/latest")
                 if latest.status_code != 200 or latest.json().get("id") != release_id:
                     raise UpdateError("GitHub не подтвердил Latest для опубликованной версии")
 
@@ -2680,18 +2852,23 @@ def _publish_update_locked(source: Path, original_name: str = "update.tar.gz", p
                 LOGGER.warning("Сохранена резервная ветка %s", main_sync["backup_ref"], exc_info=True)
         return metadata
     except Exception as error:
-        if promotion_started:
+        if promotion_started or isinstance(error, _ReleaseUncertain):
             # A timeout may mean the release is already live. Reconcile first.
             raise UpdateError(f"Проверьте {tag} и Latest вручную. Сохранена ветка "
                               f"{main_sync.get('backup_ref')} на {main_sync.get('base_sha')}. {error}") from error
         cleanup_errors: list[str] = []
         if release_id:
             try:
-                delete_release = github_request("DELETE", f"/repos/{quote(github_owner(), safe='')}/{quote(github_repo(), safe='')}/releases/{release_id}")
+                before = _github_repeatable("GET", f"{base}/releases/{release_id}")
+                current = before.json() if before.status_code == 200 else {}
+                if not _own_draft(current, payload) or current["id"] != release_id:
+                    raise UpdateError("Статус черновика или его владелец изменились")
+                delete_release = github_request("DELETE", f"{base}/releases/{release_id}")
                 if delete_release.status_code not in {204, 404}:
-                    cleanup_errors.append(f"release delete HTTP {delete_release.status_code}: {github_json_error(delete_release)}")
+                    raise UpdateError(f"Удаление черновика не подтверждено, HTTP {delete_release.status_code}")
             except Exception as cleanup_error:
-                cleanup_errors.append(f"release delete: {cleanup_error}")
+                raise UpdateError(f"Проверьте {tag} вручную. Сохранена ветка {main_sync.get('backup_ref')}. "
+                                  f"{cleanup_error}. {error}") from error
         try:
             if created_tag and _release_tag_sha(tag) == main_sync["commit_sha"]:
                 delete_tag = github_request("DELETE", f"/repos/{quote(github_owner(), safe='')}/{quote(github_repo(), safe='')}/git/refs/tags/{quote(tag, safe='')}")

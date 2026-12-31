@@ -89,8 +89,8 @@ def test_progress_contract():
 
 
 @pytest.mark.parametrize("failure", [None, "blob-sha", "main-moved", "truncated", "tree-mode",
-                                     "502-applied", "502-base", "502-other", "502-unknown"])
-def test_main_sync_builds_exact_tree_without_base_tree(monkeypatch, failure):
+                                     "post-push-mode", "502-applied", "502-base", "502-other", "502-unknown"])
+def test_bulk_main_sync_builds_exact_tree_without_base_tree(monkeypatch, failure):
     m = load_update_module()
     class Resp:
         def __init__(self, status, payload): self.status_code=status; self._payload=payload
@@ -139,7 +139,7 @@ def test_main_sync_builds_exact_tree_without_base_tree(monkeypatch, failure):
             return Resp(200, {'tree': {'sha': new_tree}})
         if method == 'GET' and f'/git/trees/{new_tree}' in path:
             entries = [dict(e) for e in expected_entries]
-            if failure == "tree-mode":
+            if failure == "tree-mode" or (failure == "post-push-mode" and any(op == "PATCH" for op, _, _ in calls)):
                 entries[2]['mode'] = '100644'
             return Resp(200, {'truncated': False, 'tree': entries})
         if method == 'GET' and f'/git/trees/{base_tree}' in path:
@@ -197,8 +197,8 @@ def test_main_sync_builds_exact_tree_without_base_tree(monkeypatch, failure):
             assert result['stale_count'] == 1
             assert result['stale_paths_removed'] == ['obsolete.md']
     assert sum(method == 'POST' and path.endswith('/git/blobs') for method, path, _ in calls) == (0 if failure == "truncated" else 1)
-    assert any(method == 'PATCH' for method, _, _ in calls) == (failure in (None, "tree-mode") or failure.startswith("502-"))
-    assert restored == ([(base_sha, commit_sha)] if failure in ("tree-mode", "502-applied") else [])
+    assert any(method == 'PATCH' for method, _, _ in calls) == (failure in (None, "post-push-mode") or failure.startswith("502-"))
+    assert restored == ([(base_sha, commit_sha)] if failure in ("post-push-mode", "502-applied") else [])
     assert bool(deleted) == bool(failure and failure not in ("truncated", "502-other", "502-unknown"))
 
 
@@ -267,7 +267,6 @@ def test_logs_page_uses_external_prefix_aware_controller():
 
 
 def test_updates_inline_javascript_is_syntactically_valid():
-    import re
     import shutil
     import subprocess
     if not shutil.which("node"):

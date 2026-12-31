@@ -9,7 +9,8 @@
   const now = Number(seed?.dataset.now) || Date.now() / 1000;
   const elapsed = () => globalThis.performance?.now?.() ?? Date.now();
   const started = elapsed();
-  const serverTime = () => now + (elapsed() - started) / 1000;
+  const clock = window.fvServerClock?.(now * 1000);
+  const serverTime = () => clock ? clock.now()/1000 : now + (elapsed() - started) / 1000;
   const rates = [['net_down_bps', '#6be8ca'], ['net_up_bps', '#85b3ff']];
   const resources = ['cpu', 'ram', 'disk'].map(key => {
     const bar = get('dash-' + key + '-main-bar')?.closest('.resource-bar');
@@ -75,17 +76,19 @@
     }
   } catch { /* An absent or damaged seed does not prevent subsequent live updates. */ }
 
-  // Time, not sample index, determines horizontal position. A zero-length
-  // subpath with round caps shows an isolated reading without joining a gap.
+  // Time, not sample index, determines horizontal position.
   const fraction = ts => (ts - points[0].ts) / (points.at(-1).ts - points[0].ts);
   function trace(key, color, x, y, width) {
-    let path = '', pen = false;
+    const line = [];
+    let pen = false;
     for (const point of points) {
       if (point[key] === null) { pen = false; continue; }
       const move = !pen || point.gap;
-      path += (move ? 'M' : 'L') + x(point.ts).toFixed(2) + ' ' + y(point[key]).toFixed(2) + (move ? 'h0' : '');
+      line.push([x(point.ts),y(point[key]),move]);
       pen = true;
     }
+    const shown = window.fvThinLine?.(line, key.startsWith('net_') ? 4 : 1.5) ?? line;
+    const path = window.fvMetricPath?.(shown) ?? line.map(([x,y,m]) => (m?'M':'L')+x+' '+y).join('');
     return svg('path', {d:path, 'data-metric':key, fill:'none', stroke:color,
       'stroke-linecap':'round', 'stroke-linejoin':'round', 'stroke-width':width,
       'vector-effect':'non-scaling-stroke'});
@@ -97,9 +100,11 @@
     if (wave.hidden) { wave.replaceChildren(); return; }
     const min = Math.min(...values), max = Math.max(...values);
     const x = t => 1 + 98 * fraction(t);
-    const y = n => max === min ? 10 : 18 - 16 * (n - min) / (max - min);
+    const [low,high] = window.fvPercentRange?.(min,max) ?? [min,max];
+    const y = n => high === low ? 10 : 18 - 16 * (n - low) / (high - low);
     wave.title = label + ' · ' + time(points[0].ts) + '–' + time(points.at(-1).ts) +
-      ' · ' + fmt.format(min) + '–' + fmt.format(max) + '%';
+      ' · ' + fmt.format(min) + '–' + fmt.format(max) + '%' +
+      ' · Шкала ' + fmt.format(low) + '–' + fmt.format(high) + '%';
     const canvas = svg('svg', {viewBox:'0 0 100 20', preserveAspectRatio:'none',
       role:'img', 'aria-label':wave.title});
     canvas.append(trace(key, '#88b7dc', x, y, 1.5));
@@ -112,18 +117,15 @@
   tip.className = 'readout';
   axis.setAttribute('aria-hidden', 'true');
   tip.setAttribute('aria-hidden', 'true');
-  const markers = rates.map(([,color]) => svg('circle', {r:3.3, fill:color}));
+  const cursor = svg('line', {y1:10, y2:'95%', stroke:'#a9c1d6', opacity:.65});
   let selected = null, left = 0, span = 0, yRate;
   const xRate = ts => left + span * fraction(ts);
   function highlight(index) {
     const point = points[index];
     const x = xRate(point.ts);
-    for (const [i, [key]] of rates.entries()) {
-      const marker = markers[i];
-      marker.style.display = point[key] === null ? 'none' : '';
-      marker.setAttribute('cx', x);
-      if (point[key] !== null) marker.setAttribute('cy', yRate(point[key]));
-    }
+    cursor.style.display = selected === null ? 'none' : '';
+    cursor.setAttribute('x1',x);
+    cursor.setAttribute('x2',x);
     const values = [time(point.ts, true), 'Приём ' + rate(point.net_down_bps), 'Отдача ' + rate(point.net_up_bps)];
     chart.setAttribute('aria-valuenow', index);
     chart.setAttribute('aria-valuetext', values.join(' · '));
@@ -169,10 +171,10 @@
       const y = yRate(n);
       const tick = svg('text', {x:0, y:y+4, fill:'#a9c1d6', 'font-size':11});
       tick.textContent = n ? label(n) : '0';
-      plot.append(tick, svg('path', {d:'M'+left+' '+y+'h'+span, stroke:'#284053', 'stroke-dasharray':'2 4'}));
+      plot.append(tick, svg('path', {d:'M'+left+' '+y+'h'+span, stroke:'#223548'}));
     }
     for (const [key, color] of rates) plot.append(trace(key, color, xRate, yRate, 2));
-    plot.append(...markers);
+    plot.append(cursor);
     const first = points[0].ts, duration = points.at(-1).ts - first;
     const seconds = duration < 300;
     const ticks = span < 340 || seconds ? 2 : 4;
@@ -221,6 +223,7 @@
   const render = () => { resources.forEach(mini); draw(); };
   document.addEventListener('fv:dashboard', event => {
     const data = event.detail;
+    if (data && data.ok !== false) clock?.sync(data.response_at);
     const ts = Date.parse(data?.network_sampled_at ?? data?.sampled_at) / 1000;
     const age = serverTime() - ts;
     // The seed clock is rounded to a second. Ignore invalid and future replies

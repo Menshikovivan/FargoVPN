@@ -24,7 +24,8 @@
   const seedNode = document.getElementById('atlas-history-seed');
   const elapsed = () => globalThis.performance?.now?.() ?? Date.now();
   const started = elapsed(), now = Number(seedNode?.dataset.now)*1000 || Date.now();
-  const serverTime = () => now + (elapsed() - started);
+  const clock = window.fvServerClock?.(now);
+  const serverTime = clock?.now ?? (() => now + (elapsed() - started));
   const seedGap = Math.max(10,Number(seedNode?.dataset.interval) || 60)*1500;
   const sampleClock = stamp => {
     const ts = stamp === undefined ? serverTime() : Date.parse(stamp);
@@ -44,7 +45,16 @@
   let hostPoint, panelPoint, panelAge = '', panelGap = 45000;
   let hostInterrupted = false, panelInterrupted = false;
   const controllers = new Set();
-  const chart = (id, keys, maximum = 100) => {
+  const pathData = coords => window.fvMetricPath?.(coords) ??
+    coords.map(([x,y,m]) => (m?'M':'L')+x+' '+y).join('');
+  // Zero baseline and a little headroom, with a hard physical limit for percentages.
+  const ceilingFor = (peak, percentage = false) => {
+    if (!peak) return percentage ? 5 : 1;
+    const step = 10 ** Math.floor(Math.log10(peak)) / 2;
+    const top = Math.ceil(peak*1.08 / step) * step;
+    return percentage ? Math.min(100,Math.max(5,top)) : top;
+  };
+  const chart = (id, keys, maximum, tick) => {
     const el = document.getElementById(id); if (!el) return;
     const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
     svg.setAttribute('viewBox', '0 0 800 210');
@@ -57,24 +67,26 @@
     const start = Math.min(...times), span = Math.max(1,Math.max(...times)-start);
     let count = 0;
     keys.forEach((key, index) => {
-      let d = '', last = null, points = 0;
+      const coords = [];
+      let last = null;
       series(key).forEach(p => {
         const v = p[key];
         if (!valid(v) || v > maximum) { last = null; return; }
         const gap = !last || p.breakBefore || p.t-last.t > (last.stored ? seedGap :
           key === 'cpu' ? 15000 : panelGap);
-        d += (gap ? 'M' : 'L') + ((p.t-start)*800/span).toFixed(2) + ',' + (210-v/maximum*210).toFixed(2) + (gap ? 'h0' : '');
+        coords.push([(p.t-start)*800/span,210-v/maximum*210,gap]);
         last = p;
-        points++;
       });
-      count = Math.max(count,points);
+      count = Math.max(count,coords.length);
       const line = document.createElementNS(svg.namespaceURI, 'path');
       line.setAttribute('class', index ? 'live-line second' : 'live-line');
       line.setAttribute('data-metric',key);
-      line.setAttribute('d', d);
+      line.setAttribute('d',pathData(coords));
       svg.appendChild(line);
     });
-    el.replaceChildren(svg);
+    const axis = make('div','live-axis');
+    for (const n of [maximum,maximum/2,0]) axis.append(element('span',tick(n)));
+    el.replaceChildren(axis,svg);
     return count;
   };
   let stopped = false, timer;
@@ -103,7 +115,7 @@
     };
     const pick = event => {
       if (!panelSamples.length) return;
-      const {left,width} = speedChart.getBoundingClientRect();
+      const {left,width} = (speedChart.querySelector('svg') || speedChart).getBoundingClientRect();
       if (!width) return;
       const first = panelSamples[0].t;
       const time = first + (event.clientX-left)/width*(panelSamples.at(-1).t-first);
@@ -123,13 +135,17 @@
     speedChart.addEventListener('blur',reset);
   }
   const renderPlots = () => {
-    const peak = Math.max(1,...panelSamples.flatMap(p=>[p.xui_net_down_bps,p.xui_net_up_bps]).filter(valid));
-    const cpu = chart('monitor-chart',['cpu','xui_cpu']);
-    const measured = chart('monitor-speed-chart',['xui_net_down_bps','xui_net_up_bps'],peak);
+    const peak = Math.max(0,...panelSamples.flatMap(p=>[p.xui_net_down_bps,p.xui_net_up_bps]).filter(valid));
+    const unit = 1024 ** Math.max(0, Math.min(3,Math.floor(Math.log2(peak || 1)/10)));
+    const speedTop = ceilingFor(peak/unit)*unit;
+    const cpuPeak = Math.max(0,...samples.map(p=>p.cpu).filter(n=>percent(n)!=null),
+      ...panelSamples.map(p=>p.xui_cpu).filter(n=>percent(n)!=null));
+    const cpu = chart('monitor-chart',['cpu','xui_cpu'],ceilingFor(cpuPeak,true), n=>scaleLabel.format(n)+'%');
+    const measured = chart('monitor-speed-chart',['xui_net_down_bps','xui_net_up_bps'],speedTop,n=>n?bytes(n)+'/с':'0');
     const hasNetwork = panelSamples.some(p => (p.stored || (panelPoint && p === panelSamples.at(-1))) &&
       (valid(p.xui_net_down_bps) || valid(p.xui_net_up_bps)));
     const speed = hasNetwork ? measured : 0;
-    scale = (speed ? 'Максимум шкалы '+bytes(peak)+'/с' : 'Нет данных от 3x-ui') + panelAge;
+    scale = (speed ? 'Максимум шкалы '+bytes(speedTop)+'/с' : 'Нет данных от 3x-ui') + panelAge;
     text('mon-speed-scale',scale);
     emit('plots',{cpu,speed,stored:samples[0]?.stored});
   };
@@ -155,6 +171,7 @@
     try {
       const d = await read('/api/metrics');
       if (!current(token)) return;
+      if (d.ok !== false) clock?.sync(d.response_at);
       const t = sampleClock(d.sampled_at);
       if (t == null || d.ok === false) throw new Error('Нет свежих метрик');
       hostPoint = {t, cpu:d.cpu};
@@ -199,6 +216,7 @@
     try {
       const d = await read('/api/xui-telemetry');
       if (!current(token)) return;
+      if (d.ok !== false) clock?.sync(d.response_at);
       const t = sampleClock(d.sampled_at);
       const age = (sampleClock(d.response_at) ?? serverTime()) - t;
       const ttl = valid(d.cache_seconds) ? Math.max(15,d.cache_seconds) : 45;
@@ -218,7 +236,7 @@
           xui_net_down_bps:speed(s.net_down_speed), xui_net_up_bps:speed(s.net_up_speed)};
       }
       text('mon-xui-speed', panelPoint ? label(panelPoint.xui_net_down_bps)+' / '+label(panelPoint.xui_net_up_bps) : '—');
-      text('mon-xui-fail2ban', d.fail2ban?.status || 'Нет данных');
+      text('mon-xui-fail2ban', d.fail2ban?.label || 'Нет данных');
       text('mon-xui-error', d.error || '');
       const badge = document.getElementById('mon-xui-state');
       if (badge) badge.className = 'badge ' + (s.xray_state === 'running' ? 'good' : 'warn');
@@ -413,12 +431,7 @@
   });
   const hourTick = new Intl.DateTimeFormat('ru-RU', {hour: '2-digit', minute: '2-digit'});
   const dayTick = new Intl.DateTimeFormat('ru-RU', {day: '2-digit', month: '2-digit'});
-  const scaleLabel = new Intl.NumberFormat('ru-RU', {maximumFractionDigits: 3});
-  const maxTick = peak => {
-    if (!peak) return 1;
-    const step = 10 ** Math.floor(Math.log10(peak));
-    return Math.ceil(peak / step * 2) * step / 2;
-  };
+  const scaleLabel = new Intl.NumberFormat('ru-RU', {maximumSignificantDigits: 4});
   const make = (tag, cls, value) => {
     const node = element(tag, value);
     node.className = cls;
@@ -522,10 +535,7 @@
       card.append(make('p', 'history-empty', note || 'За этот период замеров нет'));
       return card;
     }
-    // Fixed 0–100 scale makes CPU and RAM comparable across servers.
-    const ceiling = percentage ? 100 : maxTick(peak);
     const plot = make('div', 'history-plot');
-    const y = v => 100 - 100 * v / ceiling;
     const x = t => (t - start) / span;
     const graph = make('div', 'history-graph');
     const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
@@ -536,25 +546,14 @@
     const xLabels = make('div', 'history-x');
     const tickFormat = hours === 24 ? hourTick : dayTick;
     for (const fraction of [0, 0.5, 1]) {
-      yLabels.append(element('span', scaleLabel.format(ceiling * (1 - fraction))));
       xLabels.append(element('span', tickFormat.format((start + span * fraction) * 1000)));
     }
     const legend = make('div', 'history-legend');
     const cursor = make('div', 'history-cursor');
     const indicators = names.map((name, i) => {
       const path = document.createElementNS(svg.namespaceURI, 'path');
-      let last = null, line = '';
-      for (const p of points) {
-        const value = p.values[i];
-        if (value === null) { last = null; continue; }
-        const move = last === null || p.t - last > interval * 1.5;
-        // A zero length line with a round cap keeps isolated samples visible.
-        line += (move ? 'M' : 'L') + (1000 * x(p.t)).toFixed(2) + ' ' + y(value).toFixed(2) + (move ? 'h0' : '');
-        last = p.t;
-      }
-      path.setAttribute('d', line);
       svg.appendChild(path);
-      const mark = element('i'), label = element('span', name), number = element('strong');
+      const label = element('span', name), number = element('strong');
       label.append(number);
       const keyName = (disk ? 'disk' : 'node') + i;
       const button = element('button');
@@ -563,19 +562,41 @@
       const sync = () => {
         const hidden = hiddenSeries.has(keyName);
         path.classList.toggle('muted-series', hidden);
-        mark.classList.toggle('muted-series', hidden);
         button.setAttribute('aria-pressed', String(!hidden));
       };
       button.addEventListener('click', () => {
         if (hiddenSeries.has(keyName)) hiddenSeries.delete(keyName);
         else if (legend.querySelectorAll('[aria-pressed="true"]').length > 1) hiddenSeries.add(keyName);
         sync();
+        redraw();
       });
       sync();
       legend.append(button);
-      cursor.append(mark);
-      return {mark, number};
+      return {path,number,keyName};
     });
+    function redraw() {
+      const shown = indicators.map(({keyName}) => !hiddenSeries.has(keyName));
+      let highest = 0;
+      for (const p of points) {
+        p.values.forEach((v,i) => { if (shown[i] && v !== null) highest = Math.max(highest,v); });
+      }
+      const top = ceilingFor(highest,percentage);
+      yLabels.replaceChildren(...[top,top/2,0].map(n => element('span',scaleLabel.format(n)+(percentage?'%':''))));
+      indicators.forEach(({path},i) => {
+        if (!shown[i]) return;
+        const coords = [];
+        let last = null;
+        for (const p of points) {
+          const value = p.values[i];
+          if (value === null) { last = null; continue; }
+          const move = last === null || p.t-last > interval*1.5;
+          coords.push([1000*x(p.t),100-100*value/top,move]);
+          last = p.t;
+        }
+        path.setAttribute('d',pathData(coords));
+      });
+    }
+    redraw();
     const caption = make('div', 'history-caption');
     const selected = element('time');
     caption.append(selected);
@@ -587,10 +608,8 @@
       selected.textContent = sampleTime.format(p.t * 1000);
       cursor.style.left = (100 * x(p.t)) + '%';
       const values = p.values.map((v, i) => {
-        const {number, mark} = indicators[i];
+        const {number} = indicators[i];
         number.textContent = format(v) + (unit === '%' && v !== null ? '%' : '');
-        mark.hidden = v === null;
-        if (v !== null) mark.style.top = y(v) + '%';
         return names[i] + ' ' + (v === null ? 'нет данных' : format(v) + ' ' + unit);
       });
       graph.setAttribute('aria-valuenow', index);

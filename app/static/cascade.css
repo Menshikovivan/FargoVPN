@@ -132,8 +132,9 @@
 
 /* Time series share a scale inside each plot, never across different units. */
 #mon-history {
-  --line-a: var(--cyan);
-  --line-b: var(--yellow);
+  --line-a: #62e1ca;
+  --line-b: #f3be75;
+  --line-c: #ba9bff;
   font-variant-numeric: tabular-nums;
   container-type: inline-size;
 }
@@ -208,8 +209,6 @@
   width: 14px;
 }
 #mon-history .history-legend strong { color: var(--line-a); font-size: 16px; }
-#mon-history .history-legend span + span::before { border-color: var(--line-b); border-top-style: dashed; }
-#mon-history .history-legend span + span strong { color: var(--line-b); }
 #mon-history .history-plot {
   display: grid;
   grid-template-columns: max-content minmax(0, 1fr);
@@ -236,7 +235,7 @@
   vector-effect: non-scaling-stroke;
   fill: none;
 }
-#mon-history .history-graph path + path { stroke: var(--line-b); stroke-dasharray: 5 4; }
+#mon-history .history-graph path + path { stroke: var(--line-b); }
 #mon-history .history-y, #mon-history .history-x { display: flex; justify-content: space-between; line-height: 16px; }
 #mon-history .history-y { flex-direction: column; text-align: right; margin-block: -7px; }
 #mon-history .history-x { grid-column: 2; }
@@ -249,16 +248,6 @@
   background: var(--line);
   pointer-events: none;
 }
-#mon-history .history-cursor i {
-  position: absolute;
-  transform: translate(-50%, -50%);
-  width: 9px;
-  height: 9px;
-  border-radius: 50%;
-  border: 2px solid var(--surface-3);
-  background: var(--line-a);
-}
-#mon-history .history-cursor i + i { background: var(--line-b); }
 @container (max-width: 685px) {
   #mon-history .history-grid { grid-template-columns: minmax(0, 1fr); gap: 8px; }
 }
@@ -349,12 +338,11 @@
   border-radius:var(--radius-sm); font-size:13px;
 }
 #mon-history .history-legend button[aria-pressed=false] { opacity:.64; text-decoration:line-through; }
-#mon-history .history-legend button:nth-child(2) span::before { border-color:var(--line-b); border-top-style:dashed; }
+#mon-history .history-legend button:nth-child(2) span::before { border-color:var(--line-b); }
 #mon-history .history-legend button:nth-child(2) strong { color:var(--line-b); }
-#mon-history .history-legend button:nth-child(3) span::before { border-color:var(--blue); border-top-style:dotted; }
-#mon-history .history-legend button:nth-child(3) strong { color:var(--blue); }
-#mon-history .history-graph path:nth-child(3) { stroke:var(--blue); stroke-dasharray:1 5; stroke-width:2.5; }
-#mon-history .history-cursor i:nth-child(3) { background:var(--blue); }
+#mon-history .history-legend button:nth-child(3) span::before { border-color:var(--line-c); }
+#mon-history .history-legend button:nth-child(3) strong { color:var(--line-c); }
+#mon-history .history-graph path:nth-child(3) { stroke:var(--line-c); }
 #mon-history .muted-series { display:none; }
 @container (max-width: 555px) {
   #mon-history .history-legend button { padding:6px !important; flex:1 0 auto; }
@@ -364,8 +352,12 @@
   #mon-history .history-panel { padding:10px; }
   #mon-history .history-tools .history-periods { width:100%; }
 }
-.mon-live .live-line { fill:none; stroke:var(--cyan); stroke-width:2; vector-effect:non-scaling-stroke; stroke-linecap:round; }
-.mon-live .live-line.second { stroke:var(--yellow); stroke-dasharray:5 4; }
+.mon-live { --live-a:#6be8ca; --live-b:#85b3ff; }
+.mon-live .chart:not([hidden]) { display:grid; grid-template-columns:max-content minmax(0,1fr); grid-template-rows:minmax(0,1fr); gap:10px; }
+.mon-live .live-axis { display:flex; flex-direction:column; justify-content:space-between; margin-block:-7px; color:var(--muted); font:12px/14px var(--font-ui); font-variant-numeric:tabular-nums; white-space:nowrap; }
+.mon-live .chart svg { background:linear-gradient(var(--line-soft),var(--line-soft)) center/100% 1px no-repeat; border-block:1px solid var(--line-soft); }
+.mon-live .live-line { fill:none; stroke:var(--live-a); stroke-width:2; vector-effect:non-scaling-stroke; stroke-linecap:round; stroke-linejoin:round; }
+.mon-live .live-line.second { stroke:var(--live-b); }
 .mon-processes > summary { cursor:pointer; padding:6px 0; font-size:16px; font-weight:600; }
 body.panel-page .monitoring-grid > .chart-card.mon-live { grid-column:1/-1 !important; }
 @media (min-width:1101px) {
@@ -374,8 +366,8 @@ body.panel-page .monitoring-grid > .chart-card.mon-live { grid-column:1/-1 !impo
 
 #mon-xui-nodes-card > summary { cursor:pointer; padding:6px 0; font-size:16px; font-weight:600; }
 .mon-live .live-key { display:flex; flex-wrap:wrap; gap:4px 14px; }
-.live-key span::before { content:''; display:inline-block; width:12px; border-top:2px solid var(--cyan); vertical-align:middle; margin-right:5px; }
-.live-key span + span::before { border-color:var(--yellow); border-top-style:dashed; }
+.live-key span::before { content:''; display:inline-block; width:12px; border-top:2px solid var(--live-a); vertical-align:middle; margin-right:5px; }
+.live-key span + span::before { border-color:var(--live-b); }
 
 #routing-status { border-top: 1px solid var(--line-soft); margin-top: 14px; padding: 14px 0 0; }
 #routing-status h3 { margin: 0; font-size: 16px; }

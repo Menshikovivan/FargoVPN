@@ -63,6 +63,7 @@ from services import panel_notifications, panel_server_alerts, holiday_panel
 from services import panel_messages, panel_settings_fields, panel_settings_view
 from services.panel_metrics import history_collector, recent_metrics, store_interval
 from services.network_metrics import NetworkSampler
+from services.fail2ban_status import host_fail2ban
 from services import panel_reactions
 from services.panel_settings_fields import form_float as _form_float, form_int as _form_int, http_url as _http_url
 import restore_manager
@@ -1694,9 +1695,9 @@ def update_banner() -> str:
 
 
 _ATLAS_ASSETS = {
-    "dashboard": ("atlas-dashboard.js",),
+    "dashboard": ("metrics-core.js", "atlas-dashboard.js"),
     "messages": ("atlas-chat.css", "atlas-chat.js", "atlas-reactions.css", "atlas-reactions.js"),
-    "monitoring": ("atlas-monitor.css", "atlas-map.css", "atlas-monitor.js", "atlas-map.js"),
+    "monitoring": ("atlas-monitor.css", "atlas-map.css", "metrics-core.js", "atlas-monitor.js", "atlas-map.js"),
     "logs": ("atlas-logs.css", "atlas-logs.js"),
 }
 _ATLAS_FILES = ("atlas.css", "fargo-atlas.png", "logs.js", *(file for section in _ATLAS_ASSETS.values() for file in section))
@@ -2620,7 +2621,7 @@ def system_status_api(request: Request):
     # freshness changes independently and must not trigger a polling sync.
     control = fetch_control_snapshot_sync()
     control_status = control.get("status") if isinstance(control.get("status"), dict) else {}
-    fail2ban = control.get("fail2ban") if isinstance(control.get("fail2ban"), dict) else {}
+    fail2ban = host_fail2ban()
     nodes = control.get("nodes") if isinstance(control.get("nodes"), list) else []
     return JSONResponse({
         "bot": service_state("vpn-service-bot") == "active",
@@ -2650,7 +2651,7 @@ def xui_telemetry_api(request: Request):
         "response_at": datetime.now(timezone.utc).isoformat(),
         "cache_seconds": data.get("cache_seconds", 30),
         "status": status,
-        "fail2ban": data.get("fail2ban") or {},
+        "fail2ban": host_fail2ban(),
         "xray_metrics": data.get("xray_metrics") or {},
         "observatory": data.get("observatory") or {},
         "nodes": data.get("nodes") or [],
@@ -2705,6 +2706,7 @@ def metrics_api(request: Request):
         "net_down": f"{fmt_bytes(down)}/с" if down is not None else "—",
         "net_up": f"{fmt_bytes(up)}/с" if up is not None else "—",
         "sampled_at": datetime.now(timezone.utc).isoformat(),
+        "response_at": datetime.now(timezone.utc).isoformat(),
     }
 
 
@@ -5856,7 +5858,7 @@ def monitoring(request: Request):
     net = _network_snapshot()["sample"]
     control = fetch_control_snapshot_sync()
     control_status = control.get("status") if isinstance(control.get("status"), dict) else {}
-    fail2ban = control.get("fail2ban") if isinstance(control.get("fail2ban"), dict) else {}
+    fail2ban = host_fail2ban()
     nodes = control.get("nodes") if isinstance(control.get("nodes"), list) else []
     node_rows: list[str] = []
     for node in nodes[:12]:
@@ -5868,7 +5870,7 @@ def monitoring(request: Request):
     network_ok = control_status.get("_available", {}).get("network", True)
     xui_up_speed = _telemetry_label(control_status.get("net_up_speed"), "bps") if network_ok else "—"
     xui_down_speed = _telemetry_label(control_status.get("net_down_speed"), "bps") if network_ok else "—"
-    xui_card = f'<div class="card full compact-xui-card"><div class="section-title"><h2>3x-ui</h2><span id="mon-xui-state" class="badge {xui_state_class}">{html.escape(xui_state)}</span></div><div class="numbers"><div><small>Xray</small><strong id="mon-xui-version">{html.escape(str(control_status.get("xray_version") or "—"))}</strong></div><div><small>TCP-соединения</small><strong id="mon-xui-tcp">{int(control_status.get("tcp_count") or 0)}</strong></div><div><small>Скорость ↓ / ↑</small><strong id="mon-xui-speed">{html.escape(xui_down_speed)} / {html.escape(xui_up_speed)}</strong></div><div><small>Fail2ban</small><strong id="mon-xui-fail2ban">{html.escape(str(fail2ban.get("status") or fail2ban.get("state") or "—"))}</strong></div></div><p id="mon-xui-error" class="muted">{html.escape(str(control.get("error") or ""))}</p></div>'
+    xui_card = f'<div class="card full compact-xui-card"><div class="section-title"><h2>3x-ui</h2><span id="mon-xui-state" class="badge {xui_state_class}">{html.escape(xui_state)}</span></div><div class="numbers"><div><small>Xray</small><strong id="mon-xui-version">{html.escape(str(control_status.get("xray_version") or "—"))}</strong></div><div><small>TCP-соединения</small><strong id="mon-xui-tcp">{int(control_status.get("tcp_count") or 0)}</strong></div><div><small>Скорость ↓ / ↑</small><strong id="mon-xui-speed">{html.escape(xui_down_speed)} / {html.escape(xui_up_speed)}</strong></div><div><small title="Служба на сервере FargoVPN">Fail2ban</small><strong id="mon-xui-fail2ban">{html.escape(fail2ban["label"])}</strong></div></div><p id="mon-xui-error" class="muted">{html.escape(str(control.get("error") or ""))}</p></div>'
     online_nodes = sum(1 for x in nodes if str(x.get("status") or "").lower() in {"online", "running", "ok", "active"})
     nodes_card = f'<details id="mon-xui-nodes-card" class="card full table-wrap compact-xui-card" {"hidden" if not nodes else ""}><summary>Адреса и версии узлов 3x-ui · <span id="mon-xui-nodes-count" class="badge good">{online_nodes}/{len(nodes)} онлайн</span></summary><table><thead><tr><th>Узел</th><th>Адрес</th><th>Статус</th><th>Версия</th><th>↓</th><th>↑</th><th>Ping</th></tr></thead><tbody id="mon-xui-nodes">{"".join(node_rows)}</tbody></table></details>'
     processes: list[str] = []

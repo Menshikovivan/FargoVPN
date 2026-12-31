@@ -113,7 +113,7 @@ def test_exit_panel_interaction(monkeypatch):
         errors = []
         page.on("pageerror", lambda error: errors.append(str(error)))
         page.evaluate(_MOCKS)
-        for script in ("settings.js", "monitoring.js"):
+        for script in ("settings.js", "metrics-core.js", "monitoring.js"):
             page.add_script_tag(content=(STATIC / script).read_text(encoding="utf-8"))
         page.locator('#cascade-load .load-node').first.wait_for()
         assert page.locator("#cascade-load .load-node").count() == 3
@@ -149,7 +149,9 @@ def test_exit_panel_interaction(monkeypatch):
         assert values.all_text_contents() == ["138", "175", "212"]
         legend.nth(1).click()
         assert plot.locator("path.muted-series").count() == 1
-        assert plot.locator(".history-cursor .muted-series").count() == 1
+        assert plot.locator(".history-cursor > *, circle").count() == 0
+        assert plot.locator("path:visible").count() == 2
+        assert legend.nth(1).get_attribute("aria-pressed") == "false"
         legend.nth(2).click()
         legend.first.click()
         assert legend.first.get_attribute("aria-pressed") == "true"
@@ -163,7 +165,7 @@ def test_exit_panel_interaction(monkeypatch):
         legend.nth(2).click()
         assert plot.locator("path").first.get_attribute("d").count("M") == 2
         assert plot.locator("path").last.get_attribute("d") == ""
-        assert plot.locator(".history-y").inner_text().split() == ["100", "50", "0"]
+        assert plot.locator(".history-y").inner_text().split() == ["90%", "45%", "0%"]
         slider.press("Home")
         assert "Беларусь 80 %" in slider.get_attribute("aria-valuetext")
         slider.press("ArrowRight")
