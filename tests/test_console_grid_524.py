@@ -98,10 +98,28 @@ def test_live_monitoring_svg_fills_equal_plot_tracks():
             page.wait_for_function("document.querySelectorAll('.chart > svg').length===2")
             assert page.locator("#monitor-chart .live-line").count()==2
             assert page.locator("#monitor-speed-chart .live-line").count()==2
-            metrics = page.locator('.chart').evaluate_all("""els=>els.map(e=>{const r=e.querySelector('svg').getBoundingClientRect();return [e.clientWidth,e.clientHeight,r.width,r.height]})""")
-            assert max(x[1] for x in metrics)-min(x[1] for x in metrics)<1
-            for client_width, client_height, svg_width, svg_height in metrics:
-                assert client_height > 50
-                assert abs(client_width-svg_width)<1 and abs(client_height-svg_height)<1, (width, metrics)
+            metrics = page.locator(".chart").evaluate_all("""els => els.map(el => {
+                const box = el.getBoundingClientRect();
+                const axis = el.querySelector(":scope > .live-axis").getBoundingClientRect();
+                const svg = el.querySelector(":scope > svg").getBoundingClientRect();
+                return {
+                    width: el.clientWidth, height: el.clientHeight,
+                    axisWidth: axis.width, axisLeft: axis.left - box.left - el.clientLeft,
+                    gap: parseFloat(getComputedStyle(el).columnGap),
+                    spacing: svg.left - axis.right,
+                    svgWidth: svg.width, svgHeight: svg.height
+                };
+            })""")
+            assert len(metrics) == 2
+            heights = [m["height"] for m in metrics]
+            assert max(heights) - min(heights) < 1
+            for m in metrics:
+                # The scale and plot share a row. Scale width depends on tick text and fonts.
+                assert m["height"] > 50 and m["axisWidth"] > 0 and m["svgWidth"] > 0, (width, m)
+                assert abs(m["axisLeft"]) < 1 and m["spacing"] >= 0, (width, m)
+                assert abs(m["spacing"] - m["gap"]) < 1, (width, m)
+                used = m["axisWidth"] + m["gap"] + m["svgWidth"]
+                assert abs(m["width"] - used) < 1, (width, m)
+                assert abs(m["height"] - m["svgHeight"]) < 1, (width, m)
             page.close()
         browser.close()
