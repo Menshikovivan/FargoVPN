@@ -8,6 +8,8 @@ from datetime import datetime, timezone
 
 import psutil
 
+from services import network_metrics
+
 LOGGER = logging.getLogger(__name__)
 _FIELDS = {"cpu": "cpu", "ram": "ram", "disk": "disk", "net_down_bps": "net_in",
            "net_up_bps": "net_out", "swap": "swap", "online": "online",
@@ -75,12 +77,14 @@ def _save(connection, stamp, cpu, ram, disk, incoming, outgoing, swap, online, x
 
 
 def _rates(before, after, elapsed):
-    if before is None or after is None:
-        return None, None
+    return tuple(int(v) if v is not None else None for v in network_metrics.rates(before, after, elapsed))
 
-    def rate(a, b):
-        return int((b - a) / elapsed) if elapsed > 0 and b >= a else None
-    return rate(before.bytes_recv, after.bytes_recv), rate(before.bytes_sent, after.bytes_sent)
+
+def _history_rates(previous, current):
+    rates = _rates(previous["sample"], current["sample"], current["ts"] - previous["ts"])
+    return tuple(value if old == new else None for value, old, new in zip(
+        rates, previous["generation"], current["generation"]
+    ))
 
 
 def _sensor(name, read, missing=None):
@@ -92,20 +96,26 @@ def _sensor(name, read, missing=None):
         return missing
 
 
-def _collect(stop, database, config, online_count, panel_status):
+def _collect(stop, database, config, online_count, panel_status, network_snapshot=None):
     # psutil keeps its CPU baseline per thread. Keep it and the network baseline
     # independent of short browser polling intervals and concurrent viewers.
     previous = None
+    last_panel_stamp = None
     while not stop.is_set():
         started = time.monotonic()
         interval = store_interval(config)
         try:
             cpu = _sensor("cpu", psutil.cpu_percent)
-            net = _sensor("network", psutil.net_io_counters)
-            baseline, previous = previous, (started, net)
+            # In production the panel's one-second sampler owns network reads.
+            # A standalone history collector may also run without an HTTP service.
+            if network_snapshot is None:
+                current = dict(ts=started, sample=network_metrics.read_counters(psutil), generation=(0, 0))
+            else:
+                current = network_snapshot()
+            baseline, previous = previous, current
             if baseline is not None:
                 stamp = int(time.time())
-                down, up = _sensor("rates", lambda: _rates(baseline[1], net, started - baseline[0]),
+                down, up = _sensor("rates", lambda: _history_rates(baseline, current),
                                    (None, None))
                 ram = _sensor("ram", lambda: psutil.virtual_memory().percent)
                 disk = _sensor("disk", lambda: psutil.disk_usage("/").percent)
@@ -114,20 +124,26 @@ def _collect(stop, database, config, online_count, panel_status):
                 if stop.is_set():
                     return
                 xui = _sensor("xui", panel_status, (None, None, None))
+                panel_stamp = None
+                if len(xui) == 4:
+                    panel_stamp = xui[3]
+                    xui = xui[:3] if panel_stamp and panel_stamp != last_panel_stamp else (None, None, None)
                 # Never hold a PostgreSQL connection while waiting for 3x-ui.
                 if not stop.is_set():
                     with database() as connection:
                         _save(connection, stamp, cpu, ram, disk, down, up, swap, online, xui)
+                    if panel_stamp:
+                        last_panel_stamp = panel_stamp
         except Exception as error:
             LOGGER.warning("Server metrics sample unavailable (%s)", type(error).__name__)
         stop.wait(max(1, interval - (time.monotonic() - started)))
 
 
 @contextmanager
-def history_collector(database, config, online_count, panel_status):
+def history_collector(database, config, online_count, panel_status, network_snapshot=None):
     # panel_runtime starts exactly one Uvicorn worker.
     stop = threading.Event()
-    worker = threading.Thread(target=_collect, args=(stop, database, config, online_count, panel_status),
+    worker = threading.Thread(target=_collect, args=(stop, database, config, online_count, panel_status, network_snapshot),
                               name="panel-metrics", daemon=True)
     worker.start()
     try:

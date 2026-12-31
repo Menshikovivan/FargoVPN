@@ -24,7 +24,15 @@ GIB = 2**30
 
 def client_key(key):
     # Keep accepting old checkpoints and queued events, without identifying them.
-    return isinstance(key, str) and re.fullmatch(r"CLIENT:[0-9a-f]{24}(?::[0-9a-f]{24})?", key) is not None
+    return isinstance(key, str) and re.fullmatch(r"CLIENT:[0-9a-f]{24}(?::u?[0-9a-f]{24})?", key) is not None
+
+
+def counter_key(key):
+    return key[:31]  # CLIENT: + the complete 96-bit row fingerprint
+
+
+def verified(key):
+    return client_key(key) and len(key) == 56
 
 
 class Reading(NamedTuple):
@@ -33,6 +41,8 @@ class Reading(NamedTuple):
     high: dict[str, int]
     clear: set[str]
     all_clear: bool
+    # None means that inventory completeness was not established.
+    bindings: frozenset[str] | None = None
 
 
 class Window:
@@ -54,11 +64,23 @@ class Window:
         self.history = {}
         self.refine = False
         self.loaded = False
+        self.observation = None
+        self._readonly = False
 
     def _tag(self, key, uid=None, email=None, sub_id=None, tg_id=None):
         counter = "CLIENT:" + hmac.digest(self._tags, str(key).encode(), "sha256")[:12].hex()
         if not uid or not email:
-            return counter
+            # Use every available reassignment hint without treating it as proof
+            # of identity. Keep ID-only and alias-only formats when no other
+            # hint is available, including both numeric and textual zero IDs.
+            fields = [key, str(uid or ""), email or ""]
+            contact = str(tg_id or 0)
+            if sub_id or contact != "0":
+                fields.extend((sub_id or "", contact))
+            elif not uid and not email:
+                return counter
+            hint = json.dumps(fields, separators=(",", ":"))
+            return counter + ":u" + hmac.digest(self._tags, b"hint-v1:" + hint.encode(), "sha256")[:12].hex()
         # The counter ID can survive a reassignment. Bind its window and queued
         # event to the profile seen in the same SQL snapshot as the counters.
         owner = json.dumps([key, str(uid), email, sub_id or "", str(tg_id or 0)], separators=(",", ":"))
@@ -70,18 +92,33 @@ class Window:
             info = self.path.lstat()
             if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_size > MAX_BYTES
                     or os.name == "posix" and (info.st_uid != os.geteuid() or info.st_mode & 0o077)):
-                return
+                raise ValueError("unsafe client window")
             signature, payload = json.loads(self.path.read_bytes())
+            if not isinstance(signature, str) or not re.fullmatch(r"[a-f0-9]{64}", signature):
+                raise ValueError("unrecognized client window")
             expected = hmac.digest(self._sign, payload.encode(), "sha256").hex()
-            if not hmac.compare_digest(signature, expected):
-                return
             minutes, last, rows = json.loads(payload)
+            if not isinstance(rows, dict) or type(minutes) is not int or type(last) is not int:
+                raise ValueError("unknown history format")
+            if not hmac.compare_digest(signature, expected):
+                # A rotated token/recipient must start fresh and be able to
+                # checkpoint again. Never consume rows from the other scope.
+                log.info("Подпись окна расхода не совпала. Начато новое окно")
+                return
+            for tag, history in rows.items():
+                if (not client_key(tag) or not isinstance(history, list) or not history
+                        or any(not isinstance(row, list) or len(row) != 3 or
+                               any(type(v) is not int or not 0 <= v < 2**63 for v in row) for row in history)
+                        or history[-1][0] != last
+                        or any(a[0] >= b[0] or a[1] > b[1] or a[2] > b[2] for a, b in zip(history, history[1:]))):
+                    raise ValueError("invalid history row")
             if minutes == self.minutes and 0 <= ts - last <= minutes * 60:
-                self.history = {key: deque(history) for key, history in rows.items() if client_key(key)}
+                self.history = {key: deque(history) for key, history in rows.items()}
         except FileNotFoundError:
             pass
         except (OSError, ValueError, TypeError, AttributeError, RecursionError):
-            log.warning("Не удалось восстановить историю расхода трафика")
+            self._readonly = True
+            log.warning("Не удалось восстановить историю расхода трафика. Исходный файл сохранён")
 
     def _save(self, ts):
         try:
@@ -123,6 +160,7 @@ class Window:
         return lower, upper, complete
 
     def sample(self, ts, rows):
+        self.observation = None
         if type(ts) is not int or ts < 0:
             return None
         counters, tags = {}, {}
@@ -132,8 +170,6 @@ class Window:
                 return None
             counters[key] = up, down
             tags[key] = self._tag(key, *binding)
-        if not counters:
-            return None
         if self.path and not self.loaded:
             self._restore(ts)
             self.loaded = True
@@ -144,6 +180,9 @@ class Window:
         limit = self.limit * GIB
         high, clear, current = {}, set(), {}
         self.refine = False
+        legacy = {key for key in self.history if counter_key(key) == key}
+        if legacy and any(tag != counter_key(tag) and counter_key(tag) in legacy for tag in tags.values()):
+            log.info("Для уточнённых привязок начато новое окно расхода. Старые показания не суммируются")
         for key, (up, down) in counters.items():
             tag = tags[key]
             q = self.history.get(tag)
@@ -163,8 +202,10 @@ class Window:
                 self.refine = True
         self.previous = counters
         self.history = current
-        if self.path:
+        if self.path and not self._readonly:
             self._save(ts)
+        self.observation = Reading(ts, bool(high), high, clear,
+                                   bool(counters) and len(clear) == len(counters), frozenset(current))
         if high or clear:
-            return Reading(ts, bool(high), high, clear, len(clear) == len(counters))
+            return self.observation
         return None

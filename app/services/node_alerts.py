@@ -33,6 +33,7 @@ EXITS = {"by": "Беларусь", "lv": "Латвия", "de": "Германия
 POLL_SECONDS = 30
 MAX_NODE_GAP = 75
 MAX_CLIENT_GAP = client_traffic.MAX_GAP
+MISSING_SECONDS = 24 * 3600
 GIB = client_traffic.GIB
 client_key = client_traffic.client_key
 
@@ -81,6 +82,7 @@ class Tracker:
         self.percent = setting(config, "SERVER_ALERT_TRAFFIC_PERCENT")
         self.samples = {}
         self.retired_clients = set()
+        self.absent = {}
         self.last_client = None
         self.last_poll = None
         self.heartbeats = {}
@@ -147,12 +149,14 @@ class Tracker:
         if sample is not None and self.last_client is not None and sample[0] <= self.last_client:
             return
         if sample is None or not 0 <= now - sample[0] <= MAX_CLIENT_GAP:
+            self.absent.clear()
             for key in list(self.samples):
                 if key == "CLIENT" or client_key(key):
                     self.samples.pop(key)
             return
         self.last_client = sample[0]
         if not isinstance(sample, client_traffic.Reading):
+            self.absent.clear()
             # Backward compatibility with the original aggregate samples.
             ts, alarm, detail = sample
             if self._confirmed("CLIENT", ts, alarm, 0 if alarm else clear_seconds, MAX_CLIENT_GAP):
@@ -166,21 +170,34 @@ class Tracker:
                 self.samples.pop("CLIENT", None)
             elif self._confirmed("CLIENT", sample.ts, False, clear_seconds, MAX_CLIENT_GAP):
                 updates["CLIENT"] = (False, "Расход всех клиентов снова в пределах порога.")
-        # A full clean window with a different verified binding for this
-        # counter supersedes the old incident, but cannot prove its recovery.
-        bound = {key.rsplit(":", 1)[0] for key in sample.clear if key.count(":") == 2}
+        # A new owner need not be below the threshold. Only a complete successful
+        # inventory can attest to a missing counter, never a partial window or
+        # an error. Ambiguous owners still count as present.
+        bindings = sample.bindings if sample.bindings is not None else sample.clear | sample.high.keys()
+        by_row = {client_traffic.counter_key(tag): tag for tag in bindings}
+        missing = {}
         for key in active:
             if not client_key(key):
                 continue
             if key not in sample.clear:
                 self.samples.pop(key, None)
-                counter = key.rsplit(":", 1)[0] if key.count(":") == 2 else key
-                if counter in bound:
+                present = by_row.get(client_traffic.counter_key(key))
+                if present is None and sample.bindings is not None:
+                    first, last = self.absent.get(key, (sample.ts, sample.ts))
+                    if not 0 < sample.ts - last <= MAX_CLIENT_GAP:
+                        first = sample.ts
+                    if sample.ts - first >= MISSING_SECONDS:
+                        self.retired_clients.add(key)
+                    else:
+                        missing[key] = (first, sample.ts)
+                elif present and key != present and (client_traffic.verified(present)
+                        or ":u" in key and ":u" in present):
                     self.retired_clients.add(key)
             elif self._confirmed(key, sample.ts, False, clear_seconds, MAX_CLIENT_GAP):
                 updates[key] = (False, f"Клиент {key[7:15]}. Расход за {self.client_minutes} мин "
                                       f"снова в пределах {self.client_gib} ГиБ.")
                 self.samples.pop(key)
+        self.absent = missing
         for key, amount in sample.high.items():
             if key not in active:
                 self.samples.pop(key, None)
@@ -341,28 +358,29 @@ def traffic_db(config):
 def _client_sample(config, window, ts):
     # One row per counter. Ignore ambiguous owners without losing their traffic.
     # Only the keyed fingerprints leave Window.sample, never these identifiers.
-    rows = None
+    queries = []
     if getattr(config, "BOT_TOKEN", ""):
+        queries.extend(("""
+            SELECT t.id, t.up, t.down, c.uuid, t.email, c.sub_id, c.tg_id
+              FROM client_traffics t
+              LEFT JOIN (
+                  SELECT uuid, email, sub_id, tg_id, count(*) OVER (PARTITION BY email) AS matches
+                    FROM clients
+              ) c ON c.email=t.email AND c.matches=1
+        """, "SELECT id, up, down, NULL, email FROM client_traffics"))
+    queries.append("SELECT id, up, down FROM client_traffics")
+    for query in queries:
         try:
             with traffic_db(config) as conn:
-                rows = conn.execute("""
-                    SELECT t.id, t.up, t.down, c.uuid, t.email, c.sub_id, c.tg_id
-                      FROM client_traffics t
-                      LEFT JOIN (
-                          SELECT uuid, email, sub_id, tg_id, count(*) OVER (PARTITION BY email) AS matches
-                            FROM clients
-                      ) c ON c.email=t.email AND c.matches=1
-                """).fetchall()
+                rows = conn.execute(query).fetchall()
+            break
         except Exception as exc:
             # Older schemas may expose only counters. Retry outside the aborted
             # read-only transaction, and never retry a timeout or transport error.
             missing = (isinstance(exc, sqlite3.OperationalError)
                        and str(exc).startswith(("no such table:", "no such column:")))
-            if not missing and getattr(exc, "sqlstate", None) not in ("42P01", "42703"):
+            if query == queries[-1] or not missing and getattr(exc, "sqlstate", None) not in ("42P01", "42703"):
                 raise
-    if rows is None:
-        with traffic_db(config) as conn:
-            rows = conn.execute("SELECT id, up, down FROM client_traffics").fetchall()
     return window.sample(ts, rows)
 
 
@@ -434,7 +452,11 @@ async def poll(config, clients, pending):
     while True:
         if window and sample_clients:
             try:
-                pending["client_window"] = await asyncio.to_thread(_client_sample, config, window, int(time.time()))
+                ts = int(time.time())
+                signal = await asyncio.to_thread(_client_sample, config, window, ts)
+                # The public sampler still returns None for an incomplete window.
+                # Pass a successful inventory to the tracker even before a signal.
+                pending["client_window"] = signal or window.observation
             except Exception:
                 pending["client_window"] = None
                 if time.monotonic() >= warn_after:

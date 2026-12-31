@@ -4,18 +4,14 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import hmac
-import json
 import logging
 import math
-import os
-import stat
-import tempfile
 import time
 from collections import deque
 from contextlib import suppress
 from pathlib import Path
 
-from services import alert_identity, cascade_alerts, node_alerts
+from services import alert_identity, alert_state, cascade_alerts, node_alerts
 from services.alert_outbox import Outbox
 
 log = logging.getLogger(__name__)
@@ -91,54 +87,51 @@ class Monitor:
         self.cpu_since = None
         self.windows = {}
         self.dirty = False
+        self._readonly = False
         try:
-            info = self.path.lstat()
-            if (stat.S_ISREG(info.st_mode) and info.st_size <= 1024 * 1024 and info.st_nlink == 1
-                    and (os.name != "posix" or (info.st_uid in (0, os.geteuid()) and not info.st_mode & 0o022))):
-                data = json.loads(self.path.read_bytes())
-                if not isinstance(data.get("active"), list):
-                    raise ValueError("invalid active keys")
-                if data.get("owner") == self.owner and self.target:
-                    allowed = self.enabled | self.nodes.enabled | self.cascades.enabled
-                    if "CLIENT" in self.nodes.enabled and data.get("client_scope") == self.client_scope:
-                        allowed.update(k for k in data["active"] if node_alerts.client_key(k))
-                        if isinstance(data.get("pending"), dict):
-                            allowed.update(k for k in data["pending"] if node_alerts.client_key(k))
-                    # The pre-split DNS incident may have been caused by either category.
-                    if data.get("dns_schema") != 2:
-                        allowed.difference_update(("DNS", "DNS_INVALID"))
-                    self.active = allowed.intersection(data["active"])
-                    self.outbox.restore(data, allowed, self.active)
-                self.dirty = (set(data["active"]) != self.active or data.get("owner") != self.owner
-                              or any(data.get(k, {}) != v for k, v in self.outbox.dump().items()))
+            data = alert_state.load(self.path)
+            if data.get("alert_schema", 1) not in (1, 2):
+                raise ValueError("unknown alert schema")
+            if data.get("owner") == self.owner and self.target:
+                allowed = self.enabled | self.nodes.enabled | self.cascades.enabled
+                if "CLIENT" in self.nodes.enabled and data.get("client_scope") == self.client_scope:
+                    allowed.update(k for k in data["active"] if node_alerts.client_key(k))
+                    for field in ("pending", "archive_v1"):
+                        rows = data.get(field)
+                        if isinstance(rows, dict):
+                            allowed.update(key for k in rows if node_alerts.client_key(key := k.partition("@")[0]))
+                elif data.get("client_scope") not in (None, self.client_scope):
+                    # Preserve the oldest unscoped aggregate, not a rotated bot's queue.
+                    allowed.discard("CLIENT")
+                if data.get("dns_schema") != 2:
+                    allowed.difference_update(("DNS", "DNS_INVALID"))
+                self.active = allowed.intersection(data["active"])
+                self.outbox.restore(data, allowed, self.active)
+                absent = data.get("absent")
+                observed = self.outbox.observed(self.active)
+                for key, span in absent.items() if isinstance(absent, dict) else ():
+                    if (key in observed and node_alerts.client_key(key) and isinstance(span, list)
+                            and len(span) == 2 and all(type(t) is int for t in span)
+                            and 0 <= span[0] <= span[1] < 32_503_680_000
+                            and span[1] - span[0] < node_alerts.MISSING_SECONDS):
+                        self.nodes.absent[key] = tuple(span)
+            self.dirty = (set(data["active"]) != self.active or data.get("owner") != self.owner
+                          or any(data.get(k, {}) != v for k, v in self.outbox.dump().items()))
         except FileNotFoundError:
             pass
         except (OSError, KeyError, ValueError, TypeError, AttributeError, RecursionError):
-            log.warning("Не удалось прочитать состояние предупреждений сервера")
+            self._readonly = True
+            log.warning("Не удалось прочитать состояние предупреждений сервера. Исходный файл сохранён")
 
     def persist(self):
         if not self.dirty:
             return
-        dest = self.path
-        dest.parent.mkdir(parents=True, mode=0o700, exist_ok=True)
+        if self._readonly:
+            raise OSError("unreadable earlier alert snapshot")
         payload = {"owner": self.owner, "active": sorted(self.active), "dns_schema": 2,
+                   "alert_schema": 2, "absent": self.nodes.absent,
                    "client_scope": self.client_scope, **self.outbox.dump()}
-        handle = tempfile.NamedTemporaryFile(dir=dest.parent, delete=False)
-        tmp = Path(handle.name)
-        try:
-            with handle:
-                handle.write(json.dumps(payload).encode())
-                handle.flush()
-                os.fsync(handle.fileno())
-            tmp.replace(dest)
-            if os.name == "posix":
-                fd = os.open(dest.parent, os.O_RDONLY | os.O_DIRECTORY)
-                try:
-                    os.fsync(fd)
-                finally:
-                    os.close(fd)
-        finally:
-            tmp.unlink(missing_ok=True)
+        alert_state.save(self.path, payload)
         self.dirty = False
 
     async def checkpoint(self):
@@ -146,8 +139,8 @@ class Monitor:
             try:
                 await asyncio.to_thread(self.persist)
             except OSError:
-                self._retry_write = time.monotonic() + 300
-                log.warning("Состояние предупреждений пока хранится только в памяти")
+                self._retry_write = time.monotonic() + 30
+                log.warning("Изменения предупреждений пока только в памяти. Повтор записи через 30 с")
 
     def _sum(self, key, value, seconds, now, start, threshold):
         """A short window can prove an incident, but cannot prove recovery."""
@@ -233,12 +226,14 @@ class Monitor:
         now = point["ts"]
         values = self.conditions(point)
         active = self.outbox.observed(self.active)
+        absent = self.nodes.absent.copy()
         updates = self.nodes.changes(point, active, CLEAR_SECONDS, now=point.get("observed_at", now))
-        # Preserve retries across restarts. Only retire acknowledged incidents.
+        if absent != self.nodes.absent:
+            self.dirty = True
         for key in self.nodes.retired_clients:
-            if key not in self.outbox.pending:
-                self.active.discard(key)
-                self.dirty = True
+            self.outbox.retire(key, key in self.active)
+            self.active.discard(key)
+            self.dirty = True
         updates.update(self.cascades.changes(point, active, CLEAR_SECONDS, now=point.get("observed_at", now)))
         for rule in RULES:
             if rule not in self.enabled or rule not in values:
@@ -261,6 +256,13 @@ class Monitor:
         updates = self.changes(point)
         now = int(point.get("observed_at", point["ts"]))
         if updates:
+            # A recovery already queued for A cannot close a new A after a
+            # round trip through B. Deliver both incidents independently.
+            for key, (alarm, _) in updates.items():
+                prior = self.outbox.pending.get(key)
+                if node_alerts.client_key(key) and alarm and prior and not prior.alarm:
+                    self.outbox.retire(key, key in self.active)
+                    self.active.discard(key)
             self.outbox.enqueue(updates, now)
             for rule in updates:
                 self.healthy.pop(rule, None)
@@ -281,13 +283,14 @@ class Monitor:
     async def _send_group(self, bot, updates, now, quiet):
         if not self.target or recipient(self.config) != self.target:
             return False
-        keys = {key for key in updates if node_alerts.client_key(key)}
+        keys = {key for key in updates if node_alerts.client_key(key) and key not in self.outbox.retired}
         labels, contacts = {}, {}
         if keys:
             try:
                 labels, contacts = await asyncio.wait_for(
                     asyncio.to_thread(alert_identity.resolve, self.config, keys), timeout=5,
                 )
+                alert_identity.check_delivery(self.config, self.outbox, keys, labels, contacts, now)
             except Exception:  # noqa: BLE001 - never include lookup errors or SQL parameters in logs
                 # A failed lookup must not delay other alarms or log SQL parameters.
                 labels, contacts = {}, {}
@@ -298,7 +301,7 @@ class Monitor:
                        else "⚠️ FargoVPN · Предупреждение сервера")
         title_ok = ("✅ FargoVPN · Некорректные запросы ниже порога" if quiet
                     else "✅ FargoVPN · Восстановление")
-        for alarm, title in ((True, title_alarm), (False, title_ok)):
+        for alarm, title in ((False, title_ok), (True, title_alarm)):
             details = [(key, text) for key, (state, text) in updates.items() if state is alarm]
             if not details:
                 continue
@@ -306,7 +309,10 @@ class Monitor:
                 lines.append("")
             lines.append(title)
             for key, text in details:
-                detail = alert_identity.render(key, text, labels) if key in keys else text
+                if key in self.outbox.retired:
+                    detail = alert_identity.render(key.partition("@")[0], text, {})
+                else:
+                    detail = alert_identity.render(key, text, labels) if key in keys else text
                 lines.append("• " + detail)
                 if key in contacts:
                     from aiogram.types import MessageEntity
@@ -332,12 +338,14 @@ class Monitor:
             await self.checkpoint()
             log.warning("Предупреждения сервера. Telegram недоступен (%s)", type(exc).__name__)
             return False
-        self.outbox.ack(quiet, updates)
         for rule, (alarm, _) in updates.items():
+            if rule in self.outbox.retired:
+                continue
             if alarm:
                 self.active.add(rule)
             else:
                 self.active.discard(rule)
+        self.outbox.ack(quiet, updates)
         self.dirty = True
         await self.checkpoint()
         return True
