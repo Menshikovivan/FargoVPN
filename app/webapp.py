@@ -62,7 +62,6 @@ import push_service
 from services import panel_notifications, panel_server_alerts, holiday_panel
 from services import panel_messages, panel_settings_fields, panel_settings_view
 from services.panel_metrics import history_collector, recent_metrics, store_interval
-from services.network_metrics import NetworkSampler
 from services import panel_reactions
 from services.panel_settings_fields import form_float as _form_float, form_int as _form_int, http_url as _http_url
 import restore_manager
@@ -106,7 +105,7 @@ from services.xui_api import (
     fetch_and_sync,
     fetch_snapshot_sync,
     online_count_sync,
-    chart_snapshot_sync,
+    chart_status_sync,
     fetch_client_extra_sync,
     get_client_record_sync,
     update_client_sync,
@@ -329,9 +328,8 @@ if not PYTHON.is_file():
 @asynccontextmanager
 async def _panel_lifespan(application: FastAPI):
     await run_in_threadpool(migrate_database)
-    with _network.collecting(psutil):
-        with history_collector(database, config, online_count_sync, chart_snapshot_sync, _network_snapshot):
-            yield
+    with history_collector(database, config, online_count_sync, chart_status_sync):
+        yield
 
 
 app = FastAPI(title=f"{config.SERVICE_NAME} Control Panel", docs_url=None, redoc_url=None,
@@ -348,9 +346,8 @@ app.add_middleware(
     max_age=max(900, int(getattr(config, "WEB_SESSION_MAX_AGE_SECONDS", 604_800))),
 )
 app.mount("/static", StaticFiles(directory=str(APP_DIR / "static")), name="static")
-_network = NetworkSampler(psutil, time.monotonic())
-NET_CACHE_LOCK = _network.lock
-NET_CACHE = _network.cache
+NET_CACHE_LOCK = threading.Lock()
+NET_CACHE = {"ts": time.monotonic(), "sample": psutil.net_io_counters(), "rates": (None, None)}
 CHAT_MEDIA_CACHE_DIR = Path(
     getattr(config, "CHAT_MEDIA_CACHE_DIR", "/var/cache/vpn-service/chat-media")
 ).expanduser()
@@ -2534,10 +2531,7 @@ async function dashboardTick(signal) {
       setText('dash-net-down-main', data.net_down ?? '—');
       setText('dash-net-up-main', data.net_up ?? '—');
       document.dispatchEvent(new CustomEvent('fv:dashboard', {detail:data}));
-      const responseTime = Date.parse(data.sampled_at);
-      if (Number.isFinite(responseTime) && [data.cpu, data.ram, data.disk, data.net_down_bps, data.net_up_bps].some(Number.isFinite)) {
-        stamp = 'Обновлено ' + new Date(responseTime).toLocaleTimeString();
-      }
+      if ([data.cpu, data.ram, data.disk, data.net_down_bps, data.net_up_bps].some(Number.isFinite)) stamp = 'Обновлено ' + new Date().toLocaleTimeString();
     }
   } catch {
     // The last successful reading stays visible if the network is interrupted.
@@ -2646,9 +2640,7 @@ def xui_telemetry_api(request: Request):
     data = fetch_control_snapshot_sync()
     status = data.get("status") if isinstance(data.get("status"), dict) else {}
     return JSONResponse({
-        "sampled_at": datetime.fromtimestamp(float(data["ts"]), tz=timezone.utc).isoformat() if data.get("ts") else None,
-        "response_at": datetime.now(timezone.utc).isoformat(),
-        "cache_seconds": data.get("cache_seconds", 30),
+        "sampled_at": datetime.fromtimestamp(float(data.get("ts") or time.time()), tz=timezone.utc).isoformat(),
         "status": status,
         "fail2ban": data.get("fail2ban") or {},
         "xray_metrics": data.get("xray_metrics") or {},
@@ -2658,19 +2650,28 @@ def xui_telemetry_api(request: Request):
     }, headers={"Cache-Control":"no-store"})
 
 
-def _network_snapshot():
-    return _network.snapshot(psutil, time.monotonic)
-
-
 def _live_network_rates():
-    return _network_snapshot()["rates"]
+    # Concurrent dashboard and monitoring requests share a completed sample.
+    # Short polls must neither shift the baseline nor stretch the elapsed time.
+    with NET_CACHE_LOCK:
+        now = time.monotonic()
+        elapsed = now - NET_CACHE["ts"]
+        if elapsed < 0.1:
+            return NET_CACHE["rates"]
+        before = NET_CACHE["sample"]
+        after = psutil.net_io_counters()
+        rates = (
+            (after.bytes_recv - before.bytes_recv) / elapsed if after.bytes_recv >= before.bytes_recv else None,
+            (after.bytes_sent - before.bytes_sent) / elapsed if after.bytes_sent >= before.bytes_sent else None,
+        )
+        NET_CACHE.update(ts=now, sample=after, rates=rates)
+        return rates
 
 
 @app.get("/api/metrics")
 def metrics_api(request: Request):
     require_auth(request)
-    network = _network_snapshot()
-    down, up = network["rates"]
+    down, up = _live_network_rates()
     cpu = psutil.cpu_percent()
     ram = psutil.virtual_memory().percent
     disk = psutil.disk_usage("/").percent
@@ -2697,9 +2698,6 @@ def metrics_api(request: Request):
         "load1": load[0],
         "load5": load[1],
         "load15": load[2],
-        "network_sampled_at": network["sampled_at"],
-        "network_interval_seconds": network["interval"],
-        "network_age_seconds": network["age"],
         "net_down_bps": down,
         "net_up_bps": up,
         "net_down": f"{fmt_bytes(down)}/с" if down is not None else "—",
@@ -5832,14 +5830,6 @@ def monitoring_cascades(request: Request):
                         headers={"Cache-Control": "no-store"})
 
 
-def _telemetry_label(value, unit):
-    if type(value) not in (int, float) or not math.isfinite(value) or value < 0:
-        return "—"
-    if unit == "ms":
-        return f"{int(value)} мс"
-    return fmt_bytes(value) + "/с"
-
-
 @app.get("/monitoring", response_class=HTMLResponse)
 def monitoring(request: Request):
     require_auth(request)
@@ -5853,7 +5843,7 @@ def monitoring(request: Request):
     disk = psutil.disk_usage("/")
     boot = panel_from_timestamp(psutil.boot_time())
     load = psutil.getloadavg() if hasattr(psutil, "getloadavg") else os.getloadavg()
-    net = _network_snapshot()["sample"]
+    net = psutil.net_io_counters()
     control = fetch_control_snapshot_sync()
     control_status = control.get("status") if isinstance(control.get("status"), dict) else {}
     fail2ban = control.get("fail2ban") if isinstance(control.get("fail2ban"), dict) else {}
@@ -5862,12 +5852,11 @@ def monitoring(request: Request):
     for node in nodes[:12]:
         status = str(node.get("status") or "unknown").lower()
         css = "good" if status in {"online", "running", "ok", "active"} else ("bad" if status in {"offline", "error", "failed", "disabled"} else "warn")
-        node_rows.append(f'<tr><td>{html.escape(str(node.get("name") or "Без имени"))}</td><td>{html.escape(str(node.get("address") or "—"))}</td><td><span class="badge {css}">{html.escape(status)}</span></td><td>{html.escape(str(node.get("version") or "—"))}</td><td>{_telemetry_label(node.get("net_down"), "bps")} ↓</td><td>{_telemetry_label(node.get("net_up"), "bps")} ↑</td><td>{_telemetry_label(node.get("latency_ms"), "ms")}</td></tr>')
+        node_rows.append(f'<tr><td>{html.escape(str(node.get("name") or "Без имени"))}</td><td>{html.escape(str(node.get("address") or "—"))}</td><td><span class="badge {css}">{html.escape(status)}</span></td><td>{html.escape(str(node.get("version") or "—"))}</td><td>{html.escape(fmt_bytes(node.get("net_down") or 0))}/с ↓</td><td>{html.escape(fmt_bytes(node.get("net_up") or 0))}/с ↑</td><td>{int(node.get("latency_ms") or 0)} мс</td></tr>')
     xui_state = str(control_status.get("xray_state") or "Нет данных")
     xui_state_class = "good" if xui_state.startswith("running") else "warn"
-    network_ok = control_status.get("_available", {}).get("network", True)
-    xui_up_speed = _telemetry_label(control_status.get("net_up_speed"), "bps") if network_ok else "—"
-    xui_down_speed = _telemetry_label(control_status.get("net_down_speed"), "bps") if network_ok else "—"
+    xui_up_speed = fmt_bytes(control_status.get("net_up_speed") or 0) + "/с"
+    xui_down_speed = fmt_bytes(control_status.get("net_down_speed") or 0) + "/с"
     xui_card = f'<div class="card full compact-xui-card"><div class="section-title"><h2>3x-ui</h2><span id="mon-xui-state" class="badge {xui_state_class}">{html.escape(xui_state)}</span></div><div class="numbers"><div><small>Xray</small><strong id="mon-xui-version">{html.escape(str(control_status.get("xray_version") or "—"))}</strong></div><div><small>TCP-соединения</small><strong id="mon-xui-tcp">{int(control_status.get("tcp_count") or 0)}</strong></div><div><small>Скорость ↓ / ↑</small><strong id="mon-xui-speed">{html.escape(xui_down_speed)} / {html.escape(xui_up_speed)}</strong></div><div><small>Fail2ban</small><strong id="mon-xui-fail2ban">{html.escape(str(fail2ban.get("status") or fail2ban.get("state") or "—"))}</strong></div></div><p id="mon-xui-error" class="muted">{html.escape(str(control.get("error") or ""))}</p></div>'
     online_nodes = sum(1 for x in nodes if str(x.get("status") or "").lower() in {"online", "running", "ok", "active"})
     nodes_card = f'<details id="mon-xui-nodes-card" class="card full table-wrap compact-xui-card" {"hidden" if not nodes else ""}><summary>Адреса и версии узлов 3x-ui · <span id="mon-xui-nodes-count" class="badge good">{online_nodes}/{len(nodes)} онлайн</span></summary><table><thead><tr><th>Узел</th><th>Адрес</th><th>Статус</th><th>Версия</th><th>↓</th><th>↑</th><th>Ping</th></tr></thead><tbody id="mon-xui-nodes">{"".join(node_rows)}</tbody></table></details>'
@@ -5881,7 +5870,7 @@ def monitoring(request: Request):
         processes.append(
             f'<tr><td>{process.info["pid"]}</td><td>{html.escape(process.info["name"] or "")}</td><td>{process.info.get("cpu_percent",0):.1f}%</td><td>{process.info.get("memory_percent",0):.1f}%</td></tr>'
         )
-    body = f'''<header><div><h1>Мониторинг сервера</h1><div class="subtitle">CPU, RAM, Swap, диск и сеть · опрос каждые 10 секунд</div></div></header><div class="grid monitoring-grid"><div class="card metric"><div class="label">CPU</div><div id="mon-cpu" class="value">{psutil.cpu_percent():.0f}%</div><div id="mon-load" class="hint">Load: {load[0]:.2f} / {load[1]:.2f} / {load[2]:.2f}</div></div><div class="card metric"><div class="label">RAM</div><div id="mon-ram" class="value">{vm.percent:.0f}%</div><div id="mon-ram-hint" class="hint">{fmt_bytes(vm.used)} из {fmt_bytes(vm.total)}</div></div><div class="card metric"><div class="label">Swap</div><div id="mon-swap" class="value">{swap_label}</div><div id="mon-swap-hint" class="hint">{swap_hint}</div></div><div class="card metric"><div class="label">Диск</div><div id="mon-disk" class="value">{disk.percent:.0f}%</div><div id="mon-disk-hint" class="hint">Свободно {fmt_bytes(disk.free)}</div></div><div class="card metric"><div class="label">Пользователи онлайн</div><div id="mon-online" class="value">—</div><div class="hint">Непосредственно из 3x-ui</div></div><div class="card side"><h2>Сетевые счётчики</h2><p style="font-size:25px">↓ <span id="mon-bytes-in">{fmt_bytes(net.bytes_recv) if net is not None else "—"}</span></p><p style="font-size:25px">↑ <span id="mon-bytes-out">{fmt_bytes(net.bytes_sent) if net is not None else "—"}</span></p><p class="subtitle">Uptime с <span id="mon-boot">{boot.strftime('%d.%m.%Y %H:%M')}</span></p></div><section class="card full" id="mon-cascades" aria-labelledby="cascade-title">
+    body = f'''<header><div><h1>Мониторинг сервера</h1><div class="subtitle">CPU, RAM, Swap, диск и сеть · обновление страницы каждые 10 секунд, кэш 3x-ui — 30 секунд</div></div></header><div class="grid monitoring-grid"><div class="card metric"><div class="label">CPU</div><div id="mon-cpu" class="value">{psutil.cpu_percent():.0f}%</div><div id="mon-load" class="hint">Load: {load[0]:.2f} / {load[1]:.2f} / {load[2]:.2f}</div></div><div class="card metric"><div class="label">RAM</div><div id="mon-ram" class="value">{vm.percent:.0f}%</div><div id="mon-ram-hint" class="hint">{fmt_bytes(vm.used)} из {fmt_bytes(vm.total)}</div></div><div class="card metric"><div class="label">Swap</div><div id="mon-swap" class="value">{swap_label}</div><div id="mon-swap-hint" class="hint">{swap_hint}</div></div><div class="card metric"><div class="label">Диск</div><div id="mon-disk" class="value">{disk.percent:.0f}%</div><div id="mon-disk-hint" class="hint">Свободно {fmt_bytes(disk.free)}</div></div><div class="card metric"><div class="label">Пользователи онлайн</div><div id="mon-online" class="value">—</div><div class="hint">Непосредственно из 3x-ui</div></div><div class="card side"><h2>Сетевые счётчики</h2><p style="font-size:25px">↓ <span id="mon-bytes-in">{fmt_bytes(net.bytes_recv)}</span></p><p style="font-size:25px">↑ <span id="mon-bytes-out">{fmt_bytes(net.bytes_sent)}</span></p><p class="subtitle">Uptime с <span id="mon-boot">{boot.strftime('%d.%m.%Y %H:%M')}</span></p></div><section class="card full" id="mon-cascades" aria-labelledby="cascade-title">
   <div class="cascade-head">
     <h2 id="cascade-title">Каскады</h2>
     <span class="badge" id="cascade-status" role="status">Получаем данные…</span>

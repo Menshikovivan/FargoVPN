@@ -173,8 +173,7 @@ def test_legacy_schema_still_samples_anonymous_traffic(incident):
     with sqlite3.connect(cfg.XUI_DB_PATH) as c:
         c.execute("UPDATE client_traffics SET down=? WHERE id=2", (12 * node_alerts.GIB,))
     reading = node_alerts._client_sample(cfg, window, 70)
-    assert reading.high == {window._tag(2, None, "label-b"): 12 * node_alerts.GIB}
-    assert window._tag(2, None, "label-b") != window._tag(2, None, "different")
+    assert reading.high == {window._tag(2): 12 * node_alerts.GIB}
     assert identity.resolve(cfg, set(reading.high)) == ({}, {})
 
 

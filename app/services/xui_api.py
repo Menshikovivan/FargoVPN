@@ -19,7 +19,7 @@ import threading
 import time
 from concurrent.futures import Future
 from contextlib import closing
-from datetime import datetime, timezone
+from datetime import datetime
 from pathlib import Path
 from typing import Any, Callable
 from urllib.parse import quote, urlsplit
@@ -977,39 +977,29 @@ def deduplicate_clients(clients: list[dict[str, Any]]) -> tuple[list[dict[str, A
     return list(merged.values()), duplicate_records
 
 
-_SERVER_TRAFFIC_SAMPLE: dict[str, Any] = {}
+_SERVER_TRAFFIC_SAMPLE = {"ts": 0.0, "up": 0, "down": 0}
 _SERVER_TRAFFIC_SAMPLE_LOCK = threading.Lock()
 
-def _sample_network_rate(
-    sent: int | None, received: int | None, source: str = "netTraffic",
-) -> tuple[float | None, float | None, bool]:
-    """Keep the original baseline for rapid polls, and recover each counter independently."""
+def _sample_network_rate(sent: int, received: int) -> tuple[float, float, bool]:
+    now = time.monotonic()
     panel = _panel_key()
     with _SERVER_TRAFFIC_SAMPLE_LOCK:
-        now = time.monotonic()
-        prev = _SERVER_TRAFFIC_SAMPLE
-        elapsed = now - prev.get("ts", now)
-        same = prev.get("panel") == panel and prev.get("source") == source
-        if same and 0 <= elapsed < 0.5:
-            return prev["rates"]
-
-        def speed(key, current):
-            if not same or elapsed <= 0 or current is None or prev[key] is None or current < prev[key]:
-                return None
-            return round((current - prev[key]) / elapsed, 2)
-
-        up, down = speed("up", sent), speed("down", received)
-        rates = up, down, up is not None or down is not None
-        prev.update(ts=now, up=sent, down=received, panel=panel, source=source, rates=rates)
-        return rates
+        previous = dict(_SERVER_TRAFFIC_SAMPLE)
+        _SERVER_TRAFFIC_SAMPLE.update({"ts": now, "up": sent, "down": received, "panel": panel})
+    elapsed = now - float(previous.get("ts") or 0.0)
+    if (elapsed < 0.5 or previous.get("panel") != panel or
+            sent < previous["up"] or received < previous["down"]):
+        return 0.0, 0.0, False
+    return (
+        round((sent - previous["up"]) / elapsed, 2),
+        round((received - previous["down"]) / elapsed, 2),
+        True,
+    )
 
 def _traffic_counter(obj: dict[str, Any], *names: str) -> int:
     for name in names:
         if name in obj and obj.get(name) is not None:
-            try:
-                return max(0, _int(obj.get(name)))
-            except OverflowError:
-                return 0
+            return max(0, _int(obj.get(name)))
     return 0
 
 
@@ -1099,29 +1089,14 @@ _CONTROL_CACHE: dict[str, Any] = {
 }
 
 
-def _control_ttl() -> int:
-    return max(15, _int(getattr(config, "XUI_CONTROL_CACHE_SECONDS", 30), 30))
-
-
 def _copy_control_snapshot(value: dict[str, Any]) -> dict[str, Any]:
-    from services.node_performance import FRESH
-
-    nodes = [dict(item) for item in value.get("nodes", []) if isinstance(item, dict)]
-    now = int(time.time())
-    for row in nodes:
-        # A heartbeat can expire while the control snapshot is still in cache.
-        heartbeat = row.pop("_heartbeat", None)
-        if heartbeat and not 0 <= now - heartbeat <= FRESH:
-            row.update(status="stale", cpu_pct=None, mem_pct=None, net_up=None,
-                       net_down=None, latency_ms=None)
     return {
         "ts": float(value.get("ts", 0.0)),
-        "cache_seconds": _control_ttl(),
         "status": dict(value.get("status") or {}),
         "fail2ban": dict(value.get("fail2ban") or {}),
         "xray_metrics": dict(value.get("xray_metrics") or {}),
         "observatory": dict(value.get("observatory") or {}),
-        "nodes": nodes,
+        "nodes": [dict(item) for item in value.get("nodes", []) if isinstance(item, dict)],
         "error": str(value.get("error") or ""),
     }
 
@@ -1129,7 +1104,7 @@ def _copy_control_snapshot(value: dict[str, Any]) -> dict[str, Any]:
 def _normalize_server_status(value: Any) -> dict[str, Any]:
     raw = value if isinstance(value, dict) else {}
     unavailable = raw.get("unavailableMetrics")
-    missing = {str(k).lower().replace("_", "") for k in unavailable} if isinstance(unavailable, list) else set()
+    missing = {str(k).lower() for k in unavailable} if isinstance(unavailable, list) else set()
 
     def provided(source: dict, keys: tuple[str, ...]) -> bool:
         for key in keys:
@@ -1149,31 +1124,23 @@ def _normalize_server_status(value: Any) -> dict[str, Any]:
     xray = raw.get("xray") if isinstance(raw.get("xray"), dict) else {}
     net_up = _traffic_counter(net, "up", "sent", "tx", "netUp")
     net_down = _traffic_counter(net, "down", "recv", "received", "rx", "netDown")
-    net_up_speed = net_down_speed = None
-    blocked = missing.intersection({"network", "net"})
+    network = False
+    net_up_speed = net_down_speed = 0.0
     if counters and netio:
-        if not blocked and "netio" not in missing:
-            if "netup" not in missing and provided(netio, ("up", "tx")):
-                net_up_speed = _finite_float(netio.get("up", netio.get("tx")))
-            if "netdown" not in missing and provided(netio, ("down", "rx")):
-                net_down_speed = _finite_float(netio.get("down", netio.get("rx")))
-    elif (net and not blocked and ("nettraffic" if counters else "netio") not in missing
+        if ("netio" not in missing and provided(netio, ("up", "tx"))
+                and provided(netio, ("down", "rx"))):
+            net_up_speed = _finite_float(netio.get("up", netio.get("tx")))
+            net_down_speed = _finite_float(netio.get("down", netio.get("rx")))
+            network = True
+    elif (net and ("nettraffic" if counters else "netio") not in missing
           and provided(net, ("up", "sent", "tx", "netUp"))
           and provided(net, ("down", "recv", "received", "rx", "netDown"))):
-        # An unavailable direction can contain a placeholder zero. Do not
-        # subtract that zero from the cumulative counter when it comes back.
-        net_up_speed, net_down_speed, _ = _sample_network_rate(
-            None if "netup" in missing else net_up, None if "netdown" in missing else net_down,
-            "netTraffic" if counters else "netIO")
-        if "netup" in missing:
-            net_up_speed = None
-        if "netdown" in missing:
-            net_down_speed = None
+        net_up_speed, net_down_speed, network = _sample_network_rate(net_up, net_down)
     return {
         "_available": {
             "cpu": "cpu" not in missing and provided(raw, ("cpu",)),
             "tcp_count": "tcpcount" not in missing and provided(raw, ("tcpCount",)),
-            "network": net_up_speed is not None or net_down_speed is not None,
+            "network": network,
         },
         "cpu": _finite_float(raw.get("cpu")),
         "mem_current": _int(mem.get("current")),
@@ -1195,58 +1162,48 @@ def _normalize_server_status(value: Any) -> dict[str, Any]:
     }
 
 
-def chart_snapshot_sync() -> tuple[float | None, float | None, float | None, str | None]:
+def chart_status_sync() -> tuple[float | None, float | None, float | None]:
     """3x-ui CPU and network only. Do not fetch nodes, Fail2ban or client data."""
-    missing = (None, None, None, None)
-    ttl = min(60, _control_ttl())
+    missing = (None, None, None)
+    ttl = min(60, max(15, _int(getattr(config, "XUI_CONTROL_CACHE_SECONDS", 30), 30)))
     key = _panel_key()
     with _CONTROL_LOCK:
         cache = _CONTROL_CACHE
         fresh = cache.get("panel") == key and 0 <= time.time() - cache["ts"] < ttl
         status = cache["status"] if fresh else None
-        stamp = cache["ts"]
     if status is None:
         result = request_json_sync("GET", "panel/api/server/status", timeout=3)
         if key != _panel_key():
             return missing
         status = _normalize_server_status(result.get("obj"))
-        stamp = time.time()
     available = status.get("_available", {})
     return (
         status.get("cpu") if available.get("cpu") else None,
         status.get("net_down_speed") if available.get("network") else None,
         status.get("net_up_speed") if available.get("network") else None,
-        datetime.fromtimestamp(stamp, timezone.utc).isoformat() if status else None,
     )
-
-
-def chart_status_sync() -> tuple[float | None, float | None, float | None]:
-    """Compatibility for callers requiring a complete speed pair."""
-    cpu, down, up, _ = chart_snapshot_sync()
-    return (cpu, down, up) if down is not None and up is not None else (cpu, None, None)
 
 
 def _normalize_node_summaries(value: Any) -> list[dict[str, Any]]:
     """Keep only safe read-only node summary fields from the 3x-ui API."""
-    from services.node_performance import normalize_node
-
-    now = int(time.time())
     rows = value if isinstance(value, list) else []
     result: list[dict[str, Any]] = []
     for row in rows:
         if not isinstance(row, dict):
             continue
-        sample = normalize_node(row, now)
         result.append({
             "guid": str(row.get("guid") or ""),
             "parent_guid": str(row.get("parentGuid") or ""),
             "name": str(row.get("name") or row.get("remark") or "Без имени"),
             "address": str(row.get("address") or ""),
-            "status": sample["status"],
-            "_heartbeat": sample["ts"],
+            "status": str(row.get("status") or "unknown"),
             "version": str(row.get("panelVersion") or row.get("version") or row.get("xrayVersion") or ""),
             "enabled": _bool(row.get("enabled", row.get("enable", True)), True),
-            **{name: sample[name] for name in ("cpu_pct", "mem_pct", "net_up", "net_down", "latency_ms")},
+            "cpu_pct": _finite_float(row.get("cpuPct", row.get("cpu", 0))),
+            "mem_pct": _finite_float(row.get("memPct")),
+            "net_up": _int(row.get("netUp")),
+            "net_down": _int(row.get("netDown")),
+            "latency_ms": _int(row.get("latencyMs")),
         })
     return result
 
@@ -1259,7 +1216,7 @@ def fetch_control_snapshot_sync(force: bool = False) -> dict[str, Any]:
     by dedicated monitoring features. Unsupported optional endpoints are ignored
     without inventing replacement values.
     """
-    ttl = _control_ttl()
+    ttl = max(15, _int(getattr(config, "XUI_CONTROL_CACHE_SECONDS", 30), 30))
     now = time.time()
     panel_key = _panel_key()
     with _CONTROL_LOCK:

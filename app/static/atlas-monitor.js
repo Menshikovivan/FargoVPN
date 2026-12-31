@@ -132,7 +132,7 @@
   function resources(pane, subtitle) {
     const box = el('section','fv-health'), head = el('div','fv-health-head');
     const rows = new Map();
-    const {seed = [], seedGap = 90000, serverTime = Date.now} = pending.get('server-series') || {};
+    const {seed = [], seedGap = 120000, serverTime = Date.now} = pending.get('server-series') || {};
     head.append(el('h2','','Москва'),el('span','',seed.length ? 'За последний час' : 'С открытия · до 1 часа'));
     box.append(head);
     pane.append(box);
@@ -157,10 +157,10 @@
           if (v == null) return;
           points.pop();
         }
-        points.push({v,t:now,gap:first ? seedGap : 15000});
+        points.push({v,t:now,gap:first ? seedGap : 20000});
         first = false;
         while (points.length > 361 || points[0].t < now-3600000) points.shift();
-        spark(wave,points,15000,label,unit);
+        spark(wave,points,20000,label,unit);
       });
     }
     const stats = [['cpu','CPU'],['ram','RAM'],['swap','Swap'],['disk','Диск'],['online','В сети']];
@@ -188,7 +188,7 @@
       rows.get('online')(v,'',serverTime());
     });
     listen('metrics',data => {
-      const d = data?.ok === false ? null : data, now = d?.hostTime ?? serverTime();
+      const d = data?.ok === false ? null : data, now = serverTime();
       for (const [key] of stats.slice(0,4)) {
         const v = percent(d?.[key]);
         if (v == null) get('mon-'+key).textContent = '—';
@@ -203,7 +203,7 @@
       for (const [key,,id] of rates) {
         const rate = d?.[key+'_bps'];
         get(id).textContent = clean(d?.[key]) || '—';
-        rows.get(key)(valid(rate) ? rate / 1048576 : null,' МБ/с',d?.networkTime ?? now);
+        rows.get(key)(valid(rate) ? rate / 1048576 : null,' МБ/с',now);
       }
     });
   }
@@ -451,7 +451,7 @@
       const ok = data && !data.error && data.ok !== false;
       const running = ok && s.xray_state === 'running';
       const protectedHost = (data?.fail2ban?.status || data?.fail2ban?.state) === 'active';
-      const network = ok && available.network !== false && (valid(s.net_down_speed) || valid(s.net_up_speed));
+      const network = ok && available.network !== false && valid(s.net_down_speed) && valid(s.net_up_speed);
       if (!network) {
         speed.textContent = '—';
       }

@@ -6,10 +6,6 @@
   if (!box || get('dashboard-traffic')) return;
   const seed = get('atlas-history-seed');
   const interval = Math.max(10, Number(seed?.dataset.interval) || 60);
-  const now = Number(seed?.dataset.now) || Date.now() / 1000;
-  const elapsed = () => globalThis.performance?.now?.() ?? Date.now();
-  const started = elapsed();
-  const serverTime = () => now + (elapsed() - started) / 1000;
   const rates = [['net_down_bps', '#6be8ca'], ['net_up_bps', '#85b3ff']];
   const resources = ['cpu', 'ram', 'disk'].map(key => {
     const bar = get('dash-' + key + '-main-bar')?.closest('.resource-bar');
@@ -68,6 +64,7 @@
   try {
     const history = JSON.parse(seed?.textContent || '[]');
     // Both the seed and subsequent samples use the server clock.
+    const now = Number(seed?.dataset.now) || Date.now() / 1000;
     if (Array.isArray(history)) {
       for (const row of history) {
         if (row?.ts >= now - 3600 && row.ts <= now) collect(row, row.ts, false);
@@ -221,17 +218,9 @@
   const render = () => { resources.forEach(mini); draw(); };
   document.addEventListener('fv:dashboard', event => {
     const data = event.detail;
-    const ts = Date.parse(data?.network_sampled_at ?? data?.sampled_at) / 1000;
-    const age = serverTime() - ts;
-    // The seed clock is rounded to a second. Ignore invalid and future replies
-    // before they can evict an entire hour or block subsequent valid samples.
-    if (!Number.isFinite(ts) || age < -1 || age > 3600 || data?.ok === false) {
-      interrupted = true;
-      return;
-    }
-    if (points.at(-1)?.live && ts <= points.at(-1).ts) return;
-    collect(data.network_sampled_at === null ?
-      {...data, net_down_bps:null, net_up_bps:null} : data, ts, true);
+    const ts = Date.parse(data?.sampled_at) / 1000;
+    if (!Number.isFinite(ts)) { interrupted = true; return; }
+    collect(data, ts, true);
     render();
   });
   render();

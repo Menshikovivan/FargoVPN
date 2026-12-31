@@ -22,27 +22,17 @@
   // Both views consume the same hour of server measurements. Use the server
   // clock as the origin so a wrong device clock cannot erase all the points.
   const seedNode = document.getElementById('atlas-history-seed');
-  const elapsed = () => globalThis.performance?.now?.() ?? Date.now();
-  const started = elapsed(), now = Number(seedNode?.dataset.now)*1000 || Date.now();
-  const serverTime = () => now + (elapsed() - started);
-  const seedGap = Math.max(10,Number(seedNode?.dataset.interval) || 60)*1500;
-  const sampleClock = stamp => {
-    const ts = stamp === undefined ? serverTime() : Date.parse(stamp);
-    const age = serverTime() - ts;
-    return Number.isFinite(ts) && age >= -1000 && age <= 3600000 ? ts : null;
-  };
+  const started = Date.now(), now = Number(seedNode?.dataset.now)*1000 || started;
+  const serverTime = () => now + (Date.now() - started);
+  const seedGap = Math.max(20,Number(seedNode?.dataset.interval)*2 || 120)*1000;
   let seed = [];
   try {
     const raw = JSON.parse(seedNode?.textContent || '[]');
     if (Array.isArray(raw)) seed = raw.filter(p => Number.isSafeInteger(p?.ts) && p.ts > 0 &&
-      p.ts*1000 <= now && p.ts*1000 >= now-3600000).sort((a,b)=>a.ts-b.ts)
-      .filter((p,i,rows)=>p.ts !== rows[i+1]?.ts).slice(-361);
+      p.ts*1000 <= now && p.ts*1000 >= now-3600000).sort((a,b)=>a.ts-b.ts).slice(-361);
   } catch { /* Missing or old history does not prevent live sampling. */ }
   const samples = seed.map(p => ({...p, t:p.ts*1000, stored:true}));
-  // The host and 3x-ui have independent sampling times and refresh periods.
-  const panelSamples = samples.slice();
-  let hostPoint, panelPoint, panelAge = '', panelGap = 45000;
-  let hostInterrupted = false, panelInterrupted = false;
+  let serverCPU, panelCPU, download, upload;
   const controllers = new Set();
   const chart = (id, keys, maximum = 100) => {
     const el = document.getElementById(id); if (!el) return;
@@ -51,18 +41,14 @@
     svg.setAttribute('preserveAspectRatio', 'none');
     svg.setAttribute('role', 'img');
     svg.setAttribute('aria-label', el.closest('.chart-card')?.querySelector('h2')?.textContent || 'График метрик');
-    const series = key => key === 'cpu' ? samples : panelSamples;
-    const times = keys.flatMap(key => series(key).map(p=>p.t));
-    if (!times.length) { el.replaceChildren(); return 0; }
-    const start = Math.min(...times), span = Math.max(1,Math.max(...times)-start);
+    const start = samples[0].t, span = Math.max(1,samples.at(-1).t-start);
     let count = 0;
     keys.forEach((key, index) => {
       let d = '', last = null, points = 0;
-      series(key).forEach(p => {
+      samples.forEach(p => {
         const v = p[key];
         if (!valid(v) || v > maximum) { last = null; return; }
-        const gap = !last || p.breakBefore || p.t-last.t > (last.stored ? seedGap :
-          key === 'cpu' ? 15000 : panelGap);
+        const gap = !last || p.t-last.t > (last.stored ? seedGap : 20000);
         d += (gap ? 'M' : 'L') + ((p.t-start)*800/span).toFixed(2) + ',' + (210-v/maximum*210).toFixed(2) + (gap ? 'h0' : '');
         last = p;
         points++;
@@ -80,111 +66,45 @@
   let stopped = false, timer;
   // One set of requests feeds both the accessible tables and the compact views.
   const emit = (kind, data) => document.dispatchEvent(new CustomEvent('fv:monitor', {detail:{kind, data}}));
-  // Keep the true scale even with a large peak. Make neighboring values
-  // readable independently of the vertical resolution of the SVG.
-  const speedChart = document.getElementById('monitor-speed-chart');
-  let scale = '';
-  if (speedChart) {
-    speedChart.tabIndex = 0;
-    speedChart.setAttribute('aria-label','Скорость 3x-ui. Стрелки влево и вправо выбирают замер');
-    speedChart.setAttribute('aria-describedby','mon-speed-scale');
-    let selected;
-    const reset = () => {
-      selected = null;
-      text('mon-speed-scale',scale);
-    };
-    const show = index => {
-      const point = panelSamples[index];
-      if (!point) return;
-      selected = point;
-      const rate = value => valid(value) ? bytes(value)+'/с' : '—';
-      text('mon-speed-scale',new Date(point.t).toLocaleTimeString('ru-RU') +
-        ' · ↓ ' + rate(point.xui_net_down_bps) + ' · ↑ ' + rate(point.xui_net_up_bps));
-    };
-    const pick = event => {
-      if (!panelSamples.length) return;
-      const {left,width} = speedChart.getBoundingClientRect();
-      if (!width) return;
-      const first = panelSamples[0].t;
-      const time = first + (event.clientX-left)/width*(panelSamples.at(-1).t-first);
-      show(panelSamples.reduce((closest,p,i) =>
-        Math.abs(p.t-time) < Math.abs(panelSamples[closest].t-time) ? i : closest,0));
-    };
-    speedChart.addEventListener('keydown',event => {
-      const last = panelSamples.length-1, i = panelSamples.indexOf(selected);
-      const next = {Home:0,End:last,ArrowLeft:i < 0 ? last : Math.max(0,i-1),ArrowRight:Math.min(last,i+1)}[event.key];
-      if (!Number.isInteger(next)) return;
-      event.preventDefault();
-      show(next);
-    });
-    speedChart.addEventListener('pointermove',pick);
-    speedChart.addEventListener('pointerdown',pick);
-    speedChart.addEventListener('pointerleave',event => { if (event.pointerType === 'mouse') reset(); });
-    speedChart.addEventListener('blur',reset);
-  }
   const renderPlots = () => {
-    const peak = Math.max(1,...panelSamples.flatMap(p=>[p.xui_net_down_bps,p.xui_net_up_bps]).filter(valid));
+    const peak = Math.max(1,...samples.flatMap(p=>[p.xui_net_down_bps,p.xui_net_up_bps]).filter(valid));
     const cpu = chart('monitor-chart',['cpu','xui_cpu']);
     const measured = chart('monitor-speed-chart',['xui_net_down_bps','xui_net_up_bps'],peak);
-    const hasNetwork = panelSamples.some(p => (p.stored || (panelPoint && p === panelSamples.at(-1))) &&
-      (valid(p.xui_net_down_bps) || valid(p.xui_net_up_bps)));
+    const hasNetwork = samples.some(p => (p.stored || p === samples.at(-1)) &&
+      valid(p.xui_net_down_bps) && valid(p.xui_net_up_bps));
     const speed = hasNetwork ? measured : 0;
-    scale = (speed ? 'Максимум шкалы '+bytes(peak)+'/с' : 'Нет данных от 3x-ui') + panelAge;
-    text('mon-speed-scale',scale);
-    emit('plots',{cpu,speed,stored:samples[0]?.stored});
-  };
-  const appendReading = (rows,point,interrupted) => {
-    const last = rows.at(-1);
-    if (point && (!last || point.t > last.t)) {
-      rows.push({...point, breakBefore:interrupted});
-      interrupted = false;
-    }
-    while (rows.length > 361 || rows[0]?.t < serverTime()-3600000) rows.shift();
-    return !point || interrupted;
+    text('mon-speed-scale',speed ? 'Максимум шкалы: '+bytes(peak)+'/с' : 'Нет данных от 3x-ui');
+    emit('plots',{cpu,speed,stored:samples[0].stored});
   };
   const livePlots = () => {
-    hostInterrupted = appendReading(samples,hostPoint,hostInterrupted);
-    panelInterrupted = appendReading(panelSamples,panelPoint,panelInterrupted);
+    const t = serverTime(), last = samples.at(-1);
+    const point = {t, cpu:serverCPU, xui_cpu:panelCPU, xui_net_down_bps:download, xui_net_up_bps:upload};
+    if (last?.t === t) {
+      for (const key of Object.keys(point)) if (valid(point[key])) last[key] = point[key];
+    } else if (!last || t > last.t) samples.push(point);
+    while (samples.length > 361 || samples[0].t < t-3600000) samples.shift();
     renderPlots();
     const reading = v => valid(percent(v)) ? decimal.format(v) + '%' : '—';
-    text('mon-cpu-server', 'Сервер ' + reading(hostPoint?.cpu));
-    text('mon-cpu-xui', '3x-ui ' + reading(panelPoint?.xui_cpu));
+    text('mon-cpu-server', 'Сервер ' + reading(serverCPU));
+    text('mon-cpu-xui', '3x-ui ' + reading(panelCPU));
   };
-  const current = token => !stopped && !document.hidden && token === generation;
-  const metrics = async token => {
+  const metrics = async () => {
     try {
       const d = await read('/api/metrics');
-      if (!current(token)) return;
-      const t = sampleClock(d.sampled_at);
-      if (t == null || d.ok === false) throw new Error('Нет свежих метрик');
-      hostPoint = {t, cpu:d.cpu};
-      const networkTime = sampleClock(d.network_sampled_at === undefined ? d.sampled_at : d.network_sampled_at);
-      if (networkTime == null) Object.assign(d,{net_up:'—',net_down:'—',net_up_bps:null,net_down_bps:null});
       ['cpu', 'ram', 'swap', 'disk'].forEach(key => text('mon-' + key, Math.round(number(d[key])) + '%'));
       text('mon-load', `Load: ${number(d.load1).toFixed(2)} / ${number(d.load5).toFixed(2)} / ${number(d.load15).toFixed(2)}`);
       text('mon-ram-hint', `${bytes(d.ram_used)} из ${bytes(d.ram_total)}`);
       text('mon-swap-hint', `${bytes(d.swap_used)} из ${bytes(d.swap_total)}`);
       text('mon-disk-hint', 'Свободно ' + bytes(d.disk_free));
-      text('mon-bytes-in', d.net_down || '—');
-      text('mon-bytes-out', d.net_up || '—');
-      emit('metrics', {...d, hostTime:t, networkTime});
-    } catch (_) {
-      if (!current(token)) return;
-      emit('metrics', null);
-      text('mon-load', 'Метрики недоступны, повтор через 10 секунд');
-    }
+      text('mon-bytes-in', d.net_down || '0 Б/с');
+      text('mon-bytes-out', d.net_up || '0 Б/с');
+      serverCPU = d.ok === false ? null : d.cpu;
+      emit('metrics', d);
+    } catch (_) { emit('metrics', null); text('mon-load', 'Метрики недоступны; повтор через 10 секунд'); }
   };
-  const online = async token => {
-    try {
-      const d = await read('/api/online-metrics');
-      if (!current(token)) return;
-      text('mon-online', d.stale ? '—' : count(d.count));
-      emit('online', d);
-    } catch (_) {
-      if (!current(token)) return;
-      emit('online', null);
-      text('mon-online', '—');
-    }
+  const online = async () => {
+    try { const d = await read('/api/online-metrics'); text('mon-online', d.stale ? '—' : Math.max(0, number(d.count))); emit('online', d); }
+    catch (_) { emit('online', null); text('mon-online', '—'); }
   };
   // CSS changes the table's display on small screens. Preserve its semantics
   // for accessibility trees that would otherwise flatten grid rows.
@@ -195,29 +115,22 @@
     nodeTable.querySelectorAll('thead,tbody,tr,th,td').forEach(el => el.setAttribute('role', roles[el.localName]));
     ['Приём', 'Отдача'].forEach((label, i) => nodeTable.rows[0]?.cells[i + 4]?.setAttribute('aria-label', label));
   }
-  const telemetry = async token => {
+  const telemetry = async () => {
     try {
       const d = await read('/api/xui-telemetry');
-      if (!current(token)) return;
-      const t = sampleClock(d.sampled_at);
-      const age = (sampleClock(d.response_at) ?? serverTime()) - t;
-      const ttl = valid(d.cache_seconds) ? Math.max(15,d.cache_seconds) : 45;
-      if (t == null || age < -1000 || age > (ttl+15)*1000) throw new Error('Снимок устарел');
-      panelGap = d.sampled_at === undefined ? 15000 : Math.ceil(ttl / 10)*15000;
-      panelAge = d.sampled_at === undefined ? '' : ' · Замер ' +
-        new Date(t).toLocaleTimeString('ru-RU') + ' (' + Math.max(0,Math.floor(age/1000)) + ' с назад)';
       const s = d.status || {};
       text('mon-xui-state', s.xray_state || 'Нет данных');
       text('mon-xui-version', s.xray_version || '—');
-      const available=s._available||{};
-      const speed = v => available.network !== false && valid(v) ? v : null;
-      const label = v => valid(v) ? bytes(v)+'/с' : '—';
-      text('mon-xui-tcp', available.tcp_count !== false ? count(s.tcp_count) : '—');
+      const available=s._available||{};const hasCpu=available.cpu!==false&&s.cpu!=null;const hasNetwork=available.network!==false&&s.net_down_speed!=null&&s.net_up_speed!=null;
+      text('mon-xui-tcp', available.tcp_count!==false&&s.tcp_count!=null ? number(s.tcp_count) : 'Нет данных');
+      text('mon-xui-speed', hasNetwork ? `${bytes(s.net_down_speed)}/с / ${bytes(s.net_up_speed)}/с` : 'Нет данных');
       if (Object.keys(s).length && !d.error && d.ok !== false) {
-        panelPoint = {t, xui_cpu:available.cpu !== false && valid(s.cpu) ? s.cpu : null,
-          xui_net_down_bps:speed(s.net_down_speed), xui_net_up_bps:speed(s.net_up_speed)};
+        panelCPU = hasCpu ? s.cpu : null;
+        if (hasNetwork) {
+          download = s.net_down_speed;
+          upload = s.net_up_speed;
+        }
       }
-      text('mon-xui-speed', panelPoint ? label(panelPoint.xui_net_down_bps)+' / '+label(panelPoint.xui_net_up_bps) : '—');
       text('mon-xui-fail2ban', d.fail2ban?.status || 'Нет данных');
       text('mon-xui-error', d.error || '');
       const badge = document.getElementById('mon-xui-state');
@@ -233,10 +146,8 @@
           const badge = element('span', state);
           const down = ['offline', 'error', 'failed', 'disabled'].includes(state.toLowerCase());
           badge.className = 'badge ' + (onlineNode(node) ? 'good' : down ? 'bad' : 'warn');
-          const live = onlineNode(node) && node.enabled !== false;
           for (const value of [node.name || 'Без имени', node.address || '—', badge, node.version || '—',
-            live ? label(node.net_down) : '—', live ? label(node.net_up) : '—',
-            live && valid(node.latency_ms) ? node.latency_ms + ' мс' : '—']) {
+            bytes(node.net_down) + '/с', bytes(node.net_up) + '/с', number(node.latency_ms) + ' мс']) {
             const cell = element('td');
             cell.setAttribute('role', 'cell');
             if (row.cells.length === 1 && typeof value === 'string') {
@@ -255,13 +166,7 @@
       if (card) card.hidden = !nodes.length;
       text('mon-xui-nodes-count', `${nodes.filter(onlineNode).length}/${nodes.length} онлайн`);
       emit('telemetry', d);
-    } catch (e) {
-      if (!current(token)) return;
-      panelAge = ' · Нет свежего замера';
-      text('mon-xui-speed','—');
-      text('mon-xui-error', 'Телеметрия 3x-ui недоступна · ' + e.message);
-      emit('telemetry', null);
-    }
+    } catch (e) { emit('telemetry', null); text('mon-xui-error', 'Телеметрия 3x-ui недоступна: ' + e.message); }
   };
   const decimal = new Intl.NumberFormat('ru-RU', {maximumFractionDigits: 1});
   const valid = value => Number.isFinite(value) && value >= 0;
@@ -862,8 +767,8 @@
     const token = generation;
     history.update();
     void routing(token);
-    hostPoint = panelPoint = null;
-    await Promise.allSettled([metrics(token), online(token), telemetry(token), cascades(token)]);
+    serverCPU = panelCPU = download = upload = null;
+    await Promise.allSettled([metrics(), online(), telemetry(), cascades(token)]);
     if (!stopped && token === generation) livePlots();
     if (!stopped && token === generation) timer = setTimeout(tick, 10000);
   };

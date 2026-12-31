@@ -3,10 +3,8 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import datetime, timezone
-import hashlib
-import re
 
-from services.node_alerts import EXITS, client_key
+from services.node_alerts import EXITS
 
 
 LABELS = {
@@ -64,46 +62,23 @@ class Outbox:
 
     def __init__(self):
         self.pending = {}
-        # Retired entries retain their original parity base, but no longer
-        # participate in the current incident or its acknowledgements.
-        self.retired = {}
-        self.witness = {}
-        self.started = {}
         self.retry_after = {}
         self.failures = {}
 
     def observed(self, active):
         result = active.copy()
         for key, event in self.pending.items():
-            if key in self.retired:
-                continue
             if event.alarm:
                 result.add(key)
             else:
                 result.discard(key)
         return result
 
-    def retire(self, key, was_active):
-        if key in self.pending and key not in self.retired:
-            self.retired[key] = was_active
-            self.witness.pop(key, None)
-        elif key not in self.pending:
-            self.started.pop(key, None)
-
     def enqueue(self, updates, now):
         for key, (alarm, detail) in updates.items():
-            if key in self.retired:
-                # Returning A after A -> B. Its new notification must not
-                # coalesce with the unacknowledged alarm of the old generation.
-                archived = f"{key}@{self.pending[key].first}"
-                self.pending[archived] = self.pending.pop(key)
-                self.retired[archived] = self.retired.pop(key)
-                self.started[archived] = self.started.pop(key, self.pending[archived].first)
             prior = self.pending.get(key)
             if prior is None:
                 self.pending[key] = Event(now, now, 1, alarm, detail)
-                if client_key(key):
-                    self.started.setdefault(key, now)
             elif prior.alarm != alarm:
                 # Even a complete outage followed by recovery during backoff
                 # remains reportable. Memory and disk stay bounded during flapping.
@@ -114,17 +89,10 @@ class Outbox:
             return {}
         group = {}
         remaining = 3600  # Telegram's 4096 limit, leaving room for two headings.
-        for key in sorted(self.pending, key=lambda k: (k not in self.retired, self.pending[k].last)):
-            event = self.pending[key]
+        for key, event in self.pending.items():
             if (key == "DNS_INVALID") != quiet:
                 continue
-            source = key.partition("@")[0]
-            text = event.summary(source, now)
-            if client_key(source):
-                code = hashlib.sha256(f"{source}:{self.started.get(key, event.first)}".encode()).hexdigest()[:10]
-                text += f" · Инцидент #{code}"
-                if key in self.retired:
-                    text += " · Архив"
+            text = event.summary(key, now)
             size = len(text.encode("utf-16-le")) // 2 + 4
             if key.startswith("CLIENT:"):
                 # The private chat label is resolved only after batching.
@@ -146,55 +114,24 @@ class Outbox:
         self.failures.pop(quiet, None)
         self.retry_after.pop(quiet, None)
         for key in group:
-            event = self.pending.pop(key)
-            if key in self.retired or not event.alarm:
-                self.started.pop(key, None)
-            self.witness.pop(key, None)
-            self.retired.pop(key, None)
+            self.pending.pop(key)
 
     def dump(self):
         return {
-            "pending": {k: [e.first, e.last, e.count, e.alarm]
-                        for k, e in self.pending.items() if k not in self.retired},
-            "archive_v1": {k: [e.first, e.last, e.count, e.alarm, self.retired[k]]
-                           for k, e in self.pending.items() if k in self.retired},
-            "witness": dict(self.witness),
-            "started": dict(self.started),
+            "pending": {k: [e.first, e.last, e.count, e.alarm] for k, e in self.pending.items()},
             "retry": {str(int(k)): [self.failures[k], t] for k, t in self.retry_after.items()},
         }
 
     def restore(self, data, allowed, active):
-        for archived, field in ((False, "pending"), (True, "archive_v1")):
-            pending = data.get(field)
-            for key, row in pending.items() if isinstance(pending, dict) else ():
-                if not isinstance(row, list) or len(row) != 4 + archived or key in self.pending:
-                    continue
-                first, last, count, alarm = row[:4]
-                base = row[4] if archived else key in active
-                if (type(first) is not int or type(last) is not int or not 0 <= first <= last < 32_503_680_000
-                        or type(count) is not int or not 1 <= count <= 2**31 or type(alarm) is not bool
-                        or type(base) is not bool or alarm != (base != bool(count % 2))):
-                    continue
-                if archived:
-                    source = key.partition("@")[0]
-                    if (not client_key(source) or source not in allowed or key in active
-                            or key not in (source, f"{source}@{first}")):
-                        continue
-                    self.retired[key] = base
-                elif key not in allowed:
-                    continue
+        pending = data.get("pending")
+        for key, row in pending.items() if isinstance(pending, dict) else ():
+            if key not in allowed or not isinstance(row, list) or len(row) != 4:
+                continue
+            first, last, count, alarm = row
+            if (type(first) is int and type(last) is int and 0 <= first <= last < 32_503_680_000
+                    and type(count) is int and 1 <= count <= 2**31 and type(alarm) is bool
+                    and alarm == ((key in active) != bool(count % 2))):
                 self.pending[key] = Event(first, last, count, alarm)
-        started = data.get("started")
-        for key, stamp in started.items() if isinstance(started, dict) else ():
-            if (client_key(key.partition("@")[0]) and type(stamp) is int and 0 <= stamp < 32_503_680_000
-                    and (key in self.pending and stamp <= self.pending[key].first
-                         or key in active and key not in self.pending)):
-                self.started[key] = stamp
-        witnesses = data.get("witness")
-        for key, tag in witnesses.items() if isinstance(witnesses, dict) else ():
-            if (key in self.pending and key not in self.retired and client_key(key)
-                    and isinstance(tag, str) and re.fullmatch(r"[a-f0-9]{32}", tag)):
-                self.witness[key] = tag
         retry = data.get("retry")
         for quiet in {key == "DNS_INVALID" for key in self.pending}:
             row = retry.get(str(int(quiet))) if isinstance(retry, dict) else None
