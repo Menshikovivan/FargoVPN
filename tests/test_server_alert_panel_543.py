@@ -83,9 +83,9 @@ def check_panel(work):
     base = dict(csrf_token="local-test", service_name="TestVPN", web_username=config.WEB_USERNAME,
                 admin_ids="11,22", settings_tab="notifications", reminder_days="7,3,1,0")
     limits = {key.lower(): str(hi) for key, (_, _, hi) in THRESHOLDS.items()}
-    fields = dict(base, **limits, server_alerts_present="1", server_alerts_schema="2", server_alert_admin_id="22")
+    fields = dict(base, **limits, server_alerts_present="1", server_alerts_schema="3", server_alert_admin_id="22")
     switches = {key.lower() for key in SWITCHES}
-    assert len(switches) == 6 and len(limits) == 7
+    assert len(switches) == 7 and len(limits) == 9
 
     def page():
         response = client.get("/settings?tab=notifications")
@@ -120,17 +120,22 @@ def check_panel(work):
     initial = page()
     assert initial.warning and [v["value"] for v in initial.options] == ["", "0", "11", "22"]
     assert initial.inputs["server_alerts_present"]["value"] == "1"
-    assert initial.inputs["server_alerts_schema"]["value"] == "2"
+    assert initial.inputs["server_alerts_schema"]["value"] == "3"
+    assert initial.inputs["server_alert_disk_ms"]["value"] == "100"
+    assert initial.inputs["server_alert_disk_seconds"]["value"] == "300"
     assert {k for k, v in initial.inputs.items() if "checked" in v and v.get("role") == "switch"} == switches
     for key, bounds in THRESHOLDS.items():
         attrs = initial.inputs[key.lower()]
         assert tuple(int(attrs[k]) for k in ("value", "min", "max")) == bounds
 
     # An administrator who disabled DNS in 5.4.3 must see both switches off on upgrade.
-    legacy = {k: v for k, v in fields.items() if k not in ("server_alerts_schema", "server_alert_dns_invalid_count")}
+    old_server = {k: v for k, v in fields.items() if not k.startswith("server_alert_disk_")}
+    old_server["server_alerts_schema"] = "2"
+    legacy = {k: v for k, v in old_server.items() if k not in ("server_alerts_schema", "server_alert_dns_invalid_count")}
     legacy["server_alert_dns_count"] = "37"
     post(legacy)
     assert not any(key.startswith("SERVER_ALERT_DNS_INVALID_") for key in disk())
+    assert not any(key.startswith("SERVER_ALERT_DISK_") for key in disk())
     inherited = page()
     for kind in ("dns", "dns_invalid"):
         assert "checked" not in inherited.inputs[f"server_alert_{kind}_enabled"]
@@ -149,6 +154,16 @@ def check_panel(work):
     assert "checked" in distinct.inputs["server_alert_dns_invalid_enabled"]
     assert distinct.inputs["server_alert_dns_invalid_count"]["value"] == "7"
 
+    # A tab left open in 5.5.7 must preserve both explicit choices and custom thresholds.
+    for on in (True, False):
+        post({**fields, "server_alert_disk_seconds": "360", "server_alert_disk_ms": "125",
+              **({"server_alert_disk_enabled": "1"} if on else {})})
+        post(old_server)
+        assert disk()["SERVER_ALERT_DISK_ENABLED"] is on
+        assert disk()["SERVER_ALERT_DISK_MS"] == 125 and disk()["SERVER_ALERT_DISK_SECONDS"] == 360
+        assert ("checked" in page().inputs["server_alert_disk_enabled"]) is on
+    post({**old_server, "server_alert_disk_ms": "150"}, valid=False)
+    post({**old_server, "server_alerts_schema": "3"}, valid=False)
     enabled = {"server_alert_cpu_enabled", "server_alert_dns_enabled"}
     post({**fields, **dict.fromkeys(enabled, "1")})
     expected = {key: key.lower() in enabled for key in SWITCHES}
@@ -158,7 +173,9 @@ def check_panel(work):
     assert not reopened.warning and [v["value"] for v in reopened.options if "selected" in v] == ["22"]
     assert {k for k, v in reopened.inputs.items() if "checked" in v} == enabled
     assert all(reopened.inputs[k]["value"] == v for k, v in limits.items())
-    for bad in ({"server_alert_cpu_percent": "100"}, {"server_alert_cpu_seconds": "9"},
+    for bad in ({"server_alert_disk_ms": "0"}, {"server_alert_disk_ms": "60001"},
+                {"server_alert_disk_seconds": "29"}, {"server_alert_disk_seconds": "3601"},
+                {"server_alert_disk_enabled": "unsafe"}, {"server_alert_cpu_percent": "100"}, {"server_alert_cpu_seconds": "9"},
                 {"server_alert_gc_count": "1.5"}, {"server_alert_go_percent": ""},
                 {"server_alert_memory_events": "0"}, {"server_alert_dns_count": "1000001"},
                 {"server_alert_dns_invalid_count": "0"}, {"server_alert_dns_invalid_count": "1000001"},

@@ -38,8 +38,8 @@ def _root_device() -> tuple[str, str]:
     return number, f"{BOOT_ID.read_text().strip()}:{number}:{generation}"
 
 
-def _counters():
-    """Snapshot [generation, writes, write ticks, flushes, flush ticks]. Ticks are ms."""
+def root_diskstats():
+    """Return one whole-device row for both the history and the short alert sampler."""
     try:
         number, generation = _root_device()
         with DISKSTATS.open(encoding="ascii") as source:
@@ -47,12 +47,25 @@ def _counters():
                 fields = line.split()
                 if len(fields) < 14 or ":".join(fields[:2]) != number:
                     continue
-                writes = [int(fields[7]), int(fields[10])]
-                flushes = [int(fields[18]), int(fields[19])] if len(fields) >= 20 else [None, None]
-                if all(value is None or value >= 0 for value in writes + flushes):
-                    return [generation, *writes, *flushes]
+                return generation, fields
     except (OSError, ValueError, RuntimeError, AttributeError):
         pass  # A non-block root or an inaccessible procfs is a gap, never a guess.
+    return None
+
+
+def _counters():
+    """Snapshot [generation, writes, write ticks, flushes, flush ticks]. Ticks are ms."""
+    snapshot = root_diskstats()
+    if snapshot is None:
+        return None
+    generation, fields = snapshot
+    try:
+        writes = [int(fields[7]), int(fields[10])]
+        flushes = [int(fields[18]), int(fields[19])] if len(fields) >= 20 else [None, None]
+    except ValueError:
+        return None
+    if all(value is None or value >= 0 for value in writes + flushes):
+        return [generation, *writes, *flushes]
     return None
 
 

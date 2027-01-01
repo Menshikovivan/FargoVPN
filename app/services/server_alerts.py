@@ -18,13 +18,15 @@ log = logging.getLogger(__name__)
 THRESHOLDS = {
     "SERVER_ALERT_CPU_PERCENT": (80, 1, 99),
     "SERVER_ALERT_CPU_SECONDS": (60, 10, 3600),
+    "SERVER_ALERT_DISK_MS": (100, 1, 60000),
+    "SERVER_ALERT_DISK_SECONDS": (300, 30, 3600),
     "SERVER_ALERT_GC_COUNT": (100, 1, 1000000),
     "SERVER_ALERT_GO_PERCENT": (90, 1, 100),
     "SERVER_ALERT_MEMORY_EVENTS": (1, 1, 1000000),
     "SERVER_ALERT_DNS_COUNT": (20, 1, 1000000),
     "SERVER_ALERT_DNS_INVALID_COUNT": (100, 1, 1000000),
 }
-RULES = ("CPU", "GC", "GO", "MEMORY", "DNS", "DNS_INVALID")
+RULES = ("CPU", "DISK", "GC", "GO", "MEMORY", "DNS", "DNS_INVALID")
 SWITCHES = tuple(f"SERVER_ALERT_{name}_ENABLED" for name in RULES)
 STATE = Path("/var/lib/vpn-service/server-alerts/active.json")
 INTERVAL = 10
@@ -85,6 +87,7 @@ class Monitor:
         self.last = None
         self.xray = None
         self.cpu_since = None
+        self.disk_since = None
         self.windows = {}
         self.dirty = False
         self._readonly = False
@@ -180,6 +183,21 @@ class Monitor:
                 result["CPU"] = (False, f"CPU {cpu:.1f}%.")
         else:
             self.cpu_since = None
+
+        delay = point.get("disk_await_ms")
+        if start is None or not _number(delay):
+            self.disk_since = None
+        elif delay > limits["DISK_MS"]:
+            if self.disk_since is None:
+                self.disk_since = start
+            elapsed = int(now - self.disk_since)
+            if elapsed >= limits["DISK_SECONDS"]:
+                detail = (f"Задержка системного диска — {delay:.1f} мс. "
+                          f"Выше {limits['DISK_MS']} мс уже {elapsed} с.")
+                result["DISK"] = (True, detail)
+        else:
+            self.disk_since = None
+            result["DISK"] = (False, f"Задержка системного диска — {delay:.1f} мс.")
 
         same_process = point.get("xray_id") == self.xray
         self.xray = point.get("xray_id")

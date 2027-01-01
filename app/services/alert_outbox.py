@@ -11,6 +11,7 @@ from services.node_alerts import EXITS, client_key
 
 LABELS = {
     "CPU": "Загрузка CPU", "GC": "Сборка мусора Xray", "GO": "Память Go в Xray",
+    "DISK": "Задержка системного диска",
     "MEMORY": "Ограничения памяти 3x-ui и Xray", "DNS": "Ошибки разрешения имён",
     "DNS_INVALID": "Некорректные запросы DNS", "NODE_POLL": "Опрос выходов 3x-ui",
     "NODE_OFFLINE": "Связь с выходом", "XRAY_DOWN": "Работа Xray",

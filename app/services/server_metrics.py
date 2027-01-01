@@ -53,6 +53,34 @@ def _cpu(previous):
     return result
 
 
+def _disk(previous):
+    """Weighted await in ms for completed reads, writes and discards on the root device."""
+    from services.monitor_history import root_diskstats
+
+    sample = root_diskstats()
+    if sample is None:
+        return {}
+    generation, fields = sample
+    # /proc/diskstats has three leading identifiers. Older kernels omit discards.
+    pairs = [(3, 6), (7, 10)]
+    if len(fields) >= 18:
+        pairs.append((14, 17))
+    try:
+        counters = {f"disk_{i}": _counter(int(fields[i])) for pair in pairs for i in pair}
+    except ValueError:
+        return {}
+    if None in counters.values():
+        return {}
+    # Never export a boot identifier. The previous sample lives only in this process.
+    identity = hash((generation, len(pairs)))
+    point = dict(counters, disk_id=identity)
+    if previous.get("disk_id") == identity:
+        changes = [_delta(previous.get(k), v) for k, v in counters.items()]
+        if None not in changes and (completed := sum(changes[::2])):
+            point["disk_await_ms"] = sum(changes[1::2]) / completed
+    return point
+
+
 def _memstats():
     # A direct socket to the literal loopback address, no redirects or proxy discovery.
     connection = HTTPConnection("127.0.0.1", 11111, timeout=1.5)
@@ -254,19 +282,21 @@ def _dns_delta(start, end):
 
 def collect(previous=None, *, now=None, limit_bytes=None, enabled=None):
     """Run in a worker thread every 10 s. Return this dict as previous on the next tick."""
-    rules = {"CPU", "GC", "GO", "MEMORY", "DNS", "DNS_INVALID"} if enabled is None else set(enabled)
+    rules = {"CPU", "DISK", "GC", "GO", "MEMORY", "DNS", "DNS_INVALID"} if enabled is None else set(enabled)
     ts = int(time.time() if now is None else now)
     previous = previous if isinstance(previous, dict) else {}
     start = _counter(previous.get("ts"))
     if start is None or not 0 < ts - start <= MAX_GAP:
         previous, start = {}, None
 
-    result = dict(ts=ts, cpu_pct=None, iowait_pct=None, steal_pct=None, xray_id=None,
+    result = dict(ts=ts, cpu_pct=None, iowait_pct=None, steal_pct=None, disk_await_ms=None, xray_id=None,
                   gc_total=None, gc_delta=None, xray_bytes=None, limit_bytes=None,
                   dns_delta=None, dns_invalid_delta=None)
     result.update({key + "_delta": None for key in EVENTS})
     if "CPU" in rules:
         result.update(_cpu(previous))
+    if "DISK" in rules:
+        result.update(_disk(previous))
     if not rules.intersection(("MEMORY", "GC", "GO", "DNS", "DNS_INVALID")):
         return result
 

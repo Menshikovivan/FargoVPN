@@ -10,7 +10,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from services import server_metrics as metrics
+from services import monitor_history, server_metrics as metrics
 
 
 def _process(start):
@@ -89,6 +89,7 @@ def host(monkeypatch):
         return data.journal
 
     monkeypatch.setattr(metrics, "PROC", File("/proc"))
+    monkeypatch.setattr(monitor_history, "root_diskstats", lambda: None)
     monkeypatch.setattr(metrics, "SLICE", File("/slice"))
     monkeypatch.setattr(metrics, "HTTPConnection", LocalHTTP)
     monkeypatch.setattr(metrics, "_run", run)

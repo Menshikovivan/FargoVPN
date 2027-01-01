@@ -100,19 +100,21 @@ def test_window_boundaries_and_new_xray(tmp_path, bot):
 @pytest.mark.parametrize("disabled", alerts.RULES)
 def test_independent_switches_and_thresholds(tmp_path, bot, disabled):
     cfg = config(SERVER_ALERT_CPU_PERCENT=40, SERVER_ALERT_CPU_SECONDS=10,
+                 SERVER_ALERT_DISK_MS=70, SERVER_ALERT_DISK_SECONDS=30,
                  SERVER_ALERT_GC_COUNT=2, SERVER_ALERT_GO_PERCENT=50,
                  SERVER_ALERT_MEMORY_EVENTS=3, SERVER_ALERT_DNS_COUNT=7,
                  SERVER_ALERT_DNS_INVALID_COUNT=5,
                  **{"SERVER_ALERT_DNS_INVALID_ENABLED": True, f"SERVER_ALERT_{disabled}_ENABLED": False})
     monitor = alerts.Monitor(cfg, tmp_path / "events")
     feed(bot, monitor, tick(0), tick(10, cpu_pct=40, high_delta=2, oom_delta=1, dns_delta=6,
-                                     dns_invalid_delta=4, gc_delta=2, xray_bytes=249))
+                                     disk_await_ms=71, dns_invalid_delta=4, gc_delta=2, xray_bytes=249),
+         tick(20, disk_await_ms=71))
     assert not bot.messages
-    feed(bot, monitor, tick(20, cpu_pct=41, high_delta=1, dns_delta=1, dns_invalid_delta=1,
-                            gc_delta=1, xray_bytes=250))
+    feed(bot, monitor, tick(30, cpu_pct=41, high_delta=1, dns_delta=1, dns_invalid_delta=1,
+                            disk_await_ms=71, gc_delta=1, xray_bytes=250))
     assert monitor.active == set(alerts.RULES) - {disabled}
     assert bot.quiet == ([False] if disabled == "DNS_INVALID" else [False, True])
-    assert sum(text.count("•") for _, text in bot.messages) == 5
+    assert sum(text.count("•") for _, text in bot.messages) == 6
     assert "Некорректные" not in bot.messages[0][1]
 
 

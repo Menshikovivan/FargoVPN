@@ -13,6 +13,12 @@ _RULES = {
         "Загрузка CPU сервера", "Загрузка выше порога непрерывно в течение указанного времени.",
         (("SERVER_ALERT_CPU_PERCENT", "Порог, %"), ("SERVER_ALERT_CPU_SECONDS", "Длительность, с")),
     ),
+    "SERVER_ALERT_DISK_ENABLED": (
+        "Задержка системного диска",
+        "Бот предупредит, если среднее время выполнения операций на системном диске "
+        "превышает порог весь указанный период. После восстановления придёт одно сообщение.",
+        (("SERVER_ALERT_DISK_MS", "Порог, мс"), ("SERVER_ALERT_DISK_SECONDS", "Длительность, с")),
+    ),
     "SERVER_ALERT_GC_ENABLED": (
         "Сборка мусора в Xray", "За 30 секунд проходит больше циклов GC, чем указано.",
         (("SERVER_ALERT_GC_COUNT", "Порог, циклов GC"),),
@@ -180,7 +186,7 @@ def form(config, *, monitoring_url=""):
       <h2 id="server-telegram-title">Сервер · Telegram</h2>
       <p class="muted">Бот сообщит о проблеме на этом сервере один раз и пришлёт уведомление о восстановлении.</p>
       <input type="hidden" name="server_alerts_present" value="1">
-      <input type="hidden" name="server_alerts_schema" value="2">
+      <input type="hidden" name="server_alerts_schema" value="3">
       {_recipient_field(config)}
       {"".join(_rule(config, key) for key in SWITCHES)}
       <p class="muted">Пороги сохраняются и для выключенных правил.
@@ -205,12 +211,15 @@ def form_values(form, admin_ids):
         if not with_nodes or form.get("cascade_alerts_schema") != "1":
             raise HTTPException(400, "Обновите страницу настроек каскадов")
     if (new_fields or with_nodes) and (form.get("node_alerts_schema") not in ("1", "2", "3")
-            or form.get("server_alerts_present") != "1" or form.get("server_alerts_schema") != "2"):
+            or form.get("server_alerts_present") != "1" or form.get("server_alerts_schema") not in ("2", "3")):
         raise HTTPException(400, "Обновите страницу настроек уведомлений")
+    if form.get("server_alerts_schema") != "3" or "server_alerts_present" not in form:
+        if any(k in form for k in ("server_alert_disk_enabled", "server_alert_disk_ms", "server_alert_disk_seconds")):
+            raise HTTPException(400, "Обновите страницу настроек сервера")
     if "server_alerts_present" not in form:
         return {}
     schema = form.get("server_alerts_schema")
-    if form.get("server_alerts_present") != "1" or schema not in (None, "2"):
+    if form.get("server_alerts_present") != "1" or schema not in (None, "2", "3"):
         raise HTTPException(400, "Обновите страницу настроек сервера")
     if schema is None and ("server_alert_dns_invalid_enabled" in form or "server_alert_dns_invalid_count" in form):
         raise HTTPException(400, "Обновите страницу настроек сервера")
@@ -221,6 +230,9 @@ def form_values(form, admin_ids):
     values = {"SERVER_ALERT_ADMIN_ID": int(raw_id)}
     for key in (*SWITCHES, *(node_alerts.SWITCHES if with_nodes else ()),
                 *(cascade_alerts.SWITCHES if with_cascades else ())):
+        # Older tabs carry no disk controls. Preserve the saved choice on submission.
+        if key == "SERVER_ALERT_DISK_ENABLED" and schema != "3":
+            continue
         # A page opened in 5.4.3 cannot express a choice for the second DNS rule.
         if schema is None and key == "SERVER_ALERT_DNS_INVALID_ENABLED":
             continue
