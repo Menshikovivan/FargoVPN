@@ -97,3 +97,111 @@ def test_missing_samples_do_not_count_as_sustained_and_retry_survives_restart(bo
     feed(bot, monitor, 130, *([60] * 6))
     assert bot.send_message.await_count == 2 and monitor.active == {"DISK"}
     assert "Задержка системного диска" in bot.send_message.await_args.args[1]
+
+
+@pytest.mark.parametrize("seconds", [5, 7, 9, 30])
+def test_watch_disk_clock_does_not_accelerate_or_reset_cpu(bot, tmp_path, monkeypatch, seconds):
+    cfg = SimpleNamespace(ADMIN_IDS=[11], SERVER_ALERT_DISK_MS=500, SERVER_ALERT_DISK_SECONDS=seconds,
+                          SERVER_ALERT_CPU_SECONDS=20)
+    monitor = alerts.Monitor(cfg, tmp_path / "alerts.json")
+    ticks, events = [], []
+    now = 0
+
+    class Finished(Exception):
+        pass
+
+    async def sleep(delay):
+        nonlocal now
+        assert delay > 0
+        now += delay
+        if now > 65:
+            raise Finished
+
+    async def send(recipient, text, **kwargs):
+        events.append((now, text))
+        return True
+
+    def collect(previous, *, enabled):
+        disk = "DISK" in enabled
+        cpu = "CPU" in enabled
+        ticks.append((now, disk, cpu))
+        if previous is not None:
+            assert previous["ts"] == now - (seconds if disk and not cpu else 10)
+        value = None
+        if disk and previous is not None:
+            value = 501 if now <= seconds else 500
+        return {"ts": now, "disk_await_ms": value, "cpu_pct": 96 if cpu else None}
+
+    bot.send_message = send
+    monkeypatch.setattr(alerts, "time", SimpleNamespace(time=lambda: now, monotonic=lambda: now))
+    monkeypatch.setattr(alerts, "asyncio", SimpleNamespace(to_thread=asyncio.to_thread, sleep=sleep,
+                                                           wait_for=asyncio.wait_for))
+    monkeypatch.setattr(metrics, "collect", collect)
+    with pytest.raises(Finished):
+        asyncio.run(alerts._watch(bot, monitor, {}))
+    step = min(10, seconds)
+    assert [t for t, d, _ in ticks if d] == list(range(0, 66, step))
+    assert [t for t, _, c in ticks if c] == list(range(0, 66, 10))
+    assert [(t, "Восстановление" in msg) for t, msg in events if "диска" in msg] == (
+        [(seconds, False)] + ([(next(t for t in range(0, 66, step) if t >= seconds + step + 30), True)]
+                              if seconds < 10 else [])
+    )
+    assert [t for t, msg in events if "CPU" in msg] == [20]
+
+
+@pytest.mark.parametrize("failing", ["DISK", "CPU"])
+def test_failed_collector_does_not_skip_other_rules(failing, bot, tmp_path, monkeypatch):
+    cfg = SimpleNamespace(ADMIN_IDS=[11], SERVER_ALERT_DISK_MS=500, SERVER_ALERT_DISK_SECONDS=5,
+                          SERVER_ALERT_CPU_SECONDS=10)
+    monitor = alerts.Monitor(cfg, tmp_path / "alerts.json")
+    now = 0
+
+    class Finished(Exception):
+        pass
+
+    async def sleep(delay):
+        nonlocal now
+        now += delay
+        if now > 10:
+            raise Finished
+
+    def collect(previous, *, enabled):
+        if now == 10 and failing in enabled:
+            raise OSError("test failure")
+        return {"ts": now, "disk_await_ms": 770 if now == 10 else 1, "cpu_pct": 96}
+
+    monkeypatch.setattr(alerts, "time", SimpleNamespace(time=lambda: now, monotonic=lambda: now))
+    monkeypatch.setattr(alerts, "asyncio", SimpleNamespace(to_thread=asyncio.to_thread, sleep=sleep,
+                                                           wait_for=asyncio.wait_for))
+    monkeypatch.setattr(metrics, "collect", collect)
+    with pytest.raises(Finished):
+        asyncio.run(alerts._watch(bot, monitor, {}))
+    assert monitor.active == {"CPU", "DISK"} - {failing}
+    assert bot.send_message.await_count == 1
+
+
+def test_disabled_disk_keeps_short_thresholds_without_notifying(bot, tmp_path):
+    cfg = SimpleNamespace(ADMIN_IDS=[11], SERVER_ALERT_DISK_ENABLED=False,
+                          SERVER_ALERT_DISK_MS=400, SERVER_ALERT_DISK_SECONDS=10)
+    path = tmp_path / "alerts.json"
+    for start in (0, 40):
+        monitor = alerts.Monitor(cfg, path)
+        assert "DISK" not in monitor.enabled
+        assert (monitor.limits["DISK_MS"], monitor.limits["DISK_SECONDS"]) == (400, 10)
+        feed(bot, monitor, start, None, 901, 902, 903)
+        assert "DISK" not in monitor.active and not monitor.outbox.pending
+        bot.send_message.assert_not_awaited()
+
+
+def test_disk_400_10_one_alarm_and_recovery(bot, tmp_path):
+    cfg = SimpleNamespace(ADMIN_IDS=[11], SERVER_ALERT_DISK_MS=400, SERVER_ALERT_DISK_SECONDS=10)
+    path = tmp_path / "alerts.json"
+    monitor = alerts.Monitor(cfg, path)
+    feed(bot, monitor, 0, None, 400)
+    bot.send_message.assert_not_awaited()
+    feed(bot, monitor, 20, 401, 599, 800)
+    assert monitor.active == {"DISK"} and bot.send_message.await_count == 1
+    assert "Выше 400 мс уже 10 с" in bot.send_message.await_args.args[1]
+    feed(bot, monitor, 50, 400, 200, 300, 100)
+    assert monitor.active == set() and bot.send_message.await_count == 2
+    assert "Восстановление" in bot.send_message.await_args.args[1]

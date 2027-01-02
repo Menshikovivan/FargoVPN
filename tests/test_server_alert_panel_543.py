@@ -123,6 +123,7 @@ def check_panel(work):
     assert initial.inputs["server_alerts_schema"]["value"] == "3"
     assert initial.inputs["server_alert_disk_ms"]["value"] == "100"
     assert initial.inputs["server_alert_disk_seconds"]["value"] == "300"
+    assert initial.inputs["server_alert_disk_seconds"]["min"] == "5"
     assert {k for k, v in initial.inputs.items() if "checked" in v and v.get("role") == "switch"} == switches
     for key, bounds in THRESHOLDS.items():
         attrs = initial.inputs[key.lower()]
@@ -164,6 +165,26 @@ def check_panel(work):
         assert ("checked" in page().inputs["server_alert_disk_enabled"]) is on
     post({**old_server, "server_alert_disk_ms": "150"}, valid=False)
     post({**old_server, "server_alerts_schema": "3"}, valid=False)
+    # A previously disabled disk alert with a custom short interval must stay off.
+    post({**fields, "server_alert_disk_seconds": "10", "server_alert_disk_ms": "400"})
+    post(old_server)
+    saved = disk()
+    assert saved["SERVER_ALERT_DISK_ENABLED"] is False
+    assert saved["SERVER_ALERT_DISK_MS"] == 400 and saved["SERVER_ALERT_DISK_SECONDS"] == 10
+    controls = page().inputs
+    assert "checked" not in controls["server_alert_disk_enabled"]
+    assert controls["server_alert_disk_ms"]["value"] == "400"
+    assert controls["server_alert_disk_seconds"]["value"] == "10"
+    for seconds in ("5", "29"):
+        post({**fields, "server_alert_disk_enabled": "1", "server_alert_disk_ms": "500",
+              "server_alert_disk_seconds": seconds})
+        saved = disk()
+        assert saved["SERVER_ALERT_DISK_ENABLED"] is True
+        assert saved["SERVER_ALERT_DISK_MS"] == 500 and saved["SERVER_ALERT_DISK_SECONDS"] == int(seconds)
+        controls = page().inputs
+        assert "checked" in controls["server_alert_disk_enabled"]
+        assert controls["server_alert_disk_ms"]["value"] == "500"
+        assert controls["server_alert_disk_seconds"]["value"] == seconds
     enabled = {"server_alert_cpu_enabled", "server_alert_dns_enabled"}
     post({**fields, **dict.fromkeys(enabled, "1")})
     expected = {key: key.lower() in enabled for key in SWITCHES}
@@ -174,7 +195,7 @@ def check_panel(work):
     assert {k for k, v in reopened.inputs.items() if "checked" in v} == enabled
     assert all(reopened.inputs[k]["value"] == v for k, v in limits.items())
     for bad in ({"server_alert_disk_ms": "0"}, {"server_alert_disk_ms": "60001"},
-                {"server_alert_disk_seconds": "29"}, {"server_alert_disk_seconds": "3601"},
+                {"server_alert_disk_seconds": "4"}, {"server_alert_disk_seconds": "3601"},
                 {"server_alert_disk_enabled": "unsafe"}, {"server_alert_cpu_percent": "100"}, {"server_alert_cpu_seconds": "9"},
                 {"server_alert_gc_count": "1.5"}, {"server_alert_go_percent": ""},
                 {"server_alert_memory_events": "0"}, {"server_alert_dns_count": "1000001"},

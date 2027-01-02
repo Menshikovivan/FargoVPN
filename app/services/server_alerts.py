@@ -19,7 +19,7 @@ THRESHOLDS = {
     "SERVER_ALERT_CPU_PERCENT": (80, 1, 99),
     "SERVER_ALERT_CPU_SECONDS": (60, 10, 3600),
     "SERVER_ALERT_DISK_MS": (100, 1, 60000),
-    "SERVER_ALERT_DISK_SECONDS": (300, 30, 3600),
+    "SERVER_ALERT_DISK_SECONDS": (300, 5, 3600),
     "SERVER_ALERT_GC_COUNT": (100, 1, 1000000),
     "SERVER_ALERT_GO_PERCENT": (90, 1, 100),
     "SERVER_ALERT_MEMORY_EVENTS": (1, 1, 1000000),
@@ -88,6 +88,7 @@ class Monitor:
         self.xray = None
         self.cpu_since = None
         self.disk_since = None
+        self.disk_last = None
         self.windows = {}
         self.dirty = False
         self._readonly = False
@@ -159,6 +160,32 @@ class Monitor:
             return total
         return None
 
+    def disk_conditions(self, point):
+        """Own clock for disk-only samples. A missing interval is not a recovery."""
+        now = point["ts"]
+        start, self.disk_last = self.disk_last, now
+        limits = self.limits
+        result = {}
+        if start is None or not 0 < now - start <= 2 * min(INTERVAL, limits["DISK_SECONDS"]):
+            start = None
+            self.healthy.pop("DISK", None)
+        delay = point.get("disk_await_ms")
+        if start is None or not _number(delay):
+            self.disk_since = None
+        elif delay > limits["DISK_MS"]:
+            if self.disk_since is None:
+                self.disk_since = start
+            elapsed = int(now - self.disk_since)
+            if elapsed >= limits["DISK_SECONDS"]:
+                detail = (f"Задержка системного диска — {delay:.1f} мс. "
+                          f"Выше {limits['DISK_MS']} мс уже {elapsed} с.")
+                result["DISK"] = (True, detail)
+        else:
+            self.disk_since = None
+            result["DISK"] = (False, f"Задержка системного диска — {delay:.1f} мс.")
+
+        return result
+
     def conditions(self, point):
         """Return {rule: (alarm, detail)}. Unknown data never resolves an incident."""
         limits = self.limits
@@ -184,20 +211,8 @@ class Monitor:
         else:
             self.cpu_since = None
 
-        delay = point.get("disk_await_ms")
-        if start is None or not _number(delay):
-            self.disk_since = None
-        elif delay > limits["DISK_MS"]:
-            if self.disk_since is None:
-                self.disk_since = start
-            elapsed = int(now - self.disk_since)
-            if elapsed >= limits["DISK_SECONDS"]:
-                detail = (f"Задержка системного диска — {delay:.1f} мс. "
-                          f"Выше {limits['DISK_MS']} мс уже {elapsed} с.")
-                result["DISK"] = (True, detail)
-        else:
-            self.disk_since = None
-            result["DISK"] = (False, f"Задержка системного диска — {delay:.1f} мс.")
+        if not point.get("_skip_disk"):
+            result.update(self.disk_conditions(point.get("_disk_sample", point)))
 
         same_process = point.get("xray_id") == self.xray
         self.xray = point.get("xray_id")
@@ -242,8 +257,10 @@ class Monitor:
 
     def changes(self, point):
         now = point["ts"]
-        values = self.conditions(point)
         active = self.outbox.observed(self.active)
+        if point.get("_disk_only"):
+            return self.rule_changes(("DISK",), self.disk_conditions(point), active, now)
+        values = self.conditions(point)
         absent = self.nodes.absent.copy()
         updates = self.nodes.changes(point, active, CLEAR_SECONDS, now=point.get("observed_at", now))
         if absent != self.nodes.absent:
@@ -253,7 +270,13 @@ class Monitor:
             self.active.discard(key)
             self.dirty = True
         updates.update(self.cascades.changes(point, active, CLEAR_SECONDS, now=point.get("observed_at", now)))
-        for rule in RULES:
+        rules = (r for r in RULES if r != "DISK" or not point.get("_skip_disk"))
+        updates.update(self.rule_changes(rules, values, active, now))
+        return updates
+
+    def rule_changes(self, rules, values, active, now):
+        updates = {}
+        for rule in rules:
             if rule not in self.enabled or rule not in values:
                 self.healthy.pop(rule, None)
                 continue
@@ -407,19 +430,58 @@ async def _watch(bot, monitor, pending):
     node_watch_since = int(time.time())
     next_tick = time.monotonic()
     report_after = 0
+    # Only the disk needs short samples. Do not double Xray, DNS or node polling.
+    short = "DISK" in monitor.enabled and monitor.limits["DISK_SECONDS"] < INTERVAL
+    regular_rules = monitor.enabled - {"DISK"} if short else monitor.enabled
+    disk_step = monitor.limits["DISK_SECONDS"]
+    disk_previous = None
+    next_disk = next_tick
     while True:
+        now = time.monotonic()
+        regular_due = now >= next_tick
+        disk_due = short and now >= next_disk
         try:
             await monitor.checkpoint()
-            point = await asyncio.to_thread(server_metrics.collect, previous, enabled=monitor.enabled)
-            previous = point
-            sample = {**point, **pending, "observed_at": int(time.time()), "node_watch_since": node_watch_since}
-            pending.clear()
-            await monitor.dispatch(bot, sample)
+            if disk_due:
+                try:
+                    disk_previous = await asyncio.to_thread(
+                        server_metrics.collect, disk_previous, enabled={"DISK"},
+                    )
+                except Exception as exc:
+                    disk_previous = {"ts": int(time.time()), "disk_await_ms": None}
+                    if time.monotonic() >= report_after:
+                        log.warning("Мониторинг диска. Ошибка проверки (%s)", type(exc).__name__)
+                        report_after = time.monotonic() + 300
+            if regular_due:
+                try:
+                    point = await asyncio.to_thread(server_metrics.collect, previous, enabled=regular_rules)
+                except Exception:
+                    if disk_due:
+                        await monitor.dispatch(bot, {**disk_previous, "_disk_only": True, "observed_at": int(time.time())})
+                    raise
+                previous = point
+                sample = {**point, **pending, "observed_at": int(time.time()), "node_watch_since": node_watch_since}
+                pending.clear()
+                if short:
+                    if disk_due:
+                        sample["_disk_sample"] = disk_previous
+                    else:
+                        sample["_skip_disk"] = True
+                await monitor.dispatch(bot, sample)
+            elif disk_due:
+                await monitor.dispatch(bot, {**disk_previous, "_disk_only": True, "observed_at": int(time.time())})
         except Exception as exc:
             if time.monotonic() >= report_after:
                 log.warning("Мониторинг сервера. Ошибка проверки (%s)", type(exc).__name__)
                 report_after = time.monotonic() + 300
-        next_tick += INTERVAL
-        if next_tick <= time.monotonic():
-            next_tick = time.monotonic() + INTERVAL
-        await asyncio.sleep(next_tick - time.monotonic())
+        now = time.monotonic()
+        if regular_due:
+            next_tick += INTERVAL
+            if next_tick <= now:
+                next_tick = now + INTERVAL
+        if disk_due:
+            next_disk += disk_step
+            if next_disk <= now:
+                next_disk = now + disk_step
+        wake = min(next_disk, next_tick) if short else next_tick
+        await asyncio.sleep(max(0, wake - now))
